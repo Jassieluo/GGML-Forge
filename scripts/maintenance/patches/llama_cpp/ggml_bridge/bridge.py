@@ -176,7 +176,7 @@ CPU_DISPATCH = f"""
     // Forge extension nodes execute in graph order inside the single compute
     // pass below (cpu_thread_ext_dispatch in ggml-cpu.c); the plan just
     // carries the backend handle the kernels need.
-    plan.forge_ext_backend = backend;
+    cplan.forge_ext_backend = backend;
 """
 
 CPLAN_EXT_BACKEND = f"""
@@ -296,10 +296,14 @@ def apply_bridge(ggml_root: Path, bridge_assets: Path) -> None:
     cpu.save()
 
     cuda = SourceEditor(ggml_root / "src/ggml-cuda/ggml-cuda.cu")
-    cuda.insert_after_include(r'^\s*#\s*include\s+"ggml-cuda/common\.cuh"\s*$', "ggml-ops-ext-bridge.h", f'// {MARKER} cuda_include\n#include "../ggml-ops-ext-bridge.h"')
+    cuda.insert_after_include(r'^\s*#\s*include\s+"ggml-cuda/common-context\.cuh"\s*$', "ggml-ops-ext-bridge.h", f'// {MARKER} cuda_include\n#include "../ggml-ops-ext-bridge.h"')
     cuda.insert_function_entry("ggml_backend_cuda_device_supports_op", "cuda_supports_op", f"""
     // {MARKER} cuda_supports_op
     if (op->op >= GGML_OP_EXT_BASE) return g_ggml_bridge_supports_hook && g_ggml_bridge_supports_hook(dev, op);
+""")
+    cuda.replace_signature("ggml_cuda_graph_evaluate_and_capture", "cuda_status_signature", f"""
+// {MARKER} cuda_status_signature
+static enum ggml_status ggml_cuda_graph_evaluate_and_capture(ggml_backend_t backend, ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key)
 """)
     cuda.insert_before_call("ggml_cuda_graph_evaluate_and_capture", "ggml_cuda_compute_forward", "cuda_graph_compute_dispatch", f"""
                 // {MARKER} cuda_graph_compute_dispatch
@@ -308,6 +312,12 @@ def apply_bridge(ggml_root: Path, bridge_assets: Path) -> None:
                     continue;
                 }}
 """)
+    cuda.insert_before_function_end("ggml_cuda_graph_evaluate_and_capture", "cuda_status_return", f"""
+    // {MARKER} cuda_status_return
+    return GGML_STATUS_SUCCESS;
+""")
+    cuda.replace_call_statements("ggml_backend_cuda_graph_compute", "ggml_cuda_graph_evaluate_and_capture", "cuda_status_call", f"""// {MARKER} cuda_status_call
+    if (ggml_cuda_graph_evaluate_and_capture(backend, cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key) != GGML_STATUS_SUCCESS) return GGML_STATUS_FAILED;""")
     cuda.save()
 
     sycl = SourceEditor(ggml_root / "src/ggml-sycl/ggml-sycl.cpp")
@@ -316,6 +326,10 @@ def apply_bridge(ggml_root: Path, bridge_assets: Path) -> None:
     // {MARKER} sycl_supports_op
     if (op->op >= GGML_OP_EXT_BASE) return g_ggml_bridge_supports_hook && g_ggml_bridge_supports_hook(dev, op);
 """)
+    sycl.replace_signature("ggml_backend_sycl_graph_compute_impl", "sycl_status_signature", f"""
+// {MARKER} sycl_status_signature
+static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_t backend, ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph)
+""")
     sycl.insert_before_call("ggml_backend_sycl_graph_compute_impl", "ggml_sycl_compute_forward", "sycl_graph_compute_dispatch", f"""
         // {MARKER} sycl_graph_compute_dispatch
         if (node->op >= GGML_OP_EXT_BASE && g_ggml_sycl_op_vtable[node->op]) {{
@@ -323,6 +337,12 @@ def apply_bridge(ggml_root: Path, bridge_assets: Path) -> None:
             continue;
         }}
 """)
+    sycl.insert_before_function_end("ggml_backend_sycl_graph_compute_impl", "sycl_status_return", f"""
+    // {MARKER} sycl_status_return
+    return GGML_STATUS_SUCCESS;
+""")
+    sycl.replace_call_statements("ggml_backend_sycl_graph_compute", "ggml_backend_sycl_graph_compute_impl", "sycl_status_call", f"""// {MARKER} sycl_status_call
+        if (ggml_backend_sycl_graph_compute_impl(backend, sycl_ctx, cgraph) != GGML_STATUS_SUCCESS) return GGML_STATUS_FAILED;""")
     sycl.save()
 
 
@@ -334,8 +354,12 @@ def verify_bridge(ggml_root: Path) -> None:
         "src/ggml-cpu/ggml-cpu.c": ["cpu_n_tasks_ext", "cpu_thread_ext_dispatch"],
         "src/ggml-cpu/ggml-cpu.cpp": ["cpu_graph_compute_dispatch", "cpu_supports_op",
                                       "cpu_graph_plan_ext_backend"],
-        "src/ggml-cuda/ggml-cuda.cu": ["cuda_graph_compute_dispatch", "cuda_supports_op"],
-        "src/ggml-sycl/ggml-sycl.cpp": ["sycl_graph_compute_dispatch", "sycl_supports_op"],
+        "src/ggml-cuda/ggml-cuda.cu": ["cuda_graph_compute_dispatch", "cuda_supports_op",
+                                        "cuda_status_signature", "cuda_status_return",
+                                        "cuda_status_call"],
+        "src/ggml-sycl/ggml-sycl.cpp": ["sycl_graph_compute_dispatch", "sycl_supports_op",
+                                        "sycl_status_signature", "sycl_status_return",
+                                        "sycl_status_call"],
     }
     for relative, markers in requirements.items():
         text = (ggml_root / relative).read_text(encoding="utf-8")

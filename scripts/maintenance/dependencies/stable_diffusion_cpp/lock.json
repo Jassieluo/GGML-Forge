@@ -1,16 +1,17 @@
 {
   "schema": 1,
-  "stable_diffusion_cpp_commit": "b2906939774dc73453467215c80390404d0a2701",
-  "stable_diffusion_cpp_describe": "master-782-b290693",
-  "bundled_ggml_tree": "eced84c86f8b012c752c016f7fe789adea168e1e",
+  "stable_diffusion_cpp_commit": "bb5af6a8ae0eb55b76586a1b0874e11dfdd701b3",
+  "stable_diffusion_cpp_describe": "master-1247-bb5af6a",
+  "bundled_ggml_tree": "5db9ef67837ac4595b7d1470ef8070bf6c69b0f3",
   "nested_submodules": {
-    "ggml": "eced84c86f8b012c752c016f7fe789adea168e1e",
+    "ggml": "5db9ef67837ac4595b7d1470ef8070bf6c69b0f3",
     "thirdparty/libwebp": "0c9546f7efc61eac7f79ae115c3f99c91c21c443",
     "thirdparty/libwebm": "5bf12267eea773a32fcf4949de52b0add158a8d5",
-    "examples/server/frontend": "c4bce3d6b3f236614cca21014f076083b7270ba8"
+    "thirdparty/cutlass": "ad7b2f5e84fcfa124cb02b91d5bd26d238c0459e",
+    "examples/server/frontend": "27431f9f2fce4b77cff3b53471812ae7610f8724"
   },
-  "root_llama_cpp_commit": "86a9c79f866799eb0e7e89c03578ccfbcc5d808e",
-  "root_ggml_tree_sha256": "885906de550c63f45f94ff95ce08246fcb4fa2c5f39e5a86116a91890b14c5ba",
+  "root_llama_cpp_commit": "821bf42f94f31e27fb6f85c88ed54602e109e5f1",
+  "root_ggml_tree_sha256": "3cafd9f8bf546badd506c66531a7dc4b0f50a338bc012ca852b9ae4d8b839764",
   "ggml_max_name": 160,
   "bridge_revision": 1,
   "patch_revision": 0,

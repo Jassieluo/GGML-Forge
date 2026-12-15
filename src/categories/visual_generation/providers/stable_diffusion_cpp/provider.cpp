@@ -3,6 +3,7 @@
 #include "stable-diffusion.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,99 +16,284 @@
 namespace visual {
 namespace {
 
-const char* nullable(const std::string& value) { return value.empty() ? nullptr : value.c_str(); }
+struct OptDeleter {
+    void operator()(sd_opt_t* opt) const { sd_opt_free(opt); }
+};
+using OptPtr = std::unique_ptr<sd_opt_t, OptDeleter>;
 
-sd_image_t to_sd_image(const visual_image& image) {
-    return {image.width, image.height, image.channels, image.data};
+struct TensorDeleter {
+    void operator()(sd_tensor_t* tensor) const { sd_tensor_free(tensor); }
+};
+using TensorPtr = std::unique_ptr<sd_tensor_t, TensorDeleter>;
+
+struct ResultDeleter {
+    void operator()(sd_result_t* result) const { sd_result_free(result); }
+};
+using ResultPtr = std::unique_ptr<sd_result_t, ResultDeleter>;
+
+struct DglCtxDeleter {
+    void operator()(sd_dgl_ctx_t* ctx) const { sd_dgl_ctx_free(ctx); }
+};
+using DglCtxPtr = std::unique_ptr<sd_dgl_ctx_t, DglCtxDeleter>;
+
+struct DglResultDeleter {
+    void operator()(sd_dgl_result_t* result) const { sd_dgl_result_free(result); }
+};
+using DglResultPtr = std::unique_ptr<sd_dgl_result_t, DglResultDeleter>;
+
+bool is_ok(sd_status_t status) {
+    return status == SD_STATUS_OK;
 }
 
-bool image_bytes(const sd_image_t& image, size_t& bytes) {
-    if (!image.data || image.width == 0 || image.height == 0 || image.channel == 0) return false;
-    const uint64_t count = static_cast<uint64_t>(image.width) * image.height * image.channel;
-    if (count > std::numeric_limits<size_t>::max()) return false;
-    bytes = static_cast<size_t>(count);
+bool set_non_empty_string(sd_opt_t* opt, const char* key, const std::string& value) {
+    if (value.empty()) return true;
+    return is_ok(sd_opt_set_string(opt, key, value.c_str()));
+}
+
+TensorPtr make_image_tensor(const visual_image& image) {
+    if (!image.data || image.width == 0 || image.height == 0 || image.channels == 0) {
+        return nullptr;
+    }
+    const uint64_t bytes =
+        static_cast<uint64_t>(image.channels) * image.width * image.height;
+    if (bytes > std::numeric_limits<size_t>::max()) return nullptr;
+    const int64_t shape[3] = {
+        static_cast<int64_t>(image.channels),
+        static_cast<int64_t>(image.width),
+        static_cast<int64_t>(image.height),
+    };
+    return TensorPtr(sd_tensor_create(
+        SD_TENSOR_U8, 3, shape, image.data, static_cast<size_t>(bytes)));
+}
+
+bool set_optional_image(sd_opt_t* opt, const char* key, const visual_image& image) {
+    if (!image.data || image.width == 0 || image.height == 0 || image.channels == 0) {
+        return true;
+    }
+    TensorPtr tensor = make_image_tensor(image);
+    if (!tensor) return false;
+    return is_ok(sd_opt_set_tensor(opt, key, tensor.get()));
+}
+
+bool set_optional_images(
+    sd_opt_t* opt, const char* key, const visual_image* images, size_t count
+) {
+    if (!images || count == 0) return true;
+    std::vector<TensorPtr> owned;
+    std::vector<const sd_tensor_t*> raw;
+    owned.reserve(count);
+    raw.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        TensorPtr tensor = make_image_tensor(images[i]);
+        if (!tensor) return false;
+        raw.push_back(tensor.get());
+        owned.push_back(std::move(tensor));
+    }
+    return is_ok(sd_opt_set_tensors(opt, key, raw.data(), raw.size()));
+}
+
+bool set_optional_video_frames(
+    sd_opt_t* opt, const char* key, const visual_image* frames, size_t count
+) {
+    if (!frames || count == 0) return true;
+    const uint32_t channels = frames[0].channels;
+    const uint32_t width = frames[0].width;
+    const uint32_t height = frames[0].height;
+    if (channels == 0 || width == 0 || height == 0) return false;
+    const uint64_t chunk_bytes_u64 = static_cast<uint64_t>(channels) * width * height;
+    if (chunk_bytes_u64 > std::numeric_limits<size_t>::max()) return false;
+    const size_t chunk_bytes = static_cast<size_t>(chunk_bytes_u64);
+
+    std::vector<const void*> chunks;
+    chunks.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!frames[i].data || frames[i].channels != channels ||
+            frames[i].width != width || frames[i].height != height) {
+            return false;
+        }
+        chunks.push_back(frames[i].data);
+    }
+    const int64_t shape[4] = {
+        static_cast<int64_t>(channels),
+        static_cast<int64_t>(width),
+        static_cast<int64_t>(height),
+        static_cast<int64_t>(count),
+    };
+    TensorPtr tensor(sd_tensor_create_from_chunks(
+        SD_TENSOR_U8, 4, shape, chunks.data(), chunks.size(), chunk_bytes));
+    if (!tensor) return false;
+    return is_ok(sd_opt_set_tensor(opt, key, tensor.get()));
+}
+
+bool copy_tensor_to_image(const sd_tensor_t* tensor, ImageBuffer& out) {
+    if (!tensor || sd_tensor_type(tensor) != SD_TENSOR_U8 || sd_tensor_rank(tensor) != 3) {
+        return false;
+    }
+    const int64_t c = sd_tensor_dim(tensor, 0);
+    const int64_t w = sd_tensor_dim(tensor, 1);
+    const int64_t h = sd_tensor_dim(tensor, 2);
+    const void* data = sd_tensor_data(tensor);
+    const size_t bytes = sd_tensor_byte_size(tensor);
+    if (!data || c <= 0 || w <= 0 || h <= 0 || bytes == 0) return false;
+    if (c > std::numeric_limits<uint32_t>::max() ||
+        w > std::numeric_limits<uint32_t>::max() ||
+        h > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    out.width = static_cast<uint32_t>(w);
+    out.height = static_cast<uint32_t>(h);
+    out.channels = static_cast<uint32_t>(c);
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    out.data.assign(ptr, ptr + bytes);
     return true;
 }
 
-bool copy_sd_images(sd_image_t* images, int count, std::vector<ImageBuffer>& output) {
-    if (!images || count <= 0) return false;
+bool copy_result_images(const sd_result_t* result, std::vector<ImageBuffer>& output) {
+    if (!result) return false;
+    const size_t count = sd_result_get_image_count(result);
+    if (count == 0) return false;
     output.clear();
-    output.reserve(static_cast<size_t>(count));
-    for (int i = 0; i < count; ++i) {
-        size_t bytes = 0;
-        if (!image_bytes(images[i], bytes)) return false;
+    output.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
         ImageBuffer item;
-        item.width = images[i].width;
-        item.height = images[i].height;
-        item.channels = images[i].channel;
-        item.data.assign(images[i].data, images[i].data + bytes);
+        if (!copy_tensor_to_image(sd_result_get_image(result, i), item)) return false;
         output.push_back(std::move(item));
     }
     return true;
 }
 
-sd_cache_mode_t cache_mode(const char* value) {
-    if (!value || std::strcmp(value, "disabled") == 0) return SD_CACHE_DISABLED;
-    if (std::strcmp(value, "easycache") == 0) return SD_CACHE_EASYCACHE;
-    if (std::strcmp(value, "ucache") == 0) return SD_CACHE_UCACHE;
-    if (std::strcmp(value, "dbcache") == 0) return SD_CACHE_DBCACHE;
-    if (std::strcmp(value, "taylorseer") == 0) return SD_CACHE_TAYLORSEER;
-    if (std::strcmp(value, "cache_dit") == 0) return SD_CACHE_CACHE_DIT;
-    if (std::strcmp(value, "spectrum") == 0) return SD_CACHE_SPECTRUM;
-    return SD_CACHE_DISABLED;
-}
-
-void apply_sample(sd_ctx_t* context, const visual_sample_params& input, sd_sample_params_t& output) {
-    sd_sample_params_init(&output);
-    output.sample_steps = std::max(1, input.steps);
-    output.guidance.txt_cfg = input.text_guidance;
-    output.guidance.img_cfg = input.image_guidance;
-    output.guidance.distilled_guidance = input.distilled_guidance;
-    output.eta = input.eta;
-    output.flow_shift = input.flow_shift;
-    if (input.sampler && input.sampler[0]) {
-        const sample_method_t method = str_to_sample_method(input.sampler);
-        if (method != SAMPLE_METHOD_COUNT) output.sample_method = method;
-    } else {
-        output.sample_method = sd_get_default_sample_method(context);
+bool copy_result_audio(const sd_result_t* result, AudioBuffer& output) {
+    const sd_audio_t* audio = sd_result_get_audio(result);
+    if (!audio || !audio->data) return true;
+    const sd_tensor_t* tensor = audio->data;
+    if (sd_tensor_type(tensor) != SD_TENSOR_F32 || sd_tensor_rank(tensor) != 2) {
+        return false;
     }
-    if (input.scheduler && input.scheduler[0]) {
-        const scheduler_t scheduler = str_to_scheduler(input.scheduler);
-        if (scheduler != SCHEDULER_COUNT) output.scheduler = scheduler;
-    } else {
-        output.scheduler = sd_get_default_scheduler(context, output.sample_method);
+    const int64_t channels = sd_tensor_dim(tensor, 0);
+    const int64_t samples = sd_tensor_dim(tensor, 1);
+    const void* data = sd_tensor_data(tensor);
+    const size_t bytes = sd_tensor_byte_size(tensor);
+    if (!data || channels <= 0 || samples < 0 || bytes != static_cast<size_t>(channels) * static_cast<size_t>(samples) * sizeof(float)) {
+        return false;
     }
+    if (channels > std::numeric_limits<uint32_t>::max()) return false;
+    output.sample_rate = audio->sample_rate;
+    output.channels = static_cast<uint32_t>(channels);
+    const auto* ptr = static_cast<const float*>(data);
+    output.data.assign(ptr, ptr + static_cast<size_t>(channels) * static_cast<size_t>(samples));
+    return true;
 }
 
-void apply_tiling(const visual_tiling_params& input, sd_tiling_params_t& output) {
-    output.enabled = input.enabled;
-    output.temporal_tiling = input.temporal;
-    output.tile_size_x = input.tile_width;
-    output.tile_size_y = input.tile_height;
-    output.target_overlap = input.overlap;
-}
-
-void apply_cache(const visual_cache_params& input, sd_cache_params_t& output) {
-    sd_cache_params_init(&output);
-    output.mode = cache_mode(input.mode);
-    output.reuse_threshold = input.reuse_threshold;
-    output.start_percent = input.start_percent;
-    output.end_percent = input.end_percent;
-}
-
-void apply_hires(const visual_hires_params& input, sd_hires_params_t& output) {
-    sd_hires_params_init(&output);
-    output.enabled = input.enabled;
-    if (input.upscaler && input.upscaler[0]) {
-        const sd_hires_upscaler_t method = str_to_sd_hires_upscaler(input.upscaler);
-        if (method != SD_HIRES_UPSCALER_COUNT) output.upscaler = method;
+bool apply_sample(sd_opt_t* opt, const char* prefix, const visual_sample_params& input) {
+    auto key = [prefix](const char* suffix) {
+        return std::string(prefix) + "." + suffix;
+    };
+    if (!is_ok(sd_opt_set_int(opt, key("steps").c_str(), std::max(1, input.steps)))) {
+        return false;
     }
-    output.scale = input.scale;
-    output.target_width = input.target_width;
-    output.target_height = input.target_height;
-    output.steps = input.steps;
-    output.denoising_strength = input.denoising_strength;
-    output.upscale_tile_size = input.tile_size;
+    if (std::isfinite(input.text_guidance) &&
+        !is_ok(sd_opt_set_float(opt, key("guidance.txt_cfg").c_str(), input.text_guidance))) {
+        return false;
+    }
+    if (std::isfinite(input.image_guidance) &&
+        !is_ok(sd_opt_set_float(opt, key("guidance.img_cfg").c_str(), input.image_guidance))) {
+        return false;
+    }
+    if (std::isfinite(input.distilled_guidance) &&
+        !is_ok(sd_opt_set_float(opt, key("guidance.distilled_guidance").c_str(), input.distilled_guidance))) {
+        return false;
+    }
+    if (std::isfinite(input.eta) &&
+        !is_ok(sd_opt_set_float(opt, key("eta").c_str(), input.eta))) {
+        return false;
+    }
+    if (std::isfinite(input.flow_shift) && input.flow_shift > 0.0f &&
+        !is_ok(sd_opt_set_float(opt, key("flow_shift").c_str(), input.flow_shift))) {
+        return false;
+    }
+    if (input.sampler && input.sampler[0] &&
+        !is_ok(sd_opt_set_string(opt, key("method").c_str(), input.sampler))) {
+        return false;
+    }
+    if (input.scheduler && input.scheduler[0] &&
+        !is_ok(sd_opt_set_string(opt, key("scheduler").c_str(), input.scheduler))) {
+        return false;
+    }
+    return true;
+}
+
+bool apply_tiling(sd_opt_t* opt, const visual_tiling_params& input) {
+    if (!is_ok(sd_opt_set_bool(opt, "vae_tiling.enabled", input.enabled))) return false;
+    if (!input.enabled) return true;
+    if (!is_ok(sd_opt_set_bool(opt, "vae_tiling.temporal_tiling", input.temporal))) return false;
+    if (input.tile_width > 0 &&
+        !is_ok(sd_opt_set_int(opt, "vae_tiling.tile_size_w", input.tile_width))) {
+        return false;
+    }
+    if (input.tile_height > 0 &&
+        !is_ok(sd_opt_set_int(opt, "vae_tiling.tile_size_h", input.tile_height))) {
+        return false;
+    }
+    if (std::isfinite(input.overlap) && input.overlap >= 0.0f && input.overlap <= 1.0f &&
+        !is_ok(sd_opt_set_float(opt, "vae_tiling.target_overlap", input.overlap))) {
+        return false;
+    }
+    return true;
+}
+
+bool apply_cache(sd_opt_t* opt, const visual_cache_params& input) {
+    if (!input.mode || !input.mode[0] || std::strcmp(input.mode, "disabled") == 0) {
+        return true;
+    }
+    if (!is_ok(sd_opt_set_string(opt, "cache.mode", input.mode))) return false;
+    if (std::isfinite(input.reuse_threshold) &&
+        !is_ok(sd_opt_set_float(opt, "cache.reuse_threshold", input.reuse_threshold))) {
+        return false;
+    }
+    if (std::isfinite(input.start_percent) && input.start_percent >= 0.0f && input.start_percent <= 1.0f &&
+        !is_ok(sd_opt_set_float(opt, "cache.start_percent", input.start_percent))) {
+        return false;
+    }
+    if (std::isfinite(input.end_percent) && input.end_percent >= 0.0f && input.end_percent <= 1.0f &&
+        !is_ok(sd_opt_set_float(opt, "cache.end_percent", input.end_percent))) {
+        return false;
+    }
+    return true;
+}
+
+bool apply_hires(sd_opt_t* opt, const visual_hires_params& input) {
+    if (!input.enabled) return true;
+    if (!is_ok(sd_opt_set_bool(opt, "hires.enabled", true))) return false;
+    if (input.upscaler && input.upscaler[0] &&
+        !is_ok(sd_opt_set_string(opt, "hires.upscaler", input.upscaler))) {
+        return false;
+    }
+    if (std::isfinite(input.scale) && input.scale > 0.0f &&
+        !is_ok(sd_opt_set_float(opt, "hires.scale", input.scale))) {
+        return false;
+    }
+    if (input.target_width > 0 &&
+        !is_ok(sd_opt_set_int(opt, "hires.target_width", input.target_width))) {
+        return false;
+    }
+    if (input.target_height > 0 &&
+        !is_ok(sd_opt_set_int(opt, "hires.target_height", input.target_height))) {
+        return false;
+    }
+    if (input.steps >= 0 &&
+        !is_ok(sd_opt_set_int(opt, "hires.steps", input.steps))) {
+        return false;
+    }
+    if (std::isfinite(input.denoising_strength) &&
+        input.denoising_strength > 0.0f && input.denoising_strength <= 1.0f &&
+        !is_ok(sd_opt_set_float(opt, "hires.denoising_strength", input.denoising_strength))) {
+        return false;
+    }
+    if (input.tile_size > 0 &&
+        !is_ok(sd_opt_set_int(opt, "hires.upscale_tile_size", input.tile_size))) {
+        return false;
+    }
+    return true;
 }
 
 std::vector<sd_lora_t> make_loras(const visual_lora* input, size_t count) {
@@ -119,59 +305,82 @@ std::vector<sd_lora_t> make_loras(const visual_lora* input, size_t count) {
     return result;
 }
 
-std::vector<sd_image_t> make_images(const visual_image* input, size_t count) {
-    std::vector<sd_image_t> result;
-    result.reserve(count);
-    for (size_t i = 0; input && i < count; ++i) result.push_back(to_sd_image(input[i]));
-    return result;
-}
-
 struct CallbackState {
     Callbacks callbacks;
 };
 
-void progress_bridge(int step, int steps, float seconds, void* data) {
-    auto* state = static_cast<CallbackState*>(data);
-    if (state && state->callbacks.progress) {
-        state->callbacks.progress(step, steps, seconds, state->callbacks.user_data);
-    }
-}
-
-void preview_bridge(int step, int frame_count, sd_image_t* frames, bool noisy, void* data) {
-    auto* state = static_cast<CallbackState*>(data);
-    if (!state || !state->callbacks.preview || !frames || frame_count <= 0) return;
+void forward_preview_frames(
+    const Callbacks& callbacks,
+    int32_t step,
+    const sd_progress_frames_t& frames,
+    bool noisy
+) {
+    if (!callbacks.preview || !frames.frames || frames.frame_count <= 0) return;
     std::vector<visual_image> views;
-    views.reserve(static_cast<size_t>(frame_count));
-    for (int i = 0; i < frame_count; ++i) {
-        views.push_back({frames[i].width, frames[i].height, frames[i].channel, frames[i].data});
+    views.reserve(static_cast<size_t>(frames.frame_count));
+    for (int i = 0; i < frames.frame_count; ++i) {
+        const sd_tensor_t* t = frames.frames[i];
+        if (!t || sd_tensor_type(t) != SD_TENSOR_U8 || sd_tensor_rank(t) != 3) continue;
+        const int64_t c = sd_tensor_dim(t, 0);
+        const int64_t w = sd_tensor_dim(t, 1);
+        const int64_t h = sd_tensor_dim(t, 2);
+        const void* data = sd_tensor_data(t);
+        if (!data || c <= 0 || w <= 0 || h <= 0) continue;
+        views.push_back({
+            static_cast<uint32_t>(w),
+            static_cast<uint32_t>(h),
+            static_cast<uint32_t>(c),
+            const_cast<uint8_t*>(static_cast<const uint8_t*>(data)),
+        });
     }
-    state->callbacks.preview(step, views.data(), views.size(), noisy, state->callbacks.user_data);
+    if (!views.empty()) {
+        callbacks.preview(step, views.data(), views.size(), noisy, callbacks.user_data);
+    }
 }
 
-std::mutex& callback_mutex() {
-    static std::mutex mutex;
-    return mutex;
+void progress_bridge(const sd_generation_progress_t* progress, void* data) {
+    auto* state = static_cast<CallbackState*>(data);
+    if (!state || !progress) return;
+    const bool is_sampling =
+        progress->stage && std::strcmp(progress->stage, "sampling") == 0;
+    if (!is_sampling || !progress->stage_data) return;
+    const auto* sampling = static_cast<const sd_sampling_progress_t*>(progress->stage_data);
+    const int32_t step = static_cast<int32_t>(progress->completed);
+    const int32_t total = static_cast<int32_t>(progress->total);
+    if (state->callbacks.progress) {
+        state->callbacks.progress(step, total, sampling->step_seconds, state->callbacks.user_data);
+    }
+    if (state->callbacks.preview) {
+        forward_preview_frames(state->callbacks, step, sampling->denoised, false);
+        forward_preview_frames(state->callbacks, step, sampling->noisy, true);
+    }
 }
 
 class CallbackScope {
 public:
-    explicit CallbackScope(Callbacks callbacks)
-        : lock_(callback_mutex()), state_{callbacks} {
-        sd_set_progress_callback(callbacks.progress ? progress_bridge : nullptr, &state_);
-        sd_set_preview_callback(
-            callbacks.preview ? preview_bridge : nullptr,
-            callbacks.preview ? PREVIEW_PROJ : PREVIEW_NONE,
-            1, true, false, &state_);
+    CallbackScope(sd_ctx_t* ctx, Callbacks callbacks)
+        : ctx_(ctx), state_{callbacks} {
+        if (ctx_ && (callbacks.progress || callbacks.preview)) {
+            sd_progress_options_t options{};
+            options.console_progress = false;
+            options.preview.mode = callbacks.preview ? "proj" : "none";
+            options.preview.interval = 1;
+            options.preview.denoised = true;
+            options.preview.noisy = false;
+            registered_ = is_ok(sd_ctx_set_progress_callback(ctx_, progress_bridge, &state_, &options));
+        }
     }
 
     ~CallbackScope() {
-        sd_set_progress_callback(nullptr, nullptr);
-        sd_set_preview_callback(nullptr, PREVIEW_NONE, 1, false, false, nullptr);
+        if (ctx_ && registered_) {
+            sd_ctx_set_progress_callback(ctx_, nullptr, nullptr, nullptr);
+        }
     }
 
 private:
-    std::unique_lock<std::mutex> lock_;
+    sd_ctx_t* ctx_ = nullptr;
     CallbackState state_;
+    bool registered_ = false;
 };
 
 class StableDiffusionModel;
@@ -194,24 +403,17 @@ public:
         std::vector<ImageBuffer>& output) override;
 
 private:
-    sd_img_gen_params_t image_params(
-        const visual_image_request& request,
-        std::vector<sd_lora_t>& loras,
-        std::vector<sd_image_t>& references,
-        std::vector<sd_image_t>& identities) const;
-
     std::shared_ptr<StableDiffusionModel> model_;
     Callbacks callbacks_;
 };
 
 class StableDiffusionModel final : public IVisualModel, public std::enable_shared_from_this<StableDiffusionModel> {
 public:
-    StableDiffusionModel(sd_ctx_t* context, upscaler_ctx_t* upscaler, adetailer_ctx_t* adetailer)
-        : context_(context), upscaler_(upscaler), adetailer_(adetailer) {}
+    StableDiffusionModel(sd_ctx_t* context, sd_upscaler_t* upscaler)
+        : context_(context), upscaler_(upscaler) {}
     ~StableDiffusionModel() override {
-        if (adetailer_) free_adetailer_ctx(adetailer_);
-        if (upscaler_) free_upscaler_ctx(upscaler_);
-        if (context_) free_sd_ctx(context_);
+        if (upscaler_) sd_upscaler_free(upscaler_);
+        if (context_) sd_ctx_free(context_);
     }
 
     std::unique_ptr<IVisualSession> create_session() override {
@@ -223,66 +425,20 @@ public:
         const bool videos = context_ && sd_ctx_supports_video_generation(context_);
         return {
             images, images, images, images, images, images,
-            videos, videos, upscaler_ != nullptr, adetailer_ != nullptr,
+            videos, videos, upscaler_ != nullptr, false,
             context_ != nullptr, context_ != nullptr,
         };
     }
 
     sd_ctx_t* context() const { return context_; }
-    upscaler_ctx_t* upscaler() const { return upscaler_; }
-    adetailer_ctx_t* adetailer() const { return adetailer_; }
+    sd_upscaler_t* upscaler() const { return upscaler_; }
     std::mutex& mutex() { return mutex_; }
 
 private:
     sd_ctx_t* context_ = nullptr;
-    upscaler_ctx_t* upscaler_ = nullptr;
-    adetailer_ctx_t* adetailer_ = nullptr;
+    sd_upscaler_t* upscaler_ = nullptr;
     std::mutex mutex_;
 };
-
-sd_img_gen_params_t StableDiffusionSession::image_params(
-    const visual_image_request& request,
-    std::vector<sd_lora_t>& loras,
-    std::vector<sd_image_t>& references,
-    std::vector<sd_image_t>& identities
-) const {
-    sd_img_gen_params_t params;
-    sd_img_gen_params_init(&params);
-    loras = make_loras(request.loras, request.lora_count);
-    references = make_images(request.reference_images, request.reference_image_count);
-    identities = make_images(request.identity_images, request.identity_image_count);
-    params.loras = loras.data();
-    params.lora_count = static_cast<uint32_t>(loras.size());
-    params.prompt = request.prompt;
-    params.negative_prompt = request.negative_prompt;
-    params.clip_skip = request.clip_skip;
-    params.init_image = to_sd_image(request.init_image);
-    params.mask_image = to_sd_image(request.mask_image);
-    params.control_image = to_sd_image(request.control_image);
-    params.control_strength = request.control_strength;
-    params.ref_images = references.data();
-    params.ref_images_count = static_cast<int>(references.size());
-    params.ref_image_args = request.reference_image_args;
-    params.pm_params.id_images = identities.data();
-    params.pm_params.id_images_count = static_cast<int>(identities.size());
-    params.pm_params.id_embed_path = request.identity_embedding;
-    params.pm_params.style_strength = request.identity_style_strength;
-    params.pulid_params.id_embedding_path = request.pulid_embedding;
-    params.pulid_params.id_weight = request.pulid_weight;
-    params.width = request.width;
-    params.height = request.height;
-    params.strength = request.strength;
-    params.seed = request.seed;
-    params.batch_count = request.batch_count;
-    params.qwen_image_layers = request.qwen_image_layers;
-    params.circular_x = request.circular_x;
-    params.circular_y = request.circular_y;
-    apply_sample(model_->context(), request.sample, params.sample_params);
-    apply_tiling(request.vae_tiling, params.vae_tiling_params);
-    apply_cache(request.cache, params.cache);
-    apply_hires(request.hires, params.hires);
-    return params;
-}
 
 bool StableDiffusionSession::cancel(visual_cancel_mode mode) {
     if (!model_->context()) return false;
@@ -299,17 +455,47 @@ bool StableDiffusionSession::generate_images(
 ) {
     if (!model_->context() || !request.prompt || request.width <= 0 || request.height <= 0) return false;
     std::lock_guard<std::mutex> model_lock(model_->mutex());
-    CallbackScope callbacks(callbacks_);
-    std::vector<sd_lora_t> loras;
-    std::vector<sd_image_t> references;
-    std::vector<sd_image_t> identities;
-    auto params = image_params(request, loras, references, identities);
-    sd_image_t* images = nullptr;
-    int count = 0;
-    const bool generated = generate_image(model_->context(), &params, &images, &count);
-    const bool copied = generated && copy_sd_images(images, count, output);
-    if (images) free_sd_images(images, count);
-    return copied;
+    CallbackScope callbacks(model_->context(), callbacks_);
+
+    OptPtr opt(sd_img_gen_opt_create());
+    if (!opt) return false;
+
+    const auto loras = make_loras(request.loras, request.lora_count);
+    bool configured =
+        is_ok(sd_opt_set_string(opt.get(), "prompt", request.prompt)) &&
+        (!request.negative_prompt ||
+         is_ok(sd_opt_set_string(opt.get(), "negative_prompt", request.negative_prompt))) &&
+        is_ok(sd_opt_set_int(opt.get(), "width", request.width)) &&
+        is_ok(sd_opt_set_int(opt.get(), "height", request.height)) &&
+        is_ok(sd_opt_set_int(opt.get(), "seed", request.seed)) &&
+        is_ok(sd_opt_set_int(opt.get(), "batch_count", std::max(1, request.batch_count))) &&
+        is_ok(sd_opt_set_int(opt.get(), "clip_skip", request.clip_skip)) &&
+        (!std::isfinite(request.strength) || request.strength < 0.0f || request.strength > 1.0f ||
+         is_ok(sd_opt_set_float(opt.get(), "strength", request.strength))) &&
+        (!std::isfinite(request.control_strength) || request.control_strength < 0.0f || request.control_strength > 1.0f ||
+         is_ok(sd_opt_set_float(opt.get(), "control_strength", request.control_strength))) &&
+        (request.qwen_image_layers <= 0 ||
+         is_ok(sd_opt_set_int(opt.get(), "qwen_image_layers", request.qwen_image_layers))) &&
+        is_ok(sd_opt_set_bool(opt.get(), "circular_x", request.circular_x)) &&
+        is_ok(sd_opt_set_bool(opt.get(), "circular_y", request.circular_y)) &&
+        set_optional_image(opt.get(), "init_image", request.init_image) &&
+        set_optional_image(opt.get(), "mask_image", request.mask_image) &&
+        set_optional_image(opt.get(), "control_image", request.control_image) &&
+        set_optional_images(opt.get(), "ref_images", request.reference_images, request.reference_image_count) &&
+        (loras.empty() || is_ok(sd_opt_set_loras(opt.get(), "loras", loras.data(), loras.size()))) &&
+        apply_sample(opt.get(), "sample", request.sample) &&
+        apply_tiling(opt.get(), request.vae_tiling) &&
+        apply_cache(opt.get(), request.cache) &&
+        apply_hires(opt.get(), request.hires);
+
+    if (!configured) return false;
+
+    sd_result_t* raw_result = nullptr;
+    if (!is_ok(sd_generate_image(model_->context(), opt.get(), &raw_result)) || !raw_result) {
+        return false;
+    }
+    ResultPtr result(raw_result);
+    return copy_result_images(result.get(), output);
 }
 
 bool StableDiffusionSession::generate_video(
@@ -318,55 +504,53 @@ bool StableDiffusionSession::generate_video(
 ) {
     if (!model_->context() || !request.prompt || request.width <= 0 || request.height <= 0) return false;
     std::lock_guard<std::mutex> model_lock(model_->mutex());
-    CallbackScope callbacks(callbacks_);
-    auto loras = make_loras(request.loras, request.lora_count);
-    auto controls = make_images(request.control_frames, request.control_frame_count);
-    sd_vid_gen_params_t params;
-    sd_vid_gen_params_init(&params);
-    params.loras = loras.data();
-    params.lora_count = static_cast<uint32_t>(loras.size());
-    params.prompt = request.prompt;
-    params.negative_prompt = request.negative_prompt;
-    params.clip_skip = request.clip_skip;
-    params.init_image = to_sd_image(request.init_image);
-    params.end_image = to_sd_image(request.end_image);
-    params.control_frames = controls.data();
-    params.control_frames_size = static_cast<int>(controls.size());
-    params.width = request.width;
-    params.height = request.height;
-    params.strength = request.strength;
-    params.seed = request.seed;
-    params.video_frames = request.frame_count;
-    params.fps = request.fps;
-    params.vace_strength = request.vace_strength;
-    params.moe_boundary = request.moe_boundary;
-    params.circular_x = request.circular_x;
-    params.circular_y = request.circular_y;
-    apply_sample(model_->context(), request.sample, params.sample_params);
-    apply_sample(model_->context(), request.high_noise_sample, params.high_noise_sample_params);
-    apply_tiling(request.vae_tiling, params.vae_tiling_params);
-    apply_cache(request.cache, params.cache);
-    apply_hires(request.hires, params.hires);
+    CallbackScope callbacks(model_->context(), callbacks_);
 
-    sd_image_t* frames = nullptr;
-    sd_audio_t* audio = nullptr;
-    int frame_count = 0;
-    const bool generated = ::generate_video(model_->context(), &params, &frames, &frame_count, &audio);
-    bool copied = generated && copy_sd_images(frames, frame_count, output.frames);
-    output.fps = static_cast<uint32_t>(std::max(0, request.fps));
-    if (copied && audio && audio->data) {
-        const uint64_t count = audio->sample_count * audio->channels;
-        if (count <= std::numeric_limits<size_t>::max()) {
-            output.audio.sample_rate = audio->sample_rate;
-            output.audio.channels = audio->channels;
-            output.audio.data.assign(audio->data, audio->data + static_cast<size_t>(count));
-        } else {
-            copied = false;
-        }
+    OptPtr opt(sd_vid_gen_opt_create());
+    if (!opt) return false;
+
+    const auto loras = make_loras(request.loras, request.lora_count);
+    bool configured =
+        is_ok(sd_opt_set_string(opt.get(), "prompt", request.prompt)) &&
+        (!request.negative_prompt ||
+         is_ok(sd_opt_set_string(opt.get(), "negative_prompt", request.negative_prompt))) &&
+        is_ok(sd_opt_set_int(opt.get(), "width", request.width)) &&
+        is_ok(sd_opt_set_int(opt.get(), "height", request.height)) &&
+        is_ok(sd_opt_set_int(opt.get(), "seed", request.seed)) &&
+        is_ok(sd_opt_set_int(opt.get(), "video_frames", std::max(1, request.frame_count))) &&
+        is_ok(sd_opt_set_int(opt.get(), "fps", std::max(1, request.fps))) &&
+        is_ok(sd_opt_set_int(opt.get(), "clip_skip", request.clip_skip)) &&
+        (!std::isfinite(request.strength) || request.strength < 0.0f || request.strength > 1.0f ||
+         is_ok(sd_opt_set_float(opt.get(), "strength", request.strength))) &&
+        (!std::isfinite(request.vace_strength) || request.vace_strength < 0.0f ||
+         is_ok(sd_opt_set_float(opt.get(), "vace_strength", request.vace_strength))) &&
+        (!std::isfinite(request.moe_boundary) || request.moe_boundary <= 0.0f || request.moe_boundary > 1.0f ||
+         is_ok(sd_opt_set_float(opt.get(), "moe_boundary", request.moe_boundary))) &&
+        is_ok(sd_opt_set_bool(opt.get(), "circular_x", request.circular_x)) &&
+        is_ok(sd_opt_set_bool(opt.get(), "circular_y", request.circular_y)) &&
+        set_optional_image(opt.get(), "init_image", request.init_image) &&
+        set_optional_image(opt.get(), "end_image", request.end_image) &&
+        set_optional_video_frames(opt.get(), "control_frames", request.control_frames, request.control_frame_count) &&
+        (loras.empty() || is_ok(sd_opt_set_loras(opt.get(), "loras", loras.data(), loras.size()))) &&
+        apply_sample(opt.get(), "sample", request.sample) &&
+        (request.high_noise_sample.steps < 0 ||
+         is_ok(sd_opt_set_int(opt.get(), "high_noise_sample.steps", request.high_noise_sample.steps))) &&
+        apply_tiling(opt.get(), request.vae_tiling) &&
+        apply_cache(opt.get(), request.cache) &&
+        apply_hires(opt.get(), request.hires);
+
+    if (!configured) return false;
+
+    sd_result_t* raw_result = nullptr;
+    if (!is_ok(sd_generate_video(model_->context(), opt.get(), &raw_result)) || !raw_result) {
+        return false;
     }
-    if (frames) free_sd_images(frames, frame_count);
-    if (audio) free_sd_audio(audio);
-    return copied;
+    ResultPtr result(raw_result);
+    if (!copy_result_images(result.get(), output.frames)) return false;
+    const int result_fps = sd_result_get_fps(result.get());
+    output.fps = static_cast<uint32_t>(result_fps > 0 ? result_fps : std::max(0, request.fps));
+    output.audio = AudioBuffer{};
+    return copy_result_audio(result.get(), output.audio);
 }
 
 bool StableDiffusionSession::upscale(
@@ -376,37 +560,27 @@ bool StableDiffusionSession::upscale(
 ) {
     if (!model_->upscaler() || !input.data || factor == 0) return false;
     std::lock_guard<std::mutex> model_lock(model_->mutex());
-    sd_image_t* images = nullptr;
-    int count = 0;
-    const bool generated = ::upscale(model_->upscaler(), to_sd_image(input), factor, &images, &count);
-    const bool copied = generated && copy_sd_images(images, count, output);
-    if (images) free_sd_images(images, count);
-    return copied;
+    OptPtr opt(sd_upscale_opt_create());
+    TensorPtr image = make_image_tensor(input);
+    if (!opt || !image || !is_ok(sd_opt_set_tensor(opt.get(), "image", image.get()))) {
+        return false;
+    }
+    sd_result_t* raw_result = nullptr;
+    if (!is_ok(sd_upscale(model_->upscaler(), opt.get(), &raw_result)) || !raw_result) {
+        return false;
+    }
+    ResultPtr result(raw_result);
+    return copy_result_images(result.get(), output);
 }
 
 bool StableDiffusionSession::adetail(
-    const visual_image& input,
-    const char* prompt,
-    const char* negative_prompt,
-    const visual_image_request& request,
-    std::vector<ImageBuffer>& output
+    const visual_image&,
+    const char*,
+    const char*,
+    const visual_image_request&,
+    std::vector<ImageBuffer>&
 ) {
-    if (!model_->adetailer() || !model_->context() || !input.data) return false;
-    std::lock_guard<std::mutex> model_lock(model_->mutex());
-    CallbackScope callbacks(callbacks_);
-    std::vector<sd_lora_t> loras;
-    std::vector<sd_image_t> references;
-    std::vector<sd_image_t> identities;
-    auto inpaint = image_params(request, loras, references, identities);
-    const sd_adetailer_params_t detail = {prompt, negative_prompt, nullptr};
-    sd_image_t* images = nullptr;
-    int count = 0;
-    const bool generated = adetail_image(
-        model_->adetailer(), model_->context(), to_sd_image(input), &detail, &inpaint,
-        &images, &count);
-    const bool copied = generated && copy_sd_images(images, count, output);
-    if (images) free_sd_images(images, count);
-    return copied;
+    return false;
 }
 
 // stable-diffusion.cpp reports every failure through its log callback; with
@@ -424,7 +598,8 @@ void install_sd_logging() {
                                  text);
                 }
             },
-            nullptr);
+            nullptr,
+            false);
     });
 }
 
@@ -437,51 +612,73 @@ public:
         const bool has_generator = !model.model.empty() || !model.diffusion_model.empty();
         sd_ctx_t* context = nullptr;
         if (has_generator) {
-            sd_ctx_params_t params;
-            sd_ctx_params_init(&params);
-            params.model_path = nullable(model.model);
-            params.diffusion_model_path = nullable(model.diffusion_model);
-            params.high_noise_diffusion_model_path = nullable(model.high_noise_diffusion_model);
-            params.uncond_diffusion_model_path = nullable(model.unconditioned_diffusion_model);
-            params.clip_l_path = nullable(model.clip_l);
-            params.clip_g_path = nullable(model.clip_g);
-            params.clip_vision_path = nullable(model.clip_vision);
-            params.t5xxl_path = nullable(model.t5xxl);
-            params.llm_path = nullable(model.llm);
-            params.llm_vision_path = nullable(model.llm_vision);
-            params.vae_path = nullable(model.vae);
-            params.audio_vae_path = nullable(model.audio_vae);
-            params.taesd_path = nullable(model.taesd);
-            params.control_net_path = nullable(model.control_net);
-            params.motion_module_path = nullable(model.motion_module);
-            params.photo_maker_path = nullable(model.photo_maker);
-            params.pulid_weights_path = nullable(model.pulid);
-            params.n_threads = static_cast<int>(runtime.n_threads);
-            params.enable_mmap = true;
-            params.flash_attn = runtime.flash_attention;
-            params.diffusion_flash_attn = runtime.flash_attention;
-            params.max_vram = nullable(runtime.max_vram);
-            params.stream_layers = runtime.stream_layers;
-            params.eager_load = runtime.eager_load;
-            params.backend = runtime.backend == "auto" ? nullptr : nullable(runtime.backend);
-            params.params_backend = nullable(runtime.params_backend);
-            if (!model.weight_type.empty()) {
-                const sd_type_t type = str_to_sd_type(model.weight_type.c_str());
-                if (type != SD_TYPE_COUNT) params.wtype = type;
+            OptPtr opt(sd_ctx_opt_create());
+            if (!opt) return nullptr;
+
+            std::string wtype_name = model.weight_type;
+            if (!wtype_name.empty() && wtype_name != "auto") {
+                const sd_type_t parsed = str_to_sd_type(wtype_name.c_str());
+                if (parsed != SD_TYPE_COUNT) {
+                    if (const char* canonical = sd_type_name(parsed)) {
+                        wtype_name = canonical;
+                    }
+                }
             }
-            context = new_sd_ctx(&params);
-            if (!context) return nullptr;
+
+            const std::string backend_str =
+                (runtime.backend.empty() || runtime.backend == "auto") ? "" : runtime.backend;
+
+            const bool configured =
+                set_non_empty_string(opt.get(), "model_path", model.model) &&
+                set_non_empty_string(opt.get(), "diffusion_model_path", model.diffusion_model) &&
+                set_non_empty_string(opt.get(), "high_noise_diffusion_model_path", model.high_noise_diffusion_model) &&
+                set_non_empty_string(opt.get(), "uncond_diffusion_model_path", model.unconditioned_diffusion_model) &&
+                set_non_empty_string(opt.get(), "clip_l_path", model.clip_l) &&
+                set_non_empty_string(opt.get(), "clip_g_path", model.clip_g) &&
+                set_non_empty_string(opt.get(), "clip_vision_path", model.clip_vision) &&
+                set_non_empty_string(opt.get(), "t5xxl_path", model.t5xxl) &&
+                set_non_empty_string(opt.get(), "llm_path", model.llm) &&
+                set_non_empty_string(opt.get(), "llm_vision_path", model.llm_vision) &&
+                set_non_empty_string(opt.get(), "vae_path", model.vae) &&
+                set_non_empty_string(opt.get(), "audio_vae_path", model.audio_vae) &&
+                set_non_empty_string(opt.get(), "taesd_path", model.taesd) &&
+                set_non_empty_string(opt.get(), "control_net_path", model.control_net) &&
+                set_non_empty_string(opt.get(), "max_vram", runtime.max_vram) &&
+                set_non_empty_string(opt.get(), "backend", backend_str) &&
+                set_non_empty_string(opt.get(), "params_backend", runtime.params_backend) &&
+                set_non_empty_string(opt.get(), "wtype", wtype_name) &&
+                is_ok(sd_opt_set_int(opt.get(), "n_threads", static_cast<int64_t>(runtime.n_threads))) &&
+                is_ok(sd_opt_set_bool(opt.get(), "enable_mmap", true)) &&
+                is_ok(sd_opt_set_bool(opt.get(), "flash_attn", runtime.flash_attention)) &&
+                is_ok(sd_opt_set_bool(opt.get(), "diffusion_flash_attn", runtime.flash_attention)) &&
+                is_ok(sd_opt_set_bool(opt.get(), "eager_load", runtime.eager_load));
+
+            if (!configured || !is_ok(sd_ctx_create(opt.get(), &context)) || !context) {
+                if (context) sd_ctx_free(context);
+                return nullptr;
+            }
         }
 
-        const char* backend = runtime.backend == "auto" ? nullptr : nullable(runtime.backend);
-        upscaler_ctx_t* upscaler = model.upscaler.empty()
-            ? nullptr
-            : new_upscaler_ctx(model.upscaler.c_str(), false, runtime.n_threads, 0, backend, nullable(runtime.params_backend));
-        adetailer_ctx_t* adetailer = model.adetailer.empty()
-            ? nullptr
-            : new_adetailer_ctx(model.adetailer.c_str(), runtime.n_threads, backend, nullable(runtime.params_backend));
-        if (!context && !upscaler && !adetailer) return nullptr;
-        return std::make_shared<StableDiffusionModel>(context, upscaler, adetailer);
+        sd_upscaler_t* upscaler = nullptr;
+        if (!model.upscaler.empty()) {
+            OptPtr opt(sd_upscaler_opt_create());
+            const std::string backend_str =
+                (runtime.backend.empty() || runtime.backend == "auto") ? "" : runtime.backend;
+            if (!opt ||
+                !is_ok(sd_opt_set_string(opt.get(), "model_path", model.upscaler.c_str())) ||
+                !is_ok(sd_opt_set_int(opt.get(), "n_threads", static_cast<int64_t>(runtime.n_threads))) ||
+                !set_non_empty_string(opt.get(), "backend", backend_str) ||
+                !set_non_empty_string(opt.get(), "params_backend", runtime.params_backend) ||
+                !is_ok(sd_upscaler_create(opt.get(), &upscaler)) ||
+                !upscaler) {
+                if (upscaler) sd_upscaler_free(upscaler);
+                if (context) sd_ctx_free(context);
+                return nullptr;
+            }
+        }
+
+        if (!context && !upscaler) return nullptr;
+        return std::make_shared<StableDiffusionModel>(context, upscaler);
     }
 };
 
@@ -495,8 +692,38 @@ public:
 } // namespace
 
 bool preprocess_canny(visual_image& image, float high, float low, bool inverse) {
-    if (!image.data || image.width == 0 || image.height == 0 || image.channels == 0) return false;
-    return ::preprocess_canny(to_sd_image(image), high, low, 0.5f, 1.0f, inverse);
+    TensorPtr input_tensor = make_image_tensor(image);
+    if (!input_tensor) return false;
+    DglCtxPtr dgl_ctx(sd_dgl_ctx_create_once());
+    if (!dgl_ctx) return false;
+
+    const std::string script =
+        "fn main(img) { return image::canny(img, high_threshold=" + std::to_string(high) +
+        ", low_threshold=" + std::to_string(low) +
+        ", weak=0.5, strong=1.0, invert=" + std::string(inverse ? "true" : "false") + ") }";
+
+    sd_dgl_input_t binding{};
+    binding.name = "img";
+    binding.kind = SD_DGL_INPUT_TENSOR;
+    binding.value.tensor = input_tensor.get();
+
+    sd_dgl_result_t* raw_result = nullptr;
+    if (!is_ok(sd_dgl_run(dgl_ctx.get(), script.c_str(), &binding, 1, &raw_result)) || !raw_result) {
+        return false;
+    }
+    DglResultPtr result(raw_result);
+    const sd_tensor_t* out_tensor = sd_dgl_value_tensor(sd_dgl_result_root(result.get()));
+    if (!out_tensor || sd_tensor_type(out_tensor) != SD_TENSOR_U8 || sd_tensor_rank(out_tensor) != 3) {
+        return false;
+    }
+    const size_t expected_bytes =
+        static_cast<size_t>(image.channels) * image.width * image.height;
+    const void* out_data = sd_tensor_data(out_tensor);
+    if (!out_data || sd_tensor_byte_size(out_tensor) != expected_bytes) {
+        return false;
+    }
+    std::memcpy(image.data, out_data, expected_bytes);
+    return true;
 }
 
 } // namespace visual

@@ -29,6 +29,7 @@ NESTED_SUBMODULES = (
     "ggml",
     "thirdparty/libwebp",
     "thirdparty/libwebm",
+    "thirdparty/cutlass",
     "examples/server/frontend",
 )
 

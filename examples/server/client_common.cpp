@@ -88,7 +88,9 @@ std::string Client::post_json(
     const std::string& path, const Json& body, const httplib::Headers& extra_headers
 ) {
     httplib::Headers headers = headers_;
-    headers.insert(extra_headers.begin(), extra_headers.end());
+    for (const auto& kv : extra_headers) {
+        headers.emplace(kv.first, kv.second);
+    }
     return checked_body(client_.Post(path, headers, body.dump(), "application/json; charset=utf-8"));
 }
 

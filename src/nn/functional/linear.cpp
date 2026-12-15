@@ -42,7 +42,7 @@ ggml_tensor* linear(
             "] shapes");
     }
     ggml_tensor* output = ggml_mul_mat(ctx, matmul_weight, matmul_input);
-    ggml_mul_mat_set_prec(output, GGML_PREC_F32);
+    ggml_prec_set_acc(output, GGML_PREC_F32);
     if (bias) output = ggml_add(ctx, output, ggml_reshape_2d(ctx, bias, bias->ne[0], 1));
     return output;
 }

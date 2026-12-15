@@ -679,26 +679,13 @@ void run_conv_1d_test(ggml_backend_t backend, ggml_backend_t cpu_backend, const 
                     std::vector<float> output_test(dst_count);
                     get_tensor_data(dst_test, output_test.data(), dst_count);
 
-                    std::vector<float> output_ref_reordered = output_ref;
-                    if (batch > 1) {
-                        for (int64_t b = 0; b < batch; ++b) {
-                            for (int64_t c = 0; c < C_out; ++c) {
-                                for (int64_t ow = 0; ow < L_out; ++ow) {
-                                    int64_t idx_ref = c * (batch * L_out) + b * L_out + ow;
-                                    int64_t idx_test = b * (C_out * L_out) + c * L_out + ow;
-                                    output_ref_reordered[idx_test] = output_ref[idx_ref];
-                                }
-                            }
-                        }
-                    }
-
                     float tolerance = 9e-2f; // Base tolerance is F16 weight precision since CPU reference weights are always F16
                     if (w_type == GGML_TYPE_F16 && x_type == GGML_TYPE_F16) {
                         tolerance = 3e-1f;
                     }
 
                     std::string test_name = "Conv 1D (C_out=" + std::to_string(C_out) + ",s=" + std::to_string(stride) + ",d=" + std::to_string(dilation) + ",p=" + std::to_string(padding) + ") (" + w_prec + "," + x_prec + ") (" + backend_name + ")";
-                    verify_results(test_name, output_ref_reordered.data(), output_test.data(), dst_count, tolerance);
+                    verify_results(test_name, output_ref.data(), output_test.data(), dst_count, tolerance);
 
                     if (do_benchmark) {
                         std::cout << "    Baseline Exec Time:  " << base_avg_time_us << " us\n"

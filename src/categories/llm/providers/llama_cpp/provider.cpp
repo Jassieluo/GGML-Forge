@@ -8,7 +8,7 @@
 #include "mtmd.h"
 #include "sampling.h"
 
-#include "nlohmann/json.hpp"
+#include "json.h"
 
 #include <algorithm>
 #include <array>
@@ -326,14 +326,20 @@ bool LlamaSession::generate_chat_oaicompat(
 ) {
     if (!sink || chat.messages_json.empty() || !model_->chat_templates()) return false;
     try {
-        using Json = nlohmann::ordered_json;
-        const Json messages = Json::parse(chat.messages_json);
-        const Json tools = Json::parse(chat.tools_json.empty() ? "[]" : chat.tools_json);
+        const common_json messages = common_json::parse(chat.messages_json);
+        const common_json tools = common_json::parse(chat.tools_json.empty() ? "[]" : chat.tools_json);
 
         common_chat_templates_inputs inputs;
         inputs.messages = common_chat_msgs_parse_oaicompat(messages);
         inputs.tools = common_chat_tools_parse_oaicompat(tools);
-        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(chat.tool_choice);
+        if (!chat.tool_choice.empty()) {
+            const common_json tool_choice = chat.tool_choice.front() == '{'
+                ? common_json::parse(chat.tool_choice)
+                : common_json(chat.tool_choice);
+            inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
+        } else {
+            inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+        }
         inputs.parallel_tool_calls = chat.parallel_tool_calls;
         inputs.enable_thinking = chat.enable_thinking;
         inputs.use_jinja = true;
@@ -342,7 +348,7 @@ bool LlamaSession::generate_chat_oaicompat(
         const common_chat_params chat_params =
             common_chat_templates_apply(model_->chat_templates(), inputs);
         GenerationRequest prepared = parameters;
-        prepared.prompt = chat_params.prompt;
+        prepared.prompt = chat_params.prompt.str();
         std::string generated;
         if (!generate_text(prepared, [&](const char* text, size_t length) {
                 generated.append(text, length);
@@ -356,10 +362,8 @@ bool LlamaSession::generate_chat_oaicompat(
         }
 
         common_chat_parser_params parser(chat_params);
-        parser.parse_tool_calls = !inputs.tools.empty() &&
-            inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
-        if (!chat_params.parser.empty()) parser.parser.load(chat_params.parser);
-        common_chat_msg result = common_chat_parse(generated, false, parser);
+        parser.parser = chat_params.parser;
+        common_chat_msg result = common_chat_parse(common_chat_input(generated), false, parser);
         result.role = "assistant";
         std::vector<std::string> ids;
         result.set_tool_call_ids(ids, [] {
@@ -453,7 +457,8 @@ bool LlamaSession::generate_content(const GenerationRequest& request, TextSink s
             multimodal,
             static_cast<const unsigned char*>(part.data),
             part.size,
-            false);
+            false,
+            mtmd_helper_init_opt_default());
         if (decoded.video_ctx) mtmd_helper_video_free(decoded.video_ctx);
         if (!decoded.bitmap) return false;
         const bool audio = mtmd_bitmap_is_audio(decoded.bitmap);

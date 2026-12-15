@@ -47,6 +47,8 @@ inline bool ggml_ops_ext_bridge_cuda_dequantize(
 ) {
     return g_bridge_cuda_dequantize && g_bridge_cuda_dequantize(backend, src, dst, dst_type);
 }
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
 #include "ggml-cuda/convert.cuh"
 #undef CUDA_CHECK
 #define CUDA_CHECK(err)                                                        \

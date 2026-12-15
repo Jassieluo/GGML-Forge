@@ -1,204 +1,86 @@
 #include "htp-tensor.h"
 
-#include <qurt.h>
-#include <qurt_memory.h>
+#include <string.h>
 
-#include "hex-common.h"
+#include "dma-copy.h"
 #include "hex-utils.h"
-#include "hex-fastdiv.h"
-#include "hex-profile.h"
-#include "htp-ctx.h"
-#include "work-queue.h"
 
-struct l2flush_task {
-    struct htp_thread_trace * trace;
-    uint32_t start;
-    uint32_t end;
-    uint32_t chunk_size;
-    uint32_t ti;
-};
+#define HTP_TENSOR_READ_SMALL_BYTES 256
 
-static void l2flush_thread_worker(unsigned int n, unsigned int i, void * data) {
-    struct l2flush_task * task = (struct l2flush_task *) data;
-    const uint32_t start = task->start;
-    const uint32_t end   = task->end;
-    const uint32_t ti    = task->ti;
-    const uint32_t chunk_size = task->chunk_size;
-
-    const uint32_t thread_s = start + i * chunk_size;
-    if (thread_s >= end) {
+static inline void htp_tensor_read_l2flush(const htp_thread_t * th, uintptr_t start, size_t len) {
+    const uintptr_t s = hex_align_down(start, HEX_L2_LINE_SIZE);
+    const uintptr_t e = hex_align_up(start + len, HEX_L2_LINE_SIZE);
+    if (e <= s) {
         return;
     }
-    uint32_t thread_e = thread_s + chunk_size;
-    if (thread_e > end) {
-        thread_e = end;
-    }
-
-    struct htp_thread_trace * tr = &task->trace[i];
-    htp_trace_event_start(tr, HTP_TRACE_EVT_L2FLUSH, ti);
-    hex_l2flush((void *) (uintptr_t) thread_s, thread_e - thread_s);
-    htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, ti);
+    htp_trace_event_start(th->trace, HTP_TRACE_EVT_L2FLUSH, 0);
+    hex_l2flush((void *) s, e - s);
+    htp_trace_event_stop(th->trace, HTP_TRACE_EVT_L2FLUSH, 0);
 }
 
-static void flush_all_dcache(struct htp_context * ctx) {
-    struct htp_thread_trace * tr = &ctx->trace[0];
-    htp_trace_event_start(tr, HTP_TRACE_EVT_L2FLUSH, 0);
-    qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
-    hex_l2fetch_block(ctx, ctx->footprint);
-    htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, 0);
-    bitmap_reset(ctx->dirty_map, HTP_OP_MAX_TENSORS);
-}
-
-static void flush_tensor_range(struct htp_context * ctx, const struct htp_tensor * t) {
-    struct htp_thread_trace * tr = &ctx->trace[0];
-
-    if (t->size > HEX_L2_FLUSH_WQ_THRESHOLD && ctx->n_threads > 1) {
-        struct l2flush_task task;
-        task.start = hex_align_down((size_t) t->data, HEX_L2_LINE_SIZE);
-        task.end   = hex_align_up((size_t) t->data + t->size, HEX_L2_LINE_SIZE);
-        task.ti    = t->ti;
-        task.trace = ctx->trace;
-
-        const uint32_t total_size = task.end - task.start;
-        const uint32_t n_blocks   = (total_size + HEX_L2_BLOCK_SIZE - 1) / HEX_L2_BLOCK_SIZE;
-        const uint32_t blocks_per_thread = fastdiv(n_blocks + ctx->n_threads - 1, &ctx->n_threads_div);
-        task.chunk_size = blocks_per_thread * HEX_L2_BLOCK_SIZE;
-
-        work_queue_run(ctx->work_queue, l2flush_thread_worker, &task, ctx->n_threads);
-    } else {
-        htp_trace_event_start(tr, HTP_TRACE_EVT_L2FLUSH, t->ti);
-        hex_l2flush((void *) t->data, t->size);
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, t->ti);
+size_t htp_tensor_read(const htp_thread_t * th, void * dst, size_t dst_size, const struct htp_tensor * src) {
+    if (!th || !dst || !src) {
+        return 0;
     }
 
-    htp_tensor_make_clean(t, ctx->dirty_map);
-}
-
-void htp_tensor_flush(struct htp_context * ctx, const struct htp_tensor * t) {
-    if (!bitmap_test(ctx->dirty_map, t->ti)) {
-        return;
+    const uint32_t ne0 = src->ne[0];
+    const uint32_t ne1 = src->ne[1];
+    const uint32_t ne2 = src->ne[2];
+    const uint32_t ne3 = src->ne[3];
+    if (ne0 == 0 || ne1 == 0 || ne2 == 0 || ne3 == 0) {
+        return 0;
     }
 
-    if (t->size > HEX_L2_FLUSH_ALL_THRESHOLD) {
-        flush_all_dcache(ctx);
-        return;
+    const uint32_t row_bytes = htp_tensor_get_row_size(src->type, ne0);
+    if (row_bytes == 0 || (row_bytes % ne0) != 0) {
+        return 0;
     }
 
-    flush_tensor_range(ctx, t);
-}
-
-// One dirty tensor's line-aligned range, placed in the flattened global block space.
-struct l2flush_range {
-    uint32_t start;       // line-aligned start address
-    uint32_t end;         // line-aligned end address
-    uint32_t block_first; // global block index of this range's first block
-    uint32_t n_blocks;    // number of HEX_L2_BLOCK_SIZE chunks (last may be partial)
-};
-
-struct l2flush_multi_task {
-    struct htp_thread_trace * trace;
-    struct l2flush_range      ranges[HTP_OP_MAX_INPUTS];
-    uint32_t                  n_ranges;
-    uint32_t                  total_blocks;
-    uint32_t                  blocks_per_thread;
-};
-
-static void l2flush_multi_worker(unsigned int n, unsigned int i, void * data) {
-    (void) n;
-    struct l2flush_multi_task * task = (struct l2flush_multi_task *) data;
-
-    const uint32_t gb_first = i * task->blocks_per_thread;
-    uint32_t       gb_last  = gb_first + task->blocks_per_thread;
-    if (gb_last > task->total_blocks) {
-        gb_last = task->total_blocks;
-    }
-    if (gb_first >= gb_last) {
-        return;
+    const uint32_t elem_size   = row_bytes / ne0;
+    const size_t   nrows       = (size_t) ne1 * ne2 * ne3;
+    const size_t   total_bytes = (size_t) row_bytes * nrows;
+    if (total_bytes > dst_size) {
+        return 0;
     }
 
-    struct htp_thread_trace * tr = &task->trace[i];
-    htp_trace_event_start(tr, HTP_TRACE_EVT_L2FLUSH, gb_first);
+    const uintptr_t dst_addr  = (uintptr_t) dst;
+    const bool      is_contig = htp_tensor_is_contiguous(src, elem_size);
 
-    for (uint32_t r = 0; r < task->n_ranges; r++) {
-        const struct l2flush_range * rg = &task->ranges[r];
-        const uint32_t rb_first = rg->block_first;
-        const uint32_t rb_last  = rg->block_first + rg->n_blocks;
-
-        const uint32_t lo = gb_first > rb_first ? gb_first : rb_first;
-        const uint32_t hi = gb_last  < rb_last  ? gb_last  : rb_last;
-        if (lo >= hi) {
-            continue;
+    if (!htp_tensor_is_extended(src) && is_contig && total_bytes <= HTP_TENSOR_READ_SMALL_BYTES) {
+        if (!(src->flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_FENCE))) {
+            htp_tensor_read_l2flush(th, (uintptr_t) src->data, total_bytes);
         }
-
-        const uint32_t s = rg->start + (lo - rb_first) * HEX_L2_BLOCK_SIZE;
-        uint32_t       e = rg->start + (hi - rb_first) * HEX_L2_BLOCK_SIZE;
-        if (e > rg->end) {
-            e = rg->end;
-        }
-        hex_l2flush((void *) (uintptr_t) s, e - s);
+        memcpy(dst, (const void *) (uintptr_t) src->data, total_bytes);
+        return total_bytes;
     }
 
-    htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, gb_first);
-}
+    htp_tensor_read_l2flush(th, dst_addr, total_bytes);
 
-void htp_tensor_flush_all(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n) {
-    uint64_t total_dirty = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        const struct htp_tensor * t = tensors[i];
-        if (t && bitmap_test(ctx->dirty_map, t->ti)) {
-            total_dirty += t->size;
-        }
-    }
-
-    if (total_dirty == 0) {
-        return;
-    }
-
-    if (total_dirty > HEX_L2_FLUSH_ALL_THRESHOLD) {
-        flush_all_dcache(ctx);
-        return;
-    }
-
-    // Aggregate is small enough to walk. Thread it across all dirty ranges at once
-    // when it is worth the dispatch, otherwise flush sequentially.
-    if (total_dirty > HEX_L2_FLUSH_WQ_THRESHOLD && ctx->n_threads > 1) {
-        struct l2flush_multi_task task;
-        task.trace    = ctx->trace;
-        task.n_ranges = 0;
-
-        uint32_t block_acc = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            const struct htp_tensor * t = tensors[i];
-            if (!t || !bitmap_test(ctx->dirty_map, t->ti)) {
-                continue;
+    dma_queue * dma_q = th->dma_q;
+    if (ne0 > 1 && src->nb[0] != elem_size) {
+        dma_addr_t cur_dst = (dma_addr_t) dst_addr;
+        for (uint32_t i3 = 0; i3 < ne3; ++i3) {
+            for (uint32_t i2 = 0; i2 < ne2; ++i2) {
+                for (uint32_t i1 = 0; i1 < ne1; ++i1) {
+                    const dma_addr_t cur_src = src->data +
+                        (dma_addr_t) i1 * src->nb[1] +
+                        (dma_addr_t) i2 * src->nb[2] +
+                        (dma_addr_t) i3 * src->nb[3];
+                    dma_cpy_push_2d_chunked(dma_q, cur_dst, cur_src, elem_size, src->nb[0], elem_size, ne0);
+                    cur_dst += row_bytes;
+                }
             }
-            // Clear as we go: dedups a tensor passed as multiple srcs (e.g. mul(x,x)).
-            htp_tensor_make_clean(t, ctx->dirty_map);
-
-            struct l2flush_range * rg = &task.ranges[task.n_ranges++];
-            rg->start = hex_align_down((size_t) t->data, HEX_L2_LINE_SIZE);
-            rg->end   = hex_align_up((size_t) t->data + t->size, HEX_L2_LINE_SIZE);
-            rg->block_first = block_acc;
-            rg->n_blocks = (rg->end - rg->start + HEX_L2_BLOCK_SIZE - 1) / HEX_L2_BLOCK_SIZE;
-            block_acc += rg->n_blocks;
         }
-
-        task.total_blocks      = block_acc;
-        task.blocks_per_thread = fastdiv(block_acc + ctx->n_threads - 1, &ctx->n_threads_div);
-
-        work_queue_run(ctx->work_queue, l2flush_multi_worker, &task, ctx->n_threads);
-        return;
+    } else {
+        struct htp_tensor dst_t = *src;
+        dst_t.data  = (dma_addr_t) dst_addr;
+        dst_t.nb[0] = elem_size;
+        dst_t.nb[1] = row_bytes;
+        dst_t.nb[2] = row_bytes * ne1;
+        dst_t.nb[3] = dst_t.nb[2] * ne2;
+        dma_cpy_sametype_sameshape(dma_q, &dst_t, src, elem_size);
     }
+    dma_queue_flush(dma_q);
 
-    struct htp_thread_trace * tr = &ctx->trace[0];
-    for (uint32_t i = 0; i < n; i++) {
-        const struct htp_tensor * t = tensors[i];
-        if (!t || !bitmap_test(ctx->dirty_map, t->ti)) {
-            continue;
-        }
-        htp_trace_event_start(tr, HTP_TRACE_EVT_L2FLUSH, t->ti);
-        hex_l2flush((void *) t->data, t->size);
-        htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, t->ti);
-        htp_tensor_make_clean(t, ctx->dirty_map);
-    }
+    return total_bytes;
 }

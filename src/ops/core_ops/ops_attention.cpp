@@ -17,7 +17,7 @@ ggml_tensor *try_flash_attention(ggml_context *ctx, ggml_tensor *q,
 
   ggml_tensor *flash =
       ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
-  ggml_flash_attn_ext_set_prec(flash, GGML_PREC_F32);
+  ggml_prec_set_acc(flash, GGML_PREC_F32);
   if (!ggml_backend_supports_op(backend, flash)) {
     return nullptr;
   }

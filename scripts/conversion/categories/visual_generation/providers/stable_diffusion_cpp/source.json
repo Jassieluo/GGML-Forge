@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "stable_diffusion_cpp_commit": "b2906939774dc73453467215c80390404d0a2701",
+  "stable_diffusion_cpp_commit": "bb5af6a8ae0eb55b76586a1b0874e11dfdd701b3",
   "scripts": [
     "convert_fp8_scale_to_bf16.py",
     "convert_qwen3_vl.py",

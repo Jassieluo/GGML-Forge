@@ -22,12 +22,19 @@ def verify(upstream: Path) -> None:
     if not cmake.is_file():
         raise PatchConflict(f"missing stable-diffusion.cpp CMakeLists.txt: {cmake}")
     text = cmake.read_text(encoding="utf-8")
-    required = (
-        "if (NOT TARGET ggml)",
-        "add_subdirectory(ggml)",
-        "set(SD_LIB stable-diffusion)",
-    )
-    missing = [contract for contract in required if contract not in text]
+    ggml_cmake = upstream / "cmake" / "ggml.cmake"
+    if not ggml_cmake.is_file():
+        raise PatchConflict(f"missing stable-diffusion.cpp cmake/ggml.cmake: {ggml_cmake}")
+    ggml_text = ggml_cmake.read_text(encoding="utf-8")
+
+    missing = []
+    if "set(SD_LIB stable-diffusion)" not in text:
+        missing.append("set(SD_LIB stable-diffusion)")
+    if "SD_USE_UPSTREAM_GGML" not in text or "SD_USE_UPSTREAM_GGML" not in ggml_text:
+        missing.append("SD_USE_UPSTREAM_GGML")
+    for contract in ("if(NOT TARGET ggml", "add_subdirectory("):
+        if contract not in ggml_text:
+            missing.append(contract)
     if missing:
         raise PatchConflict(
             "stable-diffusion.cpp no longer supports the Forge parent-GGML bridge: "

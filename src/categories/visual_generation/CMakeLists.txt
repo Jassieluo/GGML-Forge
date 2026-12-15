@@ -4,6 +4,7 @@ set(SD_WEBM OFF CACHE BOOL "" FORCE)
 set(SD_BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 set(SD_BUILD_SHARED_GGML_LIB OFF CACHE BOOL "" FORCE)
 set(SD_USE_SYSTEM_GGML OFF CACHE BOOL "" FORCE)
+set(SD_USE_UPSTREAM_GGML ON CACHE BOOL "" FORCE)
 
 if (NOT TARGET ggml)
     message(FATAL_ERROR "visual generation requires the project root ggml target")
