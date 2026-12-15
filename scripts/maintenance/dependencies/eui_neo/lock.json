@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "eui_neo_commit": "fce99a49d1ceccfa6653c62d527dcd141356ddcf",
-  "eui_neo_describe": "v0.5.2-4-gfce99a4",
-  "eui_neo_tree": "fe4b04eb18b7771cbf98f1b55ab65a8ab58d496b",
+  "eui_neo_commit": "94b51acc7288d3fbbeaf51e6c2b6c92feb0da372",
+  "eui_neo_describe": "v0.6.7-4-g94b51ac",
+  "eui_neo_tree": "d049546cb427773353ce77ce75b3d74ca4249f80",
   "patch_revision": 0
 }
