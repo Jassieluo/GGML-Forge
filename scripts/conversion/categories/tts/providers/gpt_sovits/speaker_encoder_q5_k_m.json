@@ -1,5 +1,5 @@
 {
-  "name": "GPT-SoVITS ERes2NetV2 Q4 quality policy",
+  "name": "GPT-SoVITS ERes2NetV2 Q5_K_M quality policy",
   "rules": [
     {
       "name": "^(input|stage1|stage2|stage3|stage3_downsample|stage4_downsample|output_fusion)\\.|\\.fusions\\.",
@@ -7,7 +7,7 @@
     },
     {
       "role": ["conv2d_weight"],
-      "types": ["Q6_K", "Q5_K", "IQ4_NL", "Q8_0", "F16"]
+      "types": ["Q6_K", "Q5_K", "Q8_0", "F16"]
     }
   ]
 }

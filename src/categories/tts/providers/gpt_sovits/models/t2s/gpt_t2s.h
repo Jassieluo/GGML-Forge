@@ -72,6 +72,7 @@ struct T2SModel : public nn::Module<T2SModel> {
     T2SModel();
     ~T2SModel();
 
+    void apply_sensitivity();
     void ensure_position_cache(int text_needed, int audio_needed);
 
     bool read_metadata(const struct gguf_context* ctx_gguf);

@@ -260,8 +260,9 @@ bool VITSModel::configure_modules() {
 
     if (auto* classic = dynamic_cast<VITSModelClassic*>(this)) {
         mark_high_weights(classic->flow);
-        mark_high_weights(semantic.mrte);
-        mark_high_weights(semantic.output_encoder);
+        mark_high_weights(semantic);
+    } else if (auto* cfm = dynamic_cast<VITSModelCFM*>(this)) {
+        cfm->bridge_projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     }
     return true;
 }

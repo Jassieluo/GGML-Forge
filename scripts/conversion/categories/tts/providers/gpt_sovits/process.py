@@ -1511,13 +1511,13 @@ Examples:
         parser.error("--version is required for T2S and VITS conversion")
 
     policy_path = args.quant_policy
-    if args.quantize.upper() in ("Q4_K_M", "Q4_K", "Q4_0") and not policy_path:
+    if args.quantize.upper() in ("Q5_K_M", "Q4_K_M", "Q4_K", "Q4_0") and not policy_path:
         bundled_policies = {
-            "speaker_encoder": "speaker_encoder_q4.json",
+            "speaker_encoder": "speaker_encoder_q5_k_m.json",
             "t2s": "t2s_q4.json",
             "hubert": "hubert_q4.json",
             "bert": "bert_q4.json",
-            "vits": "vits_cfm_q4.json" if args.version in ("v3", "v4", "v5dev", "v5turbo") else "vits_classic_q4.json",
+            "vits": "vits_cfm_q4.json" if args.version in ("v3", "v4", "v5dev", "v5turbo") else "vits_classic_q5_k_m.json",
         }
         policy_filename = bundled_policies.get(args.model_type)
         if policy_filename:

@@ -110,6 +110,7 @@ int main(int argc, char** argv) {
             if (hidden % heads != 0) throw std::invalid_argument("hidden_dim must be divisible by heads");
             gpt_sovits::T2SModel model;
             model.decoder.reset(layers, heads, hidden / heads, nn::ActivationType::RELU, 1e-5f);
+            model.apply_sensitivity();
             std::cout << model.schema().to_json() << '\n'; return 0;
         }
         if (architecture == "vits") {

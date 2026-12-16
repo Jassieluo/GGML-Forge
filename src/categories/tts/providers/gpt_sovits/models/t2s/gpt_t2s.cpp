@@ -140,8 +140,21 @@ struct T2SModel::DecodeScratch {
     }
 };
 
-T2SModel::T2SModel() = default;
+T2SModel::T2SModel() { apply_sensitivity(); }
 T2SModel::~T2SModel() = default;
+
+void T2SModel::apply_sensitivity() {
+    predict.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    bert_proj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    if (!decoder.layers.empty()) {
+        for (size_t idx : {size_t{0}, decoder.layers.size() - 1}) {
+            decoder.layers[idx].self_attn.v_proj.weight.set_sensitivity(
+                nn::Parameter::Sensitivity::high);
+            decoder.layers[idx].self_attn.out_proj.weight.set_sensitivity(
+                nn::Parameter::Sensitivity::high);
+        }
+    }
+}
 
 bool T2SModel::load(const std::string& path, ggml_backend_t backend) {
     if (!backend) return false;
@@ -184,6 +197,7 @@ bool T2SModel::load(const std::string& path, ggml_backend_t backend) {
     }
     const int model_hidden_dim = metadata_hidden_dim;
     decoder.reset(n_layers, n_heads, model_hidden_dim / n_heads, nn::ActivationType::RELU, 1e-5f);
+    apply_sensitivity();
 
     nn::io::LoadResult loaded = nn::io::load_into(*this, *source, backend);
     if (!loaded) {

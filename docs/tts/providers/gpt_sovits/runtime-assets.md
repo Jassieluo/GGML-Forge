@@ -7,7 +7,11 @@
 
 Paths inside a config are resolved relative to that config file.
 
-The maintained GPT-SoVITS runtime set uses version-qualified Q4 filenames.
+The maintained GPT-SoVITS quantized composition configs use `*-q4.json`
+names, while individual GGUF weight filenames accurately reflect their actual
+precision mix: classic VITS and ERes2NetV2 use `_q5_k_m.gguf` (5/6/8-bit mix
+with no 4-bit weights), whereas BERT, CNHuBERT, T2S, G2PW, and CFM VITS
+(`v3`/`v4`/`v5dev`/`v5turbo`) use `_q4_k_m.gguf` or `_q4_0.gguf`.
 Shared BERT and CNHuBERT weights keep provider-level names; T2S, VITS, and the
 ERes2NetV2 speaker encoder include their model family/version in the filename.
 

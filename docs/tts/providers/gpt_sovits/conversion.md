@@ -41,13 +41,16 @@ its preceding Conv2D and emits the 20480-dimensional `forward3` encoder:
 python scripts/conversion/categories/tts/providers/gpt_sovits/process.py `
   --model-type speaker_encoder `
   --src GPT_SoVITS/pretrained_models/sv/pretrained_eres2netv2w24s4ep4.ckpt `
-  --output models/tts/gpt_sovits/weights/speaker_encoder/eres2net_v2_q4_0.gguf `
-  --quantize Q4_0 `
-  --quant-policy scripts/conversion/categories/tts/providers/gpt_sovits/speaker_encoder_q4.json
+  --output models/tts/gpt_sovits/weights/speaker_encoder/eres2net_v2_q5_k_m.gguf `
+  --quantize Q5_K_M `
+  --quant-policy scripts/conversion/categories/tts/providers/gpt_sovits/speaker_encoder_q5_k_m.json
 ```
 
 The native frontend matches `Kaldi.fbank` with 16 kHz input, 80 mel bins, and
 zero dither. The resulting artifact is shared by V2Pro and V2ProPlus configs.
-The quality policy stores robust later-stage Conv2D rows as Q4_0 while retaining
-Q8_0/F16 for sensitive or block-incompatible tensors. It is a real mixed-Q4
-artifact rather than an F16 model carrying a Q4 filename.
+The quality policy keeps robust late `stage4` Conv2D layers in `Q5_K`/`Q6_K`
+while retaining `Q8_0`/`F16` for sensitive earlier stages and attention fusion
+layers (`_q5_k_m.gguf` accurately reflects the 5/6/8-bit mix without 4-bit).
+Classic VITS (`v1`/`v2`/`v2Pro`/`v2ProPlus`) similarly uses `vits_classic_q5_k_m.json`
+and `_q5_k_m.gguf` filenames, while BERT, CNHuBERT, T2S, G2PW, and CFM VITS
+(`v3`/`v4`/`v5dev`/`v5turbo`) use genuine mixed-Q4 (`_q4_k_m.gguf` / `_q4_0.gguf`).

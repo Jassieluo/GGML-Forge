@@ -47,7 +47,23 @@ struct HubertModel : public nn::Module<HubertModel> {
         "encoder", 12, 12, 64, nn::ActivationType::GELU_ERF, 1e-5f, false);
     nn::LayerNorm& encoder_ln = submodule<nn::LayerNorm>("encoder_ln");
 
-    HubertModel() { encoder_ln.eps = 1e-5f; }
+    HubertModel() {
+        encoder_ln.eps = 1e-5f;
+        for (auto& conv : feature_extractor.layers) {
+            conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        }
+        feature_projection.projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        position_encoder.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        for (size_t idx : {size_t{0}, size_t{1}, size_t{10}, size_t{11}}) {
+            auto& layer = encoder.layers[idx];
+            layer.self_attn.q_proj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+            layer.self_attn.k_proj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+            layer.self_attn.v_proj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+            layer.self_attn.out_proj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+            layer.ffn.w1.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+            layer.ffn.w2.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        }
+    }
     
     bool load(const std::string& path, ggml_backend_t backend);
     struct ggml_tensor* forward(

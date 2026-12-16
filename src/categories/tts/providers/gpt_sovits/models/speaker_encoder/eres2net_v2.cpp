@@ -113,6 +113,26 @@ ggml_tensor* ERes2NetV2Stage::forward(nn::Context& context, ggml_tensor* input) 
 ERes2NetV2::ERes2NetV2() {
     input.padding_width = 1;
     input.padding_height = 1;
+
+    const auto mark_high_conv = [](nn::ModuleBase& mod) {
+        mod.for_each_parameter([](std::string_view, nn::Parameter& p) {
+            if (p.spec().usage == nn::Parameter::Usage::conv2d_weight) {
+                p.set_sensitivity(nn::Parameter::Sensitivity::high);
+            }
+        });
+    };
+
+    input.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    stage3_downsample.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    mark_high_conv(output_fusion);
+    mark_high_conv(stage1);
+    mark_high_conv(stage2);
+    mark_high_conv(stage3);
+    for (auto& block : stage4.blocks) {
+        for (auto& fusion : block.fusions) {
+            mark_high_conv(fusion);
+        }
+    }
 }
 
 bool ERes2NetV2::load(const std::string& path, ggml_backend_t selected_backend) {

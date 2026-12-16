@@ -1,5 +1,5 @@
 {
-  "name": "GPT-SoVITS Classic VITS Q4 quality policy",
+  "name": "GPT-SoVITS Classic VITS Q5_K_M quality policy",
   "rules": [
     {
       "role": ["embedding_weight"],

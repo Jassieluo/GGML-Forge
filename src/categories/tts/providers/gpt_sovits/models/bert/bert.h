@@ -19,7 +19,15 @@ struct BertModel : public nn::Module<BertModel> {
     int n_heads = 0;
     int hidden_dim = 0;
 
-    BertModel() { embeddings_ln.eps = 1e-12f; }
+    BertModel() {
+        embeddings_ln.eps = 1e-12f;
+        for (size_t idx : {size_t{0}, encoder.layers.size() - 1}) {
+            encoder.layers[idx].self_attn.v_proj.weight.set_sensitivity(
+                nn::Parameter::Sensitivity::high);
+            encoder.layers[idx].self_attn.out_proj.weight.set_sensitivity(
+                nn::Parameter::Sensitivity::high);
+        }
+    }
 
     bool load(const std::string& path, ggml_backend_t backend);
     bool read_metadata(const struct gguf_context* ctx_gguf);

@@ -116,13 +116,27 @@ FlowMatchingEstimator::FlowMatchingEstimator(bool use_step_embedding)
     : use_step_embedding_(use_step_embedding) {
     if (use_step_embedding_) {
         delta_embedding = &submodule<TimestepEmbedding>("delta_embedding");
+        delta_embedding->first.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        delta_embedding->second.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     }
+    input_projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    output_projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    final_norm.linear.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    position_convolution.first.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    position_convolution.second.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    time_embedding.first.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    time_embedding.second.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+
     for (int i = 0; i < 4; ++i) text_blocks.emplace_back();
     for (int i = 0; i < 22; ++i) {
         nn::DiTBlock& block = transformer_blocks.emplace_back();
         block.attn.n_heads = 16;
         block.attn.head_dim = 64;
         block.ff_norm_eps = 1e-6f;
+        if (i == 0 || i == 21) {
+            block.attn.v_proj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+            block.attn.out_proj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        }
     }
 }
 
