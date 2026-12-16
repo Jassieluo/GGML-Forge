@@ -10,6 +10,8 @@
 #include "providers/qwen3_tts/models/talker.h"
 #include "providers/voxcpm2/models/audio_vae_v2.h"
 #include "providers/voxcpm2/models/voxcpm2_lm.h"
+#include "providers/fish_speech/models/dac_codec.h"
+#include "providers/fish_speech/models/dual_ar.h"
 #endif
 #ifdef FORGE_SCHEMA_HAS_YOLO
 #include "providers/yolo/v8/instance_model.h"
@@ -139,6 +141,21 @@ int main(int argc, char** argv) {
         if (architecture == "voxcpm2_audio_vae") {
             if (argc != 2) throw std::invalid_argument("voxcpm2_audio_vae schema takes no topology arguments");
             voxcpm2::AudioVAEV2 model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "fish_speech_dual_ar") {
+            fish_speech::DualARConfig cfg;
+            if (argc >= 3) cfg.n_layer = positive_int(argv[2], "n_layer");
+            if (argc >= 4) cfg.n_fast_layer = positive_int(argv[3], "n_fast_layer");
+            if (argc >= 5) cfg.n_head = positive_int(argv[4], "n_head");
+            if (argc >= 6) cfg.n_kv_heads = positive_int(argv[5], "n_kv_heads");
+            if (argc > 6) throw std::invalid_argument("fish_speech_dual_ar accepts up to 4 args: [n_layer] [n_fast_layer] [n_head] [n_kv_heads]");
+            fish_speech::DualARModel model(cfg);
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "fish_speech_dac") {
+            if (argc != 2) throw std::invalid_argument("fish_speech_dac schema takes no topology arguments");
+            fish_speech::DACCodec model;
             std::cout << model.schema().to_json() << '\n'; return 0;
         }
 #endif

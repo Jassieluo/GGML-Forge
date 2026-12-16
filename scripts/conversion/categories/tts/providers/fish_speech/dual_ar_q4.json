@@ -1,0 +1,25 @@
+{
+  "name": "Fish Speech S2-Pro DualAR Q4_K_M quality policy",
+  "rules": [
+    {
+      "name": "^(embeddings|codebook_embeddings|fast_embeddings|fast_output)\\.weight$",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "name": "^fast_layers\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "^layers\\.(0|35)\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "\\.attention\\.(v_proj|wo)\\.weight$",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "role": ["linear_weight"],
+      "types": ["Q4_K", "Q8_0", "F16"]
+    }
+  ]
+}

@@ -4,7 +4,7 @@ target_include_directories(nn-model-schema PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
 if (INFERENCE_BUILD_TTS)
     target_compile_definitions(nn-model-schema PRIVATE FORGE_SCHEMA_HAS_TTS=1)
-    target_link_libraries(nn-model-schema PRIVATE gpt_sovits_models qwen3_tts_models voxcpm2_models)
+    target_link_libraries(nn-model-schema PRIVATE gpt_sovits_models qwen3_tts_models voxcpm2_models fish_speech_models)
     target_include_directories(nn-model-schema PRIVATE ${CMAKE_SOURCE_DIR}/src/categories/tts)
 endif()
 if (INFERENCE_BUILD_VISUAL_PERCEPTION AND
