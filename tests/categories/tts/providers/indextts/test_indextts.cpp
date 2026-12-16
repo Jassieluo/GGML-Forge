@@ -184,6 +184,31 @@ void test_tokenizer() {
         check(tok.vocab_size() == 60509, "tiktoken vocab size 60509");
         const auto ids = tok.encode("<|zh|> 你好");
         check(!ids.empty() && ids[0] == 58839, "<|zh|> maps to 58839");
+
+        // Verify full-width & rare punctuation normalization removes untrained token IDs
+        const std::string raw = "你好，世界！请问……行吗？——“好吧”：走；去（这里）。";
+        const std::string prep = indextts::TiktokenTokenizer::preprocess_text(raw, "zh");
+        check(prep.find("\xEF\xBC\x8C") == std::string::npos && prep.find("\xEF\xBC\x81") == std::string::npos &&
+                  prep.find("\xEF\xBC\x9F") == std::string::npos && prep.find("\xE3\x80\x82") == std::string::npos &&
+                  prep.find("\xE2\x80\x94") == std::string::npos && prep.find("\xEF\xBC\x9A") == std::string::npos &&
+                  prep.find("\xEF\xBC\x9B") == std::string::npos && prep.find("\xEF\xBC\x88") == std::string::npos &&
+                  prep.find("\xE2\x80\x9C") == std::string::npos,
+              "preprocess_text strips full-width punctuation: " + prep);
+        check(prep.find(" !") != std::string::npos, "preprocess_text maps '！' to ' !': " + prep);
+
+        const auto norm_ids = tok.encode(prep);
+        for (int32_t tid : norm_ids) {
+            const bool untrained = (tid == 0 || tid == 1 || tid == 7 || tid == 8 || tid == 25 || tid == 26 ||
+                                    tid == 1231 || tid == 1542 || tid == 2941 || tid == 18343 || tid == 34525 ||
+                                    (tid >= 48513 && tid <= 48516) || (tid >= 58824 && tid <= 58831));
+            check(!untrained, "normalized text must not emit untrained/reserved tid " + std::to_string(tid));
+        }
+
+        const std::string annotated = indextts::TiktokenTokenizer::preprocess_text(
+            "<|happy|> 你好，<重|CHONG2>试！", "zh");
+        check(annotated.find("<|HAPPY|>") != std::string::npos, "preserves <|HAPPY|> tag: " + annotated);
+        check(annotated.find("<|SPECIAL_TOKEN_2|>CHONG2<|SPECIAL_TOKEN_2|>") != std::string::npos,
+              "preserves <word|PRON> annotation: " + annotated);
     }
     check(indextts::TiktokenTokenizer::lang_to_token("zh") == 1, "lang_to_token zh == 1");
     check(indextts::TiktokenTokenizer::lang_to_token("en") == 0, "lang_to_token en == 0");

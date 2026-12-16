@@ -312,6 +312,128 @@ bool is_sentence_punct(uint32_t cp) {
     }
 }
 
+// Upstream IndexTTS text normalizer converts full-width / rare punctuation into the
+// ASCII/trained punctuation subset of multilingual_zh_ja_yue_char_del.tiktoken.
+// Untrained tokens (e.g. '，' 58827, '？' 58831, '！' 58824, '。' 1542, '——' 34525)
+// sit at random init in txt_emb.weight (norm ~0.10) and cause hallucinated words;
+// bare '!' (tid 0) collides with start_text_token and bare '"' (tid 1) with stop_text_token.
+std::string normalize_punctuation_segment(const std::string& s) {
+    if (s.empty()) return s;
+
+    struct Rule {
+        const char* src;
+        const char* dst;
+    };
+    static constexpr Rule kRules[] = {
+        {"\xE2\x80\xA6\xE2\x80\xA6", "\xE2\x80\xA6"}, // …… -> … (tid 1260)
+        {"...", "\xE2\x80\xA6"},                      // ... -> …
+        {"\xE2\x80\x94\xE2\x80\x94", ","},            // —— -> ,
+        {"\xE2\x80\x94", ","},                        // — -> ,
+        {"\xE2\x80\x93", ","},                        // – -> ,
+        {"\xEF\xBD\x9E", ","},                        // ～ -> ,
+        {"~", ","},
+        {"\xEF\xBC\x8C", ","},                        // ， -> ,
+        {"\xE3\x80\x81", ","},                        // 、 -> ,
+        {"\xEF\xBC\x9A", ","},                        // ： -> ,
+        {"\xEF\xBC\x9B", ","},                        // ； -> ,
+        {":", ","},
+        {";", ","},
+        {"\xE3\x80\x82", "."},                        // 。 -> .
+        {"\xEF\xBC\x9F", "?"},                        // ？ -> ?
+        {"\xEF\xBC\x81", " !"},                       // ！ -> " !" (tid 2289, avoids tid 0)
+        {"!", " !"},
+        {"\xE2\x80\x98", "'"},                        // ‘ -> '
+        {"\xE2\x80\x99", "'"},                        // ’ -> '
+        {"\xE2\x80\x9C", " "},                        // “ -> space
+        {"\xE2\x80\x9D", " "},                        // ” -> space
+        {"\"", " "},                                  // " -> space (avoids stop_text_token tid 1)
+        {"\xEF\xBC\x88", " "},                        // （ -> space
+        {"\xEF\xBC\x89", " "},                        // ） -> space
+        {"(", " "},
+        {")", " "},
+        {"\xE3\x80\x8C", " "},                        // 「
+        {"\xE3\x80\x8D", " "},                        // 」
+        {"\xE3\x80\x8E", " "},                        // 『
+        {"\xE3\x80\x8F", " "},                        // 』
+        {"\xE3\x80\x8A", " "},                        // 《
+        {"\xE3\x80\x8B", " "},                        // 》
+        {"\xE3\x80\x90", " "},                        // 【
+        {"\xE3\x80\x91", " "},                        // 】
+        {"\xC2\xB7", " "},                            // ·
+        {"\xE3\x80\x80", " "},                        // U+3000 ideographic space
+        {"\r\n", " "},
+        {"\r", " "},
+        {"\n", " "},
+        {"\t", " "},
+    };
+
+    std::string mapped;
+    mapped.reserve(s.size() + 8);
+    for (size_t i = 0; i < s.size();) {
+        bool matched = false;
+        for (const auto& r : kRules) {
+            const size_t slen = std::strlen(r.src);
+            if (i + slen <= s.size() && s.compare(i, slen, r.src) == 0) {
+                mapped += r.dst;
+                i += slen;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            mapped.push_back(s[i]);
+            ++i;
+        }
+    }
+
+    // Collapse repeated spaces, spaces before , . ? …, and redundant commas.
+    std::string clean;
+    clean.reserve(mapped.size());
+    for (size_t i = 0; i < mapped.size();) {
+        if (mapped[i] == ' ') {
+            if (!clean.empty() && clean.back() == ' ') {
+                ++i;
+                continue;
+            }
+            // Drop space if immediately followed by ',', '.', '?', or '…' (keep " !" intact).
+            const size_t nxt = i + 1;
+            if (nxt < mapped.size() &&
+                (mapped[nxt] == ',' || mapped[nxt] == '.' || mapped[nxt] == '?' ||
+                 (nxt + 3 <= mapped.size() && mapped.compare(nxt, 3, "\xE2\x80\xA6") == 0))) {
+                ++i;
+                continue;
+            }
+            clean.push_back(' ');
+            ++i;
+            continue;
+        }
+        if (mapped[i] == ',') {
+            if (!clean.empty() && clean.back() == ',') {
+                ++i;
+                continue;
+            }
+            clean.push_back(',');
+            ++i;
+            continue;
+        }
+        if (mapped[i] == '.' || mapped[i] == '?') {
+            if (!clean.empty() && clean.back() == ',') {
+                clean.back() = mapped[i];
+            } else {
+                clean.push_back(mapped[i]);
+            }
+            ++i;
+            continue;
+        }
+        clean.push_back(mapped[i]);
+        ++i;
+    }
+
+    // Also drop spaces before " !" -> wait: we MUST keep a single space before '!' so tiktoken
+    // encodes " !" (tid 2289) instead of bare '!' (tid 0). Nothing extra needed here.
+    return clean;
+}
+
 } // namespace
 
 bool TiktokenTokenizer::load_from_path(const std::string& path, std::string& error) {
@@ -546,17 +668,23 @@ std::string TiktokenTokenizer::preprocess_text(const std::string& raw_text, cons
     pron_out.append(text, last, text.size() - last);
     text.swap(pron_out);
 
-    // Uppercase <|tag|> markers inside body text (same as infer_v2_5.py line 715)
+    // Uppercase <|tag|> markers inside body text (same as infer_v2_5.py line 715),
+    // and normalize ordinary text punctuation outside <|tag|> spans.
     static const std::regex kTagRe(R"(<\|([^|]+)\|>)");
     std::string tag_out;
     std::sregex_iterator tit(text.begin(), text.end(), kTagRe);
     last = 0;
     for (; tit != end; ++tit) {
-        tag_out.append(text, last, static_cast<size_t>((*tit).position()) - last);
+        const size_t pos = static_cast<size_t>((*tit).position());
+        if (pos > last) {
+            tag_out += normalize_punctuation_segment(text.substr(last, pos - last));
+        }
         tag_out += "<|" + ascii_upper((*tit)[1].str()) + "|>";
-        last = static_cast<size_t>((*tit).position() + (*tit).length());
+        last = pos + static_cast<size_t>((*tit).length());
     }
-    tag_out.append(text, last, text.size() - last);
+    if (last < text.size()) {
+        tag_out += normalize_punctuation_segment(text.substr(last));
+    }
     return tag_out;
 }
 
