@@ -163,7 +163,10 @@ public:
     ~DACCodec() override;
 
     void configure(const DACConfig& cfg);
-    bool load(const std::string& path, ggml_backend_t target_backend);
+    bool load(
+        const std::string& path,
+        ggml_backend_t target_backend,
+        ggml_backend_t encoder_backend = nullptr);
 
     // Encode 44.1 kHz mono waveform -> frame-major codes [out_frames, 1 + n_codebooks]
     // (code at frame t, codebook cb is out[t * (1 + n_codebooks) + cb]).
@@ -184,6 +187,7 @@ public:
         int left_context_frames = 64);
 
 private:
+    ggml_backend_t encoder_backend_ = nullptr;
     struct HostVQCache;
     std::vector<HostVQCache> vq_caches_;
     bool build_vq_caches();

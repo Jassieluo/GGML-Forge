@@ -5,6 +5,6 @@
   "models": {
     "tokenizer": "../resources/tokenizer",
     "talker": "../weights/qwen3_tts_12hz_1.7b_custom_voice_q4_k_m.gguf",
-    "speech_tokenizer": "../weights/qwen3_tts_tokenizer_12hz_q8_0.gguf"
+    "speech_tokenizer": "../weights/qwen3_tts_tokenizer_12hz_q4_k_m.gguf"
   }
 }

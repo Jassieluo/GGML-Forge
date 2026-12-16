@@ -204,8 +204,9 @@ bool ggml_cuda_op_conv_transpose_1d(
     const bool is_depthwise_shape = (groups > 1 && C == 1 && K == groups);
     const bool use_quant_gemm =
         quantized_weight && !is_depthwise_shape &&
-        K_in_group >= 16 && C >= 16 && W >= 16 &&
-        w_len <= 16LL * 1024LL * 1024LL;
+        K_in_group >= 16 && C >= 16 &&
+        (W >= 16 || (W >= 4 && K_in_group >= 32 && C >= 32)) &&
+        w_len <= 64LL * 1024LL * 1024LL;
 
     if (quantized_weight && !use_quant_gemm) {
         const int bias_type = bias && bias->type == GGML_TYPE_F16 ? 1 : 0;
@@ -308,11 +309,22 @@ bool ggml_cuda_op_conv_transpose_1d(
     ops_cuda_alloc<half> w_f16_alloc(stream);
 
     if (use_quant_gemm) {
+        const bool use_tiled_dq = (kW > 1 && kW <= 32);
         constexpr int dq_block = 256;
-        const int dq_grid = static_cast<int>((w_len + dq_block - 1) / dq_block);
+        const int64_t dq_col_blocks = (C + dq_block - 1) / dq_block;
+        const int dq_grid = static_cast<int>(K * kW * dq_col_blocks);
+        const int tiled_grid = static_cast<int>(K * ((C + 31) / 32));
+        const dim3 tiled_block(32, 8);
 #define LAUNCH_DEQUANT_CONVT1D(weight_type, dst_t) \
-        dequantize_conv_transpose1d_weight_kernel<weight_type, dst_t><<<dq_grid, dq_block, 0, stream>>>( \
-            w->data, static_cast<dst_t*>(dq_dst), C, kW, K)
+        do { \
+            if (use_tiled_dq) { \
+                dequantize_conv_weight_tiled_kernel<weight_type, dst_t><<<tiled_grid, tiled_block, 0, stream>>>( \
+                    w->data, static_cast<dst_t*>(dq_dst), C, kW, K); \
+            } else { \
+                dequantize_conv_transpose1d_weight_kernel<weight_type, dst_t><<<dq_grid, dq_block, 0, stream>>>( \
+                    w->data, static_cast<dst_t*>(dq_dst), C, kW, K); \
+            } \
+        } while (false)
 #define DISPATCH_DEQUANT_CONVT1D(dst_t) \
         switch (w->type) { \
             case GGML_TYPE_Q4_0: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q4_0, dst_t); break; \

@@ -453,6 +453,36 @@ void DACCodec::configure(const DACConfig& cfg) {
     encoder->configure(config);
     quantizer->configure(config);
     decoder->configure(config);
+
+    auto mark_low_if_normal = [](nn::ModuleBase& mod) {
+        mod.for_each_parameter([](std::string_view, nn::Parameter& param) {
+            if (param.sensitivity() == nn::Parameter::Sensitivity::normal) {
+                param.set_sensitivity(nn::Parameter::Sensitivity::low);
+            }
+        });
+    };
+    mark_low_if_normal(*encoder);
+    if (quantizer->pre_module) mark_low_if_normal(*quantizer->pre_module);
+    if (quantizer->downsample) mark_low_if_normal(*quantizer->downsample);
+
+    // Keep quantizer.upsample and post_module residual output projections (wo, w2) at high precision
+    // so decoder.blocks convs (Q6_K) and encoder/pre_module/post_module qkv/gate/up (Q4_K) stay >30 dB.
+    if (quantizer->upsample) {
+        quantizer->upsample->for_each_parameter([](std::string_view, nn::Parameter& param) {
+            if (param.sensitivity() == nn::Parameter::Sensitivity::normal) {
+                param.set_sensitivity(nn::Parameter::Sensitivity::high);
+            }
+        });
+    }
+    if (quantizer->post_module) {
+        quantizer->post_module->for_each_parameter([](std::string_view path, nn::Parameter& param) {
+            if (param.sensitivity() == nn::Parameter::Sensitivity::normal &&
+                (path.find(".wo.weight") != std::string_view::npos ||
+                 path.find(".w2.weight") != std::string_view::npos)) {
+                param.set_sensitivity(nn::Parameter::Sensitivity::high);
+            }
+        });
+    }
 }
 
 bool DACCodec::build_vq_caches() {
@@ -486,8 +516,14 @@ bool DACCodec::build_vq_caches() {
     return true;
 }
 
-bool DACCodec::load(const std::string& path, ggml_backend_t target_backend) {
+bool DACCodec::load(
+    const std::string& path,
+    ggml_backend_t target_backend,
+    ggml_backend_t encoder_backend
+) {
     if (!target_backend) return false;
+    ggml_backend_t enc_b = encoder_backend ? encoder_backend : target_backend;
+    encoder_backend_ = enc_b;
     try {
         nn::io::GGUFSource source(path);
         const gguf_context* gctx = source.metadata_context();
@@ -510,12 +546,23 @@ bool DACCodec::load(const std::string& path, ggml_backend_t target_backend) {
             configure(cfg);
         }
 
-        nn::io::LoadResult loaded = nn::io::load_into(*this, source, target_backend);
+        nn::io::LoadResult loaded = nn::io::load_into(
+            *this, source, [&](std::string_view p) {
+                const bool is_enc = p.rfind("encoder.", 0) == 0 ||
+                                    p.rfind("quantizer.pre_module.", 0) == 0 ||
+                                    p.rfind("quantizer.downsample.", 0) == 0;
+                return (enc_b != target_backend && is_enc) ? enc_b : target_backend;
+            });
         if (!loaded) {
             std::cerr << "[FishSpeech DAC] failed to load weights: " << loaded.error << std::endl;
             return false;
         }
         this->to(target_backend);
+        if (enc_b != target_backend) {
+            if (encoder) encoder->to(enc_b);
+            if (quantizer && quantizer->pre_module) quantizer->pre_module->to(enc_b);
+            if (quantizer && quantizer->downsample) quantizer->downsample->to(enc_b);
+        }
         if (!build_vq_caches()) {
             std::cerr << "[FishSpeech DAC] failed to extract VQ caches" << std::endl;
             return false;
@@ -535,7 +582,7 @@ std::vector<int32_t> DACCodec::encode(
     nn::Workspace* workspace
 ) {
     out_frames = 0;
-    ggml_backend_t b = selected_backend ? selected_backend : backend;
+    ggml_backend_t b = selected_backend ? selected_backend : (encoder_backend_ ? encoder_backend_ : backend);
     if (!b || !audio_44k || sample_count == 0 || vq_caches_.empty()) return {};
 
     try {

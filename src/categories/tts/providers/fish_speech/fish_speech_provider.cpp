@@ -129,6 +129,7 @@ struct FishSpeechSharedState {
     fish_speech::DACCodec dac;
     ggml_backend_t lm_backend = nullptr;
     ggml_backend_t dac_backend = nullptr;
+    ggml_backend_t dac_enc_backend = nullptr;
     nn::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
@@ -341,7 +342,7 @@ private:
 
         ref_codes_ = shared_->dac.encode(
             ref_audio_44k_.data(), ref_audio_44k_.size(), ref_frames_,
-            shared_->dac_backend, shared_->workspaces.get(shared_->dac_backend));
+            shared_->dac_enc_backend, shared_->workspaces.get(shared_->dac_enc_backend));
         if (ref_codes_.empty() || ref_frames_ <= 0) return false;
         ref_prepared_ = true;
 
@@ -473,6 +474,9 @@ std::shared_ptr<ITTSModel> load_model(
 
     const std::string lm_dev = rt.resolve_device("lm");
     const std::string dac_dev = rt.resolve_device("dac");
+    const std::string dac_enc_dev = rt.components.count("dac_encoder")
+        ? rt.resolve_device("dac_encoder")
+        : dac_dev;
 
     shared->lm_backend = shared->backends.get(lm_dev, rt.n_threads);
     if (!shared->lm_backend) {
@@ -484,11 +488,18 @@ std::shared_ptr<ITTSModel> load_model(
         std::cerr << "[FishSpeech] Failed to initialize DAC backend: " << dac_dev << std::endl;
         return nullptr;
     }
+    shared->dac_enc_backend = (dac_enc_dev == dac_dev)
+        ? shared->dac_backend
+        : shared->backends.get(dac_enc_dev, rt.n_threads);
+    if (!shared->dac_enc_backend) {
+        std::cerr << "[FishSpeech] Failed to initialize DAC encoder backend: " << dac_enc_dev << std::endl;
+        return nullptr;
+    }
 
     if (!shared->lm.load(lm_path, shared->lm_backend)) {
         return nullptr;
     }
-    if (!shared->dac.load(dac_path, shared->dac_backend)) {
+    if (!shared->dac.load(dac_path, shared->dac_backend, shared->dac_enc_backend)) {
         return nullptr;
     }
 

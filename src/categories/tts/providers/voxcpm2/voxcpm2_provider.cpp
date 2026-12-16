@@ -49,6 +49,7 @@ struct VoxCPM2SharedState {
     voxcpm2::AudioVAEV2 audio_vae;
     ggml_backend_t lm_backend = nullptr;
     ggml_backend_t vae_backend = nullptr;
+    ggml_backend_t vae_enc_backend = nullptr;
     nn::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
@@ -272,7 +273,7 @@ private:
         int n_frames = 0;
         out_feat = shared_->audio_vae.encode(
             padded.data(), padded.size(), n_frames, static_cast<int>(patch_len),
-            shared_->vae_backend, shared_->workspaces.get(shared_->vae_backend));
+            shared_->vae_enc_backend, shared_->workspaces.get(shared_->vae_enc_backend));
         out_patches = n_frames / P;
         return !out_feat.empty() && out_patches > 0;
     }
@@ -538,6 +539,9 @@ std::shared_ptr<ITTSModel> load_model(
 
     const std::string lm_dev = rt.resolve_device("lm");
     const std::string vae_dev = rt.resolve_device("audio_vae");
+    const std::string vae_enc_dev = rt.components.count("audio_vae_encoder")
+        ? rt.resolve_device("audio_vae_encoder")
+        : vae_dev;
 
     shared->lm_backend = shared->backends.get(lm_dev, rt.n_threads);
     if (!shared->lm_backend) {
@@ -551,10 +555,18 @@ std::shared_ptr<ITTSModel> load_model(
         return nullptr;
     }
 
+    shared->vae_enc_backend = (vae_enc_dev == vae_dev)
+        ? shared->vae_backend
+        : shared->backends.get(vae_enc_dev, rt.n_threads);
+    if (!shared->vae_enc_backend) {
+        std::cerr << "[VoxCPM2] Failed to initialize audio_vae_encoder backend: " << vae_enc_dev << "\n";
+        return nullptr;
+    }
+
     if (!shared->lm.load(lm_path, shared->lm_backend)) {
         return nullptr;
     }
-    if (!shared->audio_vae.load(vae_path, shared->vae_backend)) {
+    if (!shared->audio_vae.load(vae_path, shared->vae_backend, shared->vae_enc_backend)) {
         return nullptr;
     }
 

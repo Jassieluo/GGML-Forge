@@ -194,6 +194,7 @@ IndexS2MelModel::IndexS2MelModel(const S2MelConfig& cfg)
     }
     conv2.stride = 1;
     conv2.padding = 0;
+    conv2.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
 bool IndexS2MelModel::load(const std::string& gguf_path, ggml_backend_t backend) {

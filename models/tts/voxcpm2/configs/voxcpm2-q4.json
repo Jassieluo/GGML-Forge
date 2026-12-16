@@ -5,6 +5,6 @@
   "models": {
     "tokenizer": "../resources/tokenizer.json",
     "lm": "../weights/voxcpm2_lm_q4_k_m.gguf",
-    "audio_vae": "../weights/voxcpm2_audio_vae_f16.gguf"
+    "audio_vae": "../weights/voxcpm2_audio_vae_q4_k_m.gguf"
   }
 }

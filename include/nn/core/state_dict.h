@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace nn {
 
@@ -25,15 +26,21 @@ public:
     StateDict(const StateDict&) = delete;
     StateDict& operator=(const StateDict&) = delete;
 
+    struct Allocation {
+        std::unique_ptr<Context> context;
+        ggml_backend_buffer_t buffer = nullptr;
+    };
+
     const Entry* find(std::string_view parameter_path) const;
     size_t size() const noexcept { return entries_.size(); }
+    size_t allocation_count() const noexcept { return allocations_.size(); }
 
 private:
     friend class StateDictBuilder;
-    explicit StateDict(size_t context_size);
 
-    std::unique_ptr<Context> context_;
-    ggml_backend_buffer_t buffer_ = nullptr;
+    StateDict() = default;
+
+    std::vector<Allocation> allocations_;
     std::unordered_map<std::string, Entry> entries_;
 };
 

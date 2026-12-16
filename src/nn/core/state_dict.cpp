@@ -2,11 +2,14 @@
 
 namespace nn {
 
-StateDict::StateDict(size_t context_size)
-    : context_(std::make_unique<Context>(context_size)) {}
-
 StateDict::~StateDict() {
-    if (buffer_) ggml_backend_buffer_free(buffer_);
+    for (Allocation& alloc : allocations_) {
+        if (alloc.buffer) {
+            ggml_backend_buffer_free(alloc.buffer);
+            alloc.buffer = nullptr;
+        }
+    }
+    allocations_.clear();
 }
 
 const StateDict::Entry* StateDict::find(std::string_view parameter_path) const {

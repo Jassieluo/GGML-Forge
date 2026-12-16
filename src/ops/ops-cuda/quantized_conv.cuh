@@ -471,6 +471,40 @@ __global__ void quantized_conv_transpose_1d_scalar_kernel(
 }
 
 template <ggml_type WeightType, typename DstT>
+__global__ void dequantize_conv_weight_tiled_kernel(
+    const void* weight,
+    DstT* dst,
+    int64_t cols,
+    int64_t kernel,
+    int64_t outer_channels
+) {
+    // 32x33 bank-conflict-free tile converts coalesced row reads (along cols) into
+    // coalesced destination writes (along kernel-innermost output [outer_ch, cols, kernel]).
+    __shared__ DstT smem[32][33];
+    const int64_t col_tiles = (cols + 31) / 32;
+    const int64_t outer_ch = static_cast<int64_t>(blockIdx.x) / col_tiles;
+    if (outer_ch >= outer_channels) return;
+    const int64_t col_base = (static_cast<int64_t>(blockIdx.x) % col_tiles) * 32;
+    const int64_t col = col_base + threadIdx.x;
+
+    for (int64_t kw = threadIdx.y; kw < kernel; kw += blockDim.y) {
+        if (col < cols) {
+            smem[threadIdx.x][kw] = static_cast<DstT>(
+                load_quantized_row_value<WeightType>(weight, outer_ch * kernel + kw, col, cols));
+        }
+    }
+    __syncthreads();
+
+    const int64_t valid_cols = (cols - col_base < 32) ? (cols - col_base) : 32;
+    const int64_t tile_elems = valid_cols * kernel;
+    const int64_t base_dst = (outer_ch * cols + col_base) * kernel;
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    for (int64_t e = tid; e < tile_elems; e += 256) {
+        dst[base_dst + e] = smem[e / kernel][e % kernel];
+    }
+}
+
+template <ggml_type WeightType, typename DstT>
 __global__ void dequantize_conv1d_weight_kernel(
     const void* weight,
     DstT* dst,
@@ -478,15 +512,16 @@ __global__ void dequantize_conv1d_weight_kernel(
     int64_t kernel,
     int64_t output_channels
 ) {
-    const int64_t total = output_channels * input_channels_per_group * kernel;
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    const int64_t kw = idx % kernel;
-    const int64_t tmp = idx / kernel;
-    const int64_t ic = tmp % input_channels_per_group;
-    const int64_t oc = tmp / input_channels_per_group;
-    dst[idx] = static_cast<DstT>(
-        load_quantized_row_value<WeightType>(weight, oc * kernel + kw, ic, input_channels_per_group));
+    const int64_t cols = input_channels_per_group;
+    const int64_t num_rows = output_channels * kernel;
+    const int64_t col_blocks = (cols + 255) / 256;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) / col_blocks;
+    const int64_t col = (static_cast<int64_t>(blockIdx.x) % col_blocks) * 256 + threadIdx.x;
+    if (row >= num_rows || col >= cols) return;
+    const int64_t oc = row / kernel;
+    const int64_t kw = row % kernel;
+    dst[(oc * cols + col) * kernel + kw] = static_cast<DstT>(
+        load_quantized_row_value<WeightType>(weight, row, col, cols));
 }
 
 template <ggml_type WeightType, typename DstT>
@@ -497,15 +532,16 @@ __global__ void dequantize_conv_transpose1d_weight_kernel(
     int64_t kernel,
     int64_t input_channels
 ) {
-    const int64_t total = input_channels * output_channels_per_group * kernel;
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    const int64_t kw = idx % kernel;
-    const int64_t tmp = idx / kernel;
-    const int64_t oc = tmp % output_channels_per_group;
-    const int64_t ic = tmp / output_channels_per_group;
-    dst[idx] = static_cast<DstT>(
-        load_quantized_row_value<WeightType>(weight, ic * kernel + kw, oc, output_channels_per_group));
+    const int64_t cols = output_channels_per_group;
+    const int64_t num_rows = input_channels * kernel;
+    const int64_t col_blocks = (cols + 255) / 256;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) / col_blocks;
+    const int64_t col = (static_cast<int64_t>(blockIdx.x) % col_blocks) * 256 + threadIdx.x;
+    if (row >= num_rows || col >= cols) return;
+    const int64_t ic = row / kernel;
+    const int64_t kw = row % kernel;
+    dst[(ic * cols + col) * kernel + kw] = static_cast<DstT>(
+        load_quantized_row_value<WeightType>(weight, row, col, cols));
 }
 
 } // namespace cuda

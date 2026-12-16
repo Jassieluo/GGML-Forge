@@ -318,7 +318,10 @@ public:
     explicit Qwen3TTSSpeechTokenizer12Hz(const Qwen3TTSTokenizerConfig& cfg);
 
     void configure(const Qwen3TTSTokenizerConfig& cfg);
-    bool load(const std::string& path, ggml_backend_t backend);
+    bool load(
+        const std::string& path,
+        ggml_backend_t backend,
+        ggml_backend_t encoder_backend = nullptr);
 
     // Decode [T, 16] codes (flattened [t * 16 + q]) into 24kHz mono PCM [-1, 1].
     std::vector<float> decode(
@@ -338,6 +341,7 @@ public:
         nn::Workspace* workspace = nullptr);
 
 private:
+    ggml_backend_t encoder_backend_ = nullptr;
     struct CodebookCache {
         bool ready = false;
         int dim = 256;

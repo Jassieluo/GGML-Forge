@@ -17,8 +17,16 @@ IndexBigVGANModel::IndexBigVGANModel() {
         auto& up = ups.emplace_back();
         up.stride = kUpRates[s];
         up.padding = (kUpKernels[s] - kUpRates[s]) / 2;
+        up.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
         for (int k : kResKernels) {
-            resblocks.emplace_back(k);
+            auto& rb = resblocks.emplace_back(k);
+            if (s >= 1) {
+                rb.for_each_parameter([](std::string_view, nn::Parameter& param) {
+                    if (param.spec().usage == nn::Parameter::Usage::conv1d_weight) {
+                        param.set_sensitivity(nn::Parameter::Sensitivity::high);
+                    }
+                });
+            }
         }
     }
 

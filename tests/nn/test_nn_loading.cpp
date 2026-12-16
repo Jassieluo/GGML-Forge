@@ -60,6 +60,12 @@ public:
     nn::LayerNorm& norm = submodule<nn::LayerNorm>("norm");
 };
 
+class SplitBackendModel final : public nn::Module<SplitBackendModel> {
+public:
+    Layer& layer = submodule<Layer>("layer");
+    nn::Parameter& extra = parameter("extra", nn::Parameter::required(nn::Shape{2}));
+};
+
 std::vector<uint8_t> bytes(const std::vector<float>& values) {
     std::vector<uint8_t> result(values.size() * sizeof(float));
     std::memcpy(result.data(), values.data(), result.size());
@@ -254,6 +260,37 @@ int main() {
         require(static_cast<bool>(embedding_result), embedding_result.error.c_str());
         require(embedding_model.embedding.weight.storage_type() == GGML_TYPE_Q4_0,
                 "quantized embedding was not preserved for direct execution");
+
+        ggml_backend_t backend2 = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        require(backend2 != nullptr, "failed to create second CPU backend");
+        {
+            struct BackendGuard {
+                ggml_backend_t b;
+                ~BackendGuard() { if (b) ggml_backend_free(b); }
+            } g2{backend2};
+
+            SplitBackendModel split_model;
+            MemorySource split_src;
+            split_src.add({"layer.weight", GGML_TYPE_F32, {2, 3}, {2, 3}, nn::Layout::identity(), 6 * sizeof(float)},
+                          bytes({10, 20, 30, 40, 50, 60}));
+            split_src.add({"extra", GGML_TYPE_F32, {2}, {2}, nn::Layout::identity(), 2 * sizeof(float)},
+                          bytes({7, 8}));
+            nn::io::LoadResult split_res = nn::io::load_into(
+                split_model, split_src, [&](std::string_view path) {
+                    return path.rfind("layer.", 0) == 0 ? backend : backend2;
+                });
+            require(static_cast<bool>(split_res), split_res.error.c_str());
+            require(split_res.state->allocation_count() == 2,
+                    "multi-backend selector should allocate two backend buffers");
+            require(split_model.layer.weight.local_tensor()->buffer !=
+                        split_model.extra.local_tensor()->buffer,
+                    "split parameters should live in distinct backend buffers");
+            std::vector<float> got_w(6), got_e(2);
+            ggml_backend_tensor_get(split_model.layer.weight.local_tensor(), got_w.data(), 0, 6 * sizeof(float));
+            ggml_backend_tensor_get(split_model.extra.local_tensor(), got_e.data(), 0, 2 * sizeof(float));
+            require(got_w == std::vector<float>({10, 20, 30, 40, 50, 60}), "split primary tensor mismatch");
+            require(got_e == std::vector<float>({7, 8}), "split secondary tensor mismatch");
+        }
 
     } catch (const std::exception& error) {
         std::cerr << "nn loading test failed: " << error.what() << "\n";

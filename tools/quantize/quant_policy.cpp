@@ -266,6 +266,8 @@ ggml_type select_tensor_type(
             } else if (target_upper == "Q4_K_M") {
                 if (sensitivity == "high") {
                     preferred = {GGML_TYPE_Q8_0, GGML_TYPE_F16};
+                } else if (sensitivity == "low") {
+                    preferred = {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_F16};
                 } else if (is_audio_conv_usage(usage)) {
                     // Protect waveform 1D conv/conv-transpose weights from harsh 4-bit quantization.
                     preferred = {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16};
@@ -277,6 +279,8 @@ ggml_type select_tensor_type(
             } else if (target_upper == "Q5_K_M") {
                 if (sensitivity == "high") {
                     preferred = {GGML_TYPE_Q8_0, GGML_TYPE_F16};
+                } else if (sensitivity == "low") {
+                    preferred = {GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_F16};
                 } else if (is_audio_conv_usage(usage) || is_sensitive_projection(plan.name)) {
                     preferred = {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16};
                 } else {

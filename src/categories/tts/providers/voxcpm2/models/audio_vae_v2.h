@@ -99,7 +99,12 @@ public:
     explicit AudioVAEV2(const AudioVAEV2Config& cfg);
 
     void configure(const AudioVAEV2Config& cfg);
-    bool load(const std::string& path, ggml_backend_t target_backend);
+    bool load(
+        const std::string& path,
+        ggml_backend_t target_backend,
+        ggml_backend_t encoder_backend = nullptr);
+
+    ggml_backend_t encoder_backend_ = nullptr;
 
     // Encode 16 kHz mono audio -> row-major [out_frames, latent_dim] F32 latents.
     // Right-pads input to a multiple of align_samples (typically hop_length or patch_size * hop_length).

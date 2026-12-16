@@ -8,7 +8,7 @@
     "campplus": "../weights/indextts_campplus_f16.gguf",
     "gpt": "../weights/indextts_gpt_q4_k_m.gguf",
     "codec": "../weights/indextts_codec_f16.gguf",
-    "s2mel": "../weights/indextts_s2mel_q8_0.gguf",
-    "bigvgan": "../weights/indextts_bigvgan_q8_0.gguf"
+    "s2mel": "../weights/indextts_s2mel_q4_k_m.gguf",
+    "bigvgan": "../weights/indextts_bigvgan_q4_k_m.gguf"
   }
 }

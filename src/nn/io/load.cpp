@@ -4,6 +4,7 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -11,11 +12,15 @@ namespace nn {
 
 class StateDictBuilder {
 public:
-    static std::shared_ptr<StateDict> create(size_t context_size) {
-        return std::shared_ptr<StateDict>(new StateDict(context_size));
+    static std::shared_ptr<StateDict> create() {
+        return std::shared_ptr<StateDict>(new StateDict());
     }
-    static Context& context(StateDict& state) { return *state.context_; }
-    static ggml_backend_buffer_t& buffer(StateDict& state) { return state.buffer_; }
+    static StateDict::Allocation& add_allocation(StateDict& state, size_t context_size) {
+        StateDict::Allocation alloc;
+        alloc.context = std::make_unique<Context>(context_size);
+        state.allocations_.push_back(std::move(alloc));
+        return state.allocations_.back();
+    }
     static std::unordered_map<std::string, StateDict::Entry>& entries(StateDict& state) { return state.entries_; }
 };
 
@@ -30,6 +35,7 @@ struct PendingBinding {
     Parameter* parameter = nullptr;
     size_t source_index = 0;
     ggml_type destination_type = GGML_TYPE_COUNT;
+    ggml_backend_t target_backend = nullptr;
 };
 
 bool upload_native(Source& source, const PendingBinding& binding, const TensorInfo& info,
@@ -49,6 +55,11 @@ bool upload_native(Source& source, const PendingBinding& binding, const TensorIn
 
 LoadResult load_into(ModuleBase& module, Source& source, ggml_backend_t backend) {
     if (!backend) return {{}, "backend cannot be null"};
+    return load_into(module, source, [backend](std::string_view) { return backend; });
+}
+
+LoadResult load_into(ModuleBase& module, Source& source, BackendSelector selector) {
+    if (!selector) return {{}, "backend selector cannot be null"};
 
     std::unordered_set<std::string> source_names;
     for (size_t i = 0; i < source.size(); ++i) {
@@ -132,7 +143,12 @@ LoadResult load_into(ModuleBase& module, Source& source, ggml_backend_t backend)
             validation_error = "parameter shape mismatch: " + std::string(path);
             return;
         }
-        pending.push_back({std::string(path), &parameter, *index, info.storage_type});
+        ggml_backend_t chosen_backend = selector(path);
+        if (!chosen_backend) {
+            validation_error = "backend cannot be null for parameter: " + std::string(path);
+            return;
+        }
+        pending.push_back({std::string(path), &parameter, *index, info.storage_type, chosen_backend});
     });
     if (!validation_error.empty()) return {{}, validation_error};
     if (used.size() != source.size()) {
@@ -145,27 +161,46 @@ LoadResult load_into(ModuleBase& module, Source& source, ggml_backend_t backend)
         return {{}, "source contains unexpected parameters: " + unexpected};
     }
 
-    size_t context_size = 1024 * 1024;
-    if (pending.size() > (std::numeric_limits<size_t>::max() - context_size) / ggml_tensor_overhead()) {
-        return {{}, "parameter context size overflow"};
-    }
-    context_size += pending.size() * ggml_tensor_overhead();
-    auto state = StateDictBuilder::create(context_size);
+    auto state = StateDictBuilder::create();
     StateDict& writable = *state;
 
-    for (const PendingBinding& binding : pending) {
-        const TensorInfo& info = source.info(binding.source_index);
-        ggml_tensor* tensor = StateDictBuilder::context(writable).empty(binding.path, info.storage_shape, binding.destination_type);
-        StateDict::Entry entry;
-        entry.parameter_path = binding.path;
-        entry.source_name = info.name;
-        entry.tensor = tensor;
-        entry.layout = info.layout;
-        entry.logical_shape = info.logical_shape.empty() ? info.layout.logical_shape(info.storage_shape) : info.logical_shape;
-        StateDictBuilder::entries(writable).emplace(binding.path, std::move(entry));
+    std::vector<ggml_backend_t> unique_backends;
+    std::unordered_map<ggml_backend_t, std::vector<size_t>> grouped;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        ggml_backend_t b = pending[i].target_backend;
+        auto it = grouped.find(b);
+        if (it == grouped.end()) {
+            unique_backends.push_back(b);
+            grouped.emplace(b, std::vector<size_t>{i});
+        } else {
+            it->second.push_back(i);
+        }
     }
-    StateDictBuilder::buffer(writable) = ggml_backend_alloc_ctx_tensors(StateDictBuilder::context(writable).native_handle(), backend);
-    if (!StateDictBuilder::buffer(writable)) return {{}, "failed to allocate parameter storage on backend"};
+
+    for (ggml_backend_t b : unique_backends) {
+        const auto& indices = grouped.at(b);
+        size_t context_size = 1024 * 1024;
+        if (indices.size() > (std::numeric_limits<size_t>::max() - context_size) / ggml_tensor_overhead()) {
+            return {{}, "parameter context size overflow"};
+        }
+        context_size += indices.size() * ggml_tensor_overhead();
+        StateDict::Allocation& alloc = StateDictBuilder::add_allocation(writable, context_size);
+
+        for (size_t bi : indices) {
+            const PendingBinding& binding = pending[bi];
+            const TensorInfo& info = source.info(binding.source_index);
+            ggml_tensor* tensor = alloc.context->empty(binding.path, info.storage_shape, binding.destination_type);
+            StateDict::Entry entry;
+            entry.parameter_path = binding.path;
+            entry.source_name = info.name;
+            entry.tensor = tensor;
+            entry.layout = info.layout;
+            entry.logical_shape = info.logical_shape.empty() ? info.layout.logical_shape(info.storage_shape) : info.logical_shape;
+            StateDictBuilder::entries(writable).emplace(binding.path, std::move(entry));
+        }
+        alloc.buffer = ggml_backend_alloc_ctx_tensors(alloc.context->native_handle(), b);
+        if (!alloc.buffer) return {{}, "failed to allocate parameter storage on backend"};
+    }
 
     for (const PendingBinding& binding : pending) {
         const TensorInfo& info = source.info(binding.source_index);

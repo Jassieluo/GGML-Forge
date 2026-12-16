@@ -128,6 +128,7 @@ struct Qwen3SharedState {
 
     ggml_backend_t talker_backend = nullptr;
     ggml_backend_t speech_backend = nullptr;
+    ggml_backend_t speech_enc_backend = nullptr;
     nn::WorkspacePool workspaces;
     std::mutex mutex;
     TTSCapabilities caps;
@@ -412,7 +413,7 @@ private:
         if (!ref_text_.empty()) {
             ref_codes_ = shared_->speech_tokenizer.encode(
                 ref_audio_24k_.data(), ref_audio_24k_.size(),
-                ref_code_frames_, shared_->speech_backend, shared_->workspaces.get(shared_->speech_backend));
+                ref_code_frames_, shared_->speech_enc_backend, shared_->workspaces.get(shared_->speech_enc_backend));
             if (ref_codes_.empty() || ref_code_frames_ <= 0) return false;
         }
 
@@ -562,6 +563,9 @@ std::shared_ptr<ITTSModel> load_model(
 
     const std::string talker_dev = rt.resolve_device("talker");
     const std::string st_dev = rt.resolve_device("speech_tokenizer");
+    const std::string st_enc_dev = rt.components.count("speech_encoder")
+        ? rt.resolve_device("speech_encoder")
+        : st_dev;
 
     shared->talker_backend = shared->backends.get(talker_dev, rt.n_threads);
     if (!shared->talker_backend) {
@@ -575,10 +579,18 @@ std::shared_ptr<ITTSModel> load_model(
         return nullptr;
     }
 
+    shared->speech_enc_backend = (st_enc_dev == st_dev)
+        ? shared->speech_backend
+        : shared->backends.get(st_enc_dev, rt.n_threads);
+    if (!shared->speech_enc_backend) {
+        std::cerr << "[Qwen3TTS] Failed to initialize speech_encoder backend: " << st_enc_dev << "\n";
+        return nullptr;
+    }
+
     if (!shared->talker.load(talker_path, shared->talker_backend)) {
         return nullptr;
     }
-    if (!shared->speech_tokenizer.load(st_path, shared->speech_backend)) {
+    if (!shared->speech_tokenizer.load(st_path, shared->speech_backend, shared->speech_enc_backend)) {
         return nullptr;
     }
 

@@ -423,6 +423,49 @@ bool test_forge_quantize_roundtrip(const fs::path& exe_dir, ggml_backend_t cpu) 
             TEST_CHECK(std::abs(actual[oc] - ref) < 0.08f);
         }
     }
+
+    // Verify Sensitivity::low allows Q4_K even on conv1d_weight under Q4_K_M.
+    {
+        struct LowSensConvModule : public nn::Module<LowSensConvModule> {
+            nn::Conv1d& conv = submodule<nn::Conv1d>("conv");
+            LowSensConvModule() {
+                conv.weight.set_sensitivity(nn::Parameter::Sensitivity::low);
+            }
+        } low_mod;
+        const fs::path low_schema_path = tmp_dir / "low_schema.json";
+        {
+            std::ofstream out(low_schema_path);
+            out << nn::ModelSchema::from(low_mod).to_json();
+        }
+        const fs::path low_f32_path = tmp_dir / "low.f32.gguf";
+        {
+            gguf_context* g = gguf_init_empty();
+            const size_t csz = ggml_tensor_overhead() * 4 + conv_w.size() * sizeof(float) + 1024;
+            ggml_context* m = ggml_init({csz, nullptr, false});
+            ggml_tensor* t = ggml_new_tensor_3d(m, GGML_TYPE_F32, 3, 256, 64);
+            ggml_set_name(t, "conv.weight");
+            std::memcpy(t->data, conv_w.data(), conv_w.size() * sizeof(float));
+            gguf_add_tensor(g, t);
+            TEST_CHECK(gguf_write_to_file(g, low_f32_path.string().c_str(), false));
+            gguf_free(g);
+            ggml_free(m);
+        }
+        const fs::path low_q4_path = tmp_dir / "low.Q4_K_M.gguf";
+        const std::string inner_cmd = "\"" + qtool.string() + "\" --input \"" + low_f32_path.string() +
+                                      "\" --output \"" + low_q4_path.string() + "\" --type Q4_K_M" +
+                                      " --schema \"" + low_schema_path.string() + "\" --threads 2";
+#ifdef _WIN32
+        const std::string cmd = "\"" + inner_cmd + "\"";
+#else
+        const std::string cmd = inner_cmd;
+#endif
+        TEST_CHECK(std::system(cmd.c_str()) == 0);
+        nn::io::GGUFSource src(low_q4_path.string());
+        LowSensConvModule q_low;
+        TEST_CHECK(static_cast<bool>(nn::io::load_into(q_low, src, cpu)));
+        q_low.to(cpu);
+        TEST_CHECK(q_low.conv.weight.storage_type() == GGML_TYPE_Q4_K);
+    }
     return true;
 }
 

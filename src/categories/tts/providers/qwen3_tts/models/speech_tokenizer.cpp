@@ -408,10 +408,41 @@ void Qwen3TTSSpeechTokenizer12Hz::configure(const Qwen3TTSTokenizerConfig& cfg) 
     config = cfg;
     decoder.configure(config);
     encoder.configure(config);
+
+    // One-shot reference encoder can safely use Q4_K; protect upsample, transformer output paths,
+    // and decoder boundary convs while leaving acoustic blocks in Q6_K and q/k/gate/up in Q4_K.
+    encoder.for_each_parameter([](std::string_view, nn::Parameter& param) {
+        if (param.sensitivity() == nn::Parameter::Sensitivity::normal) {
+            param.set_sensitivity(nn::Parameter::Sensitivity::low);
+        }
+    });
+    decoder.upsample.for_each_parameter([](std::string_view, nn::Parameter& param) {
+        if (param.sensitivity() == nn::Parameter::Sensitivity::normal) {
+            param.set_sensitivity(nn::Parameter::Sensitivity::high);
+        }
+    });
+    decoder.pre_transformer.for_each_parameter([](std::string_view path, nn::Parameter& param) {
+        if (param.sensitivity() == nn::Parameter::Sensitivity::normal &&
+            (path.find("input_proj.weight") != std::string_view::npos ||
+             path.find("output_proj.weight") != std::string_view::npos ||
+             path.find("v_proj.weight") != std::string_view::npos ||
+             path.find("o_proj.weight") != std::string_view::npos ||
+             path.find("down_proj.weight") != std::string_view::npos)) {
+            param.set_sensitivity(nn::Parameter::Sensitivity::high);
+        }
+    });
+    decoder.decoder.conv_in.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    decoder.decoder.conv_out.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
-bool Qwen3TTSSpeechTokenizer12Hz::load(const std::string& path, ggml_backend_t target_backend) {
+bool Qwen3TTSSpeechTokenizer12Hz::load(
+    const std::string& path,
+    ggml_backend_t target_backend,
+    ggml_backend_t encoder_backend
+) {
     if (!target_backend) return false;
+    ggml_backend_t enc_b = encoder_backend ? encoder_backend : target_backend;
+    encoder_backend_ = enc_b;
     encoder_cache_.ready = false;
 
     std::unique_ptr<nn::io::GGUFSource> source;
@@ -455,12 +486,16 @@ bool Qwen3TTSSpeechTokenizer12Hz::load(const std::string& path, ggml_backend_t t
 
     configure(cfg);
 
-    nn::io::LoadResult loaded = nn::io::load_into(*this, *source, target_backend);
+    nn::io::LoadResult loaded = nn::io::load_into(
+        *this, *source, [&](std::string_view p) {
+            return (enc_b != target_backend && p.rfind("encoder.", 0) == 0) ? enc_b : target_backend;
+        });
     if (!loaded) {
         std::cerr << "[Qwen3TTS Tokenizer] Load failed: " << loaded.error << "\n";
         return false;
     }
     this->to(target_backend);
+    encoder.to(enc_b);
     prepare_encoder_codebook_cache();
     return true;
 }
@@ -571,7 +606,7 @@ std::vector<int32_t> Qwen3TTSSpeechTokenizer12Hz::encode(
     nn::Workspace* workspace
 ) {
     out_frames = 0;
-    ggml_backend_t b = selected_backend ? selected_backend : backend;
+    ggml_backend_t b = selected_backend ? selected_backend : (encoder_backend_ ? encoder_backend_ : backend);
     if (!b || !audio_24k || sample_count == 0) return {};
     if (!encoder_cache_.ready) prepare_encoder_codebook_cache();
 

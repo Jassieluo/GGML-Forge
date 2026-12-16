@@ -274,10 +274,22 @@ void AudioVAEV2::configure(const AudioVAEV2Config& cfg) {
     decoder = &submodule<AudioVAECausalDecoder>("decoder");
     encoder->configure(config);
     decoder->configure(config);
+
+    // Decoder latent-level upsampler (blocks.0.upconv, 33.5M params) stays high-SNR at Q4_K,
+    // while encoder blocks remain Q6_K/Q8_0 so reference latent fidelity stays >31 dB.
+    if (decoder->blocks && !decoder->blocks->empty()) {
+        (*decoder->blocks)[0].upconv.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::low);
+    }
 }
 
-bool AudioVAEV2::load(const std::string& path, ggml_backend_t target_backend) {
+bool AudioVAEV2::load(
+    const std::string& path,
+    ggml_backend_t target_backend,
+    ggml_backend_t encoder_backend
+) {
     if (!target_backend) return false;
+    ggml_backend_t enc_b = encoder_backend ? encoder_backend : target_backend;
+    encoder_backend_ = enc_b;
     try {
         nn::io::GGUFSource source(path);
         const gguf_context* gctx = source.metadata_context();
@@ -299,13 +311,17 @@ bool AudioVAEV2::load(const std::string& path, ggml_backend_t target_backend) {
             configure(cfg);
         }
 
-        nn::io::LoadResult loaded = nn::io::load_into(*this, source, target_backend);
+        nn::io::LoadResult loaded = nn::io::load_into(
+            *this, source, [&](std::string_view p) {
+                return (enc_b != target_backend && p.rfind("encoder.", 0) == 0) ? enc_b : target_backend;
+            });
         if (!loaded) {
             std::cerr << "[VoxCPM2 AudioVAE] failed to load parameters from: " << path
                       << " (" << loaded.error << ")\n";
             return false;
         }
         this->to(target_backend);
+        if (encoder) encoder->to(enc_b);
         return true;
     } catch (const std::exception& e) {
         std::cerr << "[VoxCPM2 AudioVAE] load exception: " << e.what() << "\n";
@@ -322,7 +338,7 @@ std::vector<float> AudioVAEV2::encode(
     nn::Workspace* workspace
 ) {
     out_frames = 0;
-    ggml_backend_t b = selected_backend ? selected_backend : backend;
+    ggml_backend_t b = selected_backend ? selected_backend : (encoder_backend_ ? encoder_backend_ : backend);
     if (!b || !audio_16k || sample_count == 0) return {};
 
     const size_t align = static_cast<size_t>(std::max(1, align_samples));
