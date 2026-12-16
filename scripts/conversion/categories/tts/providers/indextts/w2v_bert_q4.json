@@ -1,0 +1,21 @@
+{
+  "name": "IndexTTS-2.5 Wav2Vec2Bert Q4_K_M quality policy",
+  "rules": [
+    {
+      "name": "^(sem_mean|sem_std)$",
+      "types": ["F32", "F16"]
+    },
+    {
+      "name": "^(fp_proj|L\\.0\\.|L\\.16\\.)",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "\\.attn\\.out\\.weight$",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "role": ["linear_weight"],
+      "types": ["Q4_K", "Q8_0", "F16"]
+    }
+  ]
+}

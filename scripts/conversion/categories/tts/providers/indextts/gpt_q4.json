@@ -1,0 +1,29 @@
+{
+  "name": "IndexTTS-2.5 UnifiedVoice GPT-2 Q4_K_M quality policy",
+  "rules": [
+    {
+      "name": "^(emo_spk_mat|emo_vec_mat|ep_lat|ec_pe)$",
+      "types": ["F32", "F16"]
+    },
+    {
+      "name": "\\.(pbu|pbv)$",
+      "types": ["F32", "F16"]
+    },
+    {
+      "name": "^(mel_head|ev_l1|ev_l2)\\.weight$",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "^h\\.(0|23)\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "\\.(c_proj|fcp)\\.weight$",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "role": ["linear_weight"],
+      "types": ["Q4_K", "Q8_0", "F16"]
+    }
+  ]
+}

@@ -12,6 +12,12 @@
 #include "providers/voxcpm2/models/voxcpm2_lm.h"
 #include "providers/fish_speech/models/dac_codec.h"
 #include "providers/fish_speech/models/dual_ar.h"
+#include "providers/indextts/models/bigvgan.h"
+#include "providers/indextts/models/campplus.h"
+#include "providers/indextts/models/s2mel.h"
+#include "providers/indextts/models/semantic_codec.h"
+#include "providers/indextts/models/unified_voice.h"
+#include "providers/indextts/models/w2v_bert.h"
 #endif
 #ifdef FORGE_SCHEMA_HAS_YOLO
 #include "providers/yolo/v8/instance_model.h"
@@ -156,6 +162,30 @@ int main(int argc, char** argv) {
         if (architecture == "fish_speech_dac") {
             if (argc != 2) throw std::invalid_argument("fish_speech_dac schema takes no topology arguments");
             fish_speech::DACCodec model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "indextts_w2v_bert") {
+            indextts::IndexW2VBertModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "indextts_campplus") {
+            indextts::IndexCAMPPlusModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "indextts_gpt") {
+            indextts::IndexUnifiedVoiceModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "indextts_codec") {
+            indextts::IndexSemanticCodecModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "indextts_s2mel") {
+            indextts::IndexS2MelModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "indextts_bigvgan") {
+            indextts::IndexBigVGANModel model;
             std::cout << model.schema().to_json() << '\n'; return 0;
         }
 #endif
