@@ -1,6 +1,11 @@
 #pragma once
 
 #include "nn/core/module.h"
+#include "ops/contracts/pad_nd.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 
 namespace nn {
 
@@ -29,6 +34,7 @@ public:
     }
 
     ggml_tensor* forward(Context& context, ggml_tensor* input);
+    ggml_tensor* forward_lcn(Context& context, ggml_tensor* input);
 };
 
 class ConvTranspose1d : public Module<ConvTranspose1d> {
@@ -53,6 +59,71 @@ public:
         : stride(stride_value), padding(padding_value), dilation(dilation_value), groups(groups_value) {
         if (weight_value) weight.bind(weight_value);
         if (bias_value) bias.bind(bias_value);
+    }
+
+    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    ggml_tensor* forward_lcn(Context& context, ggml_tensor* input);
+};
+
+class CausalConv1d : public Module<CausalConv1d> {
+public:
+    struct FixedPadTag {};
+    static constexpr FixedPadTag fixed_pad{};
+
+    Conv1d& conv = submodule<Conv1d>("conv");
+    int kernel_size = 1;
+    int left_pad = -1;
+    bool auto_extra_pad = true;
+    ggml_ops_ext::ops_pad_mode pad_mode = ggml_ops_ext::ops_pad_mode::constant;
+
+    CausalConv1d() = default;
+    CausalConv1d(
+        int ksize,
+        int stride_v = 1,
+        int dilation_v = 1,
+        int groups_v = 1,
+        ggml_ops_ext::ops_pad_mode mode = ggml_ops_ext::ops_pad_mode::constant,
+        bool auto_extra = true)
+        : kernel_size(ksize), auto_extra_pad(auto_extra), pad_mode(mode) {
+        conv.stride = stride_v;
+        conv.padding = 0;
+        conv.dilation = dilation_v;
+        conv.groups = groups_v;
+    }
+
+    CausalConv1d(
+        FixedPadTag,
+        int stride_v,
+        int dilation_v = 1,
+        int groups_v = 1,
+        int left_pad_v = 0)
+        : left_pad(left_pad_v), auto_extra_pad(false) {
+        conv.stride = stride_v;
+        conv.padding = 0;
+        conv.dilation = dilation_v;
+        conv.groups = groups_v;
+    }
+
+    ggml_tensor* forward(Context& context, ggml_tensor* input);
+};
+
+class CausalConvTranspose1d : public Module<CausalConvTranspose1d> {
+public:
+    ConvTranspose1d& conv = submodule<ConvTranspose1d>("conv");
+    int kernel_size = 1;
+    int right_trim = -1;
+
+    CausalConvTranspose1d() = default;
+    CausalConvTranspose1d(
+        int ksize,
+        int stride_v = 1,
+        int groups_v = 1,
+        int right_trim_v = -1)
+        : kernel_size(ksize), right_trim(right_trim_v) {
+        conv.stride = stride_v;
+        conv.padding = 0;
+        conv.dilation = 1;
+        conv.groups = groups_v;
     }
 
     ggml_tensor* forward(Context& context, ggml_tensor* input);

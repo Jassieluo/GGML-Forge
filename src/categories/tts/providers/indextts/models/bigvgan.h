@@ -59,9 +59,9 @@ struct BigVGANResBlock : public nn::Module<BigVGANResBlock> {
         ggml_tensor* cur = x_lc;
         for (int i = 0; i < 3; ++i) {
             ggml_tensor* xt = act[static_cast<size_t>(2 * i)].forward(context, cur, backend);
-            xt = conv1d_lcn_forward(context, c1[static_cast<size_t>(i)], xt, backend);
+            xt = c1[static_cast<size_t>(i)].forward_lcn(context, xt);
             xt = act[static_cast<size_t>(2 * i + 1)].forward(context, xt, backend);
-            xt = conv1d_lcn_forward(context, c2[static_cast<size_t>(i)], xt, backend);
+            xt = c2[static_cast<size_t>(i)].forward_lcn(context, xt);
             cur = ggml_add(ctx, cur, xt);
         }
         return cur;

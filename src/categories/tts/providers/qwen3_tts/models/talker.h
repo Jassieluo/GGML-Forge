@@ -79,7 +79,7 @@ struct Qwen3TTSCodePredictorInner : public nn::Module<Qwen3TTSCodePredictorInner
         submodule<nn::ModuleList<nn::Embedding>>("codec_embedding");
     nn::ModuleList<Qwen3DecoderLayer>& layers =
         submodule<nn::ModuleList<Qwen3DecoderLayer>>("layers");
-    Qwen3RMSNorm& norm = submodule<Qwen3RMSNorm>("norm");
+    nn::RMSNorm& norm = submodule<nn::RMSNorm>("norm");
 
     void configure(const Qwen3TTSTalkerConfig& cfg);
 };
@@ -105,7 +105,7 @@ struct Qwen3TTSTalkerInner : public nn::Module<Qwen3TTSTalkerInner> {
     nn::Embedding& codec_embedding = submodule<nn::Embedding>("codec_embedding");
     nn::ModuleList<Qwen3DecoderLayer>& layers =
         submodule<nn::ModuleList<Qwen3DecoderLayer>>("layers");
-    Qwen3RMSNorm& norm = submodule<Qwen3RMSNorm>("norm");
+    nn::RMSNorm& norm = submodule<nn::RMSNorm>("norm");
 
     void configure(const Qwen3TTSTalkerConfig& cfg);
 };
@@ -186,8 +186,7 @@ public:
     );
 
 private:
-    struct TextEmbeddingStore;
-    std::unique_ptr<TextEmbeddingStore> text_emb_store_;
+    nn::HostEmbeddingTable host_text_emb_;
     bool lookup_text_embeddings_f32(const std::vector<int32_t>& ids, std::vector<float>& out) const;
 
     struct DecodeScratch;

@@ -3,6 +3,9 @@
 #include "nn/layers/activation.h"
 #include "nn/layers/linear.h"
 
+#include <string>
+#include <utility>
+
 namespace nn {
 
 class FeedForward : public Module<FeedForward> {
@@ -22,6 +25,21 @@ public:
         if (w2_weight) w2.weight.bind(w2_weight);
         if (w2_bias) w2.bias.bind(w2_bias);
     }
+
+    ggml_tensor* forward(Context& context, ggml_tensor* input);
+};
+
+class SwiGLU : public Module<SwiGLU> {
+public:
+    Linear& gate_proj;
+    Linear& up_proj;
+    Linear& down_proj;
+
+    SwiGLU() : SwiGLU("gate_proj", "up_proj", "down_proj") {}
+    SwiGLU(std::string gate_name, std::string up_name, std::string down_name)
+        : gate_proj(submodule<Linear>(std::move(gate_name))),
+          up_proj(submodule<Linear>(std::move(up_name))),
+          down_proj(submodule<Linear>(std::move(down_name))) {}
 
     ggml_tensor* forward(Context& context, ggml_tensor* input);
 };

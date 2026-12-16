@@ -15,7 +15,6 @@ target_include_directories(indextts_models PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/include/categories/tts
     ${CMAKE_SOURCE_DIR}/ggml/include
-    ${CMAKE_SOURCE_DIR}/ggml/src
 )
 
 target_link_libraries(indextts_models PUBLIC

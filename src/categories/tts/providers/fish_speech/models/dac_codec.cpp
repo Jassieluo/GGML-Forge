@@ -148,20 +148,20 @@ struct DACCodec::HostVQCache {
 
 void DACResidualUnit::configure(int dilation) {
     clear_submodules();
-    act1 = &submodule<FishSnake1d>("act1");
-    conv1 = &submodule<FishCausalConv1d>("conv1", 7, 1, dilation, 1);
-    act2 = &submodule<FishSnake1d>("act2");
-    conv2 = &submodule<FishCausalConv1d>("conv2", 1, 1, 1, 1);
+    act1 = &submodule<nn::SnakeBeta>("act1");
+    conv1 = &submodule<nn::CausalConv1d>("conv1", 7, 1, dilation, 1);
+    act2 = &submodule<nn::SnakeBeta>("act2");
+    conv2 = &submodule<nn::CausalConv1d>("conv2", 1, 1, 1, 1);
 }
 
 ggml_tensor* DACResidualUnit::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
-    ggml_tensor* y = act1->forward(context, input, target);
-    y = conv1->forward(context, y, target);
-    y = act2->forward(context, y, target);
-    y = conv2->forward(context, y, target);
+    (void)selected_backend;
+    ggml_tensor* y = act1->forward(context, input);
+    y = conv1->forward(context, y);
+    y = act2->forward(context, y);
+    y = conv2->forward(context, y);
     return ggml_add(context.native_handle(), input, y);
 }
 
@@ -180,7 +180,7 @@ void DACWindowTransformer::configure(
         auto& blk = layers->emplace_back();
         blk.configure(heads, heads, hdim, rope_base, eps, false, true);
     }
-    norm = &submodule<FishRMSNorm>("norm", eps);
+    norm = &submodule<nn::RMSNorm>("norm", eps);
 }
 
 ggml_tensor* DACWindowTransformer::forward(
@@ -200,7 +200,7 @@ ggml_tensor* DACWindowTransformer::forward(
         "dac.tr.pos." + std::to_string(L) + "." + std::to_string(window_size),
         {L}, nn::data::copy(pos_vals.data(), pos_vals.size()));
 
-    const auto mask_vec = build_causal_window_mask(L, n_head, window_size);
+    const auto mask_vec = nn::functional::causal_mask(L, n_head, window_size);
     ggml_tensor* mask_t = context.constant<float>(
         "dac.tr.mask." + std::to_string(L) + "." + std::to_string(window_size),
         {L, L, n_head}, nn::data::copy(mask_vec.data(), mask_vec.size()));
@@ -222,8 +222,8 @@ void DACEncoderBlock::configure(int stride, int in_dim, int n_t_layer) {
     res1->configure(1);
     res2->configure(3);
     res3->configure(9);
-    act = &submodule<FishSnake1d>("act");
-    downconv = &submodule<FishCausalConv1d>("downconv", 2 * stride, stride, 1, 1);
+    act = &submodule<nn::SnakeBeta>("act");
+    downconv = &submodule<nn::CausalConv1d>("downconv", 2 * stride, stride, 1, 1);
     if (n_t_layer > 0) {
         transformer = &submodule<DACWindowTransformer>("tr");
         const int out_dim = in_dim * 2;
@@ -240,8 +240,8 @@ ggml_tensor* DACEncoderBlock::forward(
     ggml_tensor* h = res1->forward(context, input, target);
     h = res2->forward(context, h, target);
     h = res3->forward(context, h, target);
-    h = act->forward(context, h, target);
-    h = downconv->forward(context, h, target);
+    h = act->forward(context, h);
+    h = downconv->forward(context, h);
     if (transformer) {
         h = transformer->forward(context, h, target);
     }
@@ -250,7 +250,7 @@ ggml_tensor* DACEncoderBlock::forward(
 
 void DACConvNeXtBlock::configure(int dim) {
     clear_submodules();
-    dwconv = &submodule<FishCausalConv1d>("dwconv", 7, 1, 1, dim);
+    dwconv = &submodule<nn::CausalConv1d>("dwconv", 7, 1, 1, dim);
     norm = &submodule<nn::LayerNorm>("norm");
     norm->eps = 1e-6f;
     pwconv1 = &submodule<nn::Linear>("pwconv1");
@@ -261,23 +261,23 @@ void DACConvNeXtBlock::configure(int dim) {
 ggml_tensor* DACConvNeXtBlock::forward(
     nn::Context& context, ggml_tensor* input_lcn, ggml_backend_t selected_backend
 ) {
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    (void)selected_backend;
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* h = dwconv->forward(context, input_lcn, target); // [L, C]
-    h = ggml_cont(ctx, ggml_transpose(ctx, h));                  // [C, L]
+    ggml_tensor* h = dwconv->forward(context, input_lcn); // [L, C]
+    h = ggml_cont(ctx, ggml_transpose(ctx, h));          // [C, L]
     h = norm->forward(context, h);
     h = ggml_gelu(ctx, pwconv1->forward(context, h));
     h = pwconv2->forward(context, h);
     if (gamma && gamma->is_bound()) {
         h = ggml_mul(ctx, h, gamma->tensor());
     }
-    h = ggml_cont(ctx, ggml_transpose(ctx, h));                  // [L, C]
+    h = ggml_cont(ctx, ggml_transpose(ctx, h));          // [L, C]
     return ggml_add(ctx, input_lcn, h);
 }
 
 void DACDownsampleStage::configure(int dim, int factor) {
     clear_submodules();
-    conv = &submodule<FishCausalConv1d>("conv", factor, factor, 1, 1);
+    conv = &submodule<nn::CausalConv1d>("conv", factor, factor, 1, 1);
     block = &submodule<DACConvNeXtBlock>("block");
     block->configure(dim);
 }
@@ -285,14 +285,14 @@ void DACDownsampleStage::configure(int dim, int factor) {
 ggml_tensor* DACDownsampleStage::forward(
     nn::Context& context, ggml_tensor* input_lcn, ggml_backend_t selected_backend
 ) {
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
-    ggml_tensor* h = conv->forward(context, input_lcn, target);
-    return block->forward(context, h, target);
+    (void)selected_backend;
+    ggml_tensor* h = conv->forward(context, input_lcn);
+    return block->forward(context, h);
 }
 
 void DACUpsampleStage::configure(int dim, int factor) {
     clear_submodules();
-    conv = &submodule<FishCausalConvTranspose1d>("conv", factor, factor, 1);
+    conv = &submodule<nn::CausalConvTranspose1d>("conv", factor, factor, 1);
     block = &submodule<DACConvNeXtBlock>("block");
     block->configure(dim);
 }
@@ -300,9 +300,9 @@ void DACUpsampleStage::configure(int dim, int factor) {
 ggml_tensor* DACUpsampleStage::forward(
     nn::Context& context, ggml_tensor* input_lcn, ggml_backend_t selected_backend
 ) {
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
-    ggml_tensor* h = conv->forward(context, input_lcn, target);
-    return block->forward(context, h, target);
+    (void)selected_backend;
+    ggml_tensor* h = conv->forward(context, input_lcn);
+    return block->forward(context, h);
 }
 
 void DACResidualVQ::configure(int count) {
@@ -351,8 +351,8 @@ void DACDownsampleRVQ::configure(const DACConfig& cfg) {
 
 void DACDecoderBlock::configure(int stride) {
     clear_submodules();
-    act = &submodule<FishSnake1d>("act");
-    upconv = &submodule<FishCausalConvTranspose1d>("upconv", 2 * stride, stride, 1);
+    act = &submodule<nn::SnakeBeta>("act");
+    upconv = &submodule<nn::CausalConvTranspose1d>("upconv", 2 * stride, stride, 1);
     res1 = &submodule<DACResidualUnit>("res1");
     res2 = &submodule<DACResidualUnit>("res2");
     res3 = &submodule<DACResidualUnit>("res3");
@@ -365,8 +365,8 @@ ggml_tensor* DACDecoderBlock::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
     ggml_backend_t target = selected_backend ? selected_backend : backend;
-    ggml_tensor* h = act->forward(context, input, target);
-    h = upconv->forward(context, h, target);
+    ggml_tensor* h = act->forward(context, input);
+    h = upconv->forward(context, h);
     h = res1->forward(context, h, target);
     h = res2->forward(context, h, target);
     return res3->forward(context, h, target);
@@ -374,7 +374,7 @@ ggml_tensor* DACDecoderBlock::forward(
 
 void DACEncoder::configure(const DACConfig& cfg) {
     clear_submodules();
-    conv_in = &submodule<FishCausalConv1d>("conv_in", 7, 1, 1, 1);
+    conv_in = &submodule<nn::CausalConv1d>("conv_in", 7, 1, 1, 1);
     blocks = &submodule<nn::ModuleList<DACEncoderBlock>>("blocks");
     blocks->clear();
     int cur_dim = cfg.encoder_dim;
@@ -383,44 +383,44 @@ void DACEncoder::configure(const DACConfig& cfg) {
         blocks->emplace_back().configure(cfg.encoder_rates[i], cur_dim, nt);
         cur_dim *= 2;
     }
-    act_out = &submodule<FishSnake1d>("act_out");
-    conv_out = &submodule<FishCausalConv1d>("conv_out", 3, 1, 1, 1);
+    act_out = &submodule<nn::SnakeBeta>("act_out");
+    conv_out = &submodule<nn::CausalConv1d>("conv_out", 3, 1, 1, 1);
 }
 
 ggml_tensor* DACEncoder::forward(
     nn::Context& context, ggml_tensor* audio_lcn, ggml_backend_t selected_backend
 ) {
     ggml_backend_t target = selected_backend ? selected_backend : backend;
-    ggml_tensor* h = conv_in->forward(context, audio_lcn, target);
+    ggml_tensor* h = conv_in->forward(context, audio_lcn);
     for (size_t i = 0; i < blocks->size(); ++i) {
         h = (*blocks)[i].forward(context, h, target);
     }
-    h = act_out->forward(context, h, target);
-    return conv_out->forward(context, h, target);
+    h = act_out->forward(context, h);
+    return conv_out->forward(context, h);
 }
 
 void DACDecoder::configure(const DACConfig& cfg) {
     clear_submodules();
-    conv_in = &submodule<FishCausalConv1d>("conv_in", 7, 1, 1, 1);
+    conv_in = &submodule<nn::CausalConv1d>("conv_in", 7, 1, 1, 1);
     blocks = &submodule<nn::ModuleList<DACDecoderBlock>>("blocks");
     blocks->clear();
     for (int r : cfg.decoder_rates) {
         blocks->emplace_back().configure(r);
     }
-    act_out = &submodule<FishSnake1d>("act_out");
-    conv_out = &submodule<FishCausalConv1d>("conv_out", 7, 1, 1, 1);
+    act_out = &submodule<nn::SnakeBeta>("act_out");
+    conv_out = &submodule<nn::CausalConv1d>("conv_out", 7, 1, 1, 1);
 }
 
 ggml_tensor* DACDecoder::forward(
     nn::Context& context, ggml_tensor* latents_lcn, ggml_backend_t selected_backend
 ) {
     ggml_backend_t target = selected_backend ? selected_backend : backend;
-    ggml_tensor* h = conv_in->forward(context, latents_lcn, target);
+    ggml_tensor* h = conv_in->forward(context, latents_lcn);
     for (size_t i = 0; i < blocks->size(); ++i) {
         h = (*blocks)[i].forward(context, h, target);
     }
-    h = act_out->forward(context, h, target);
-    h = conv_out->forward(context, h, target);
+    h = act_out->forward(context, h);
+    h = conv_out->forward(context, h);
     return ggml_tanh(context.native_handle(), h);
 }
 

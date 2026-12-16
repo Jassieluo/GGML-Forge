@@ -1,3 +1,4 @@
+#include "common/provider_utils.h"
 #include "provider.h"
 
 #include "audio/resample.h"
@@ -24,20 +25,6 @@
 
 namespace tts::qwen3_tts_provider {
 namespace {
-
-uint64_t fnv1a_hash(const float* audio, size_t n, const std::string& ref_text) {
-    uint64_t h = 14695981039346656037ULL;
-    const auto* bytes = reinterpret_cast<const uint8_t*>(audio);
-    for (size_t i = 0; i < n * sizeof(float); ++i) {
-        h ^= bytes[i];
-        h *= 1099511628211ULL;
-    }
-    for (unsigned char c : ref_text) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
 std::string normalize_language_name(const std::string& lang) {
     std::string l = lang;
@@ -134,6 +121,7 @@ std::vector<std::string> split_long_sentences(const std::string& text) {
 }
 
 struct Qwen3SharedState {
+    tts::common::BackendPool backends;
     qwen3_tts::ByteLevelBPETokenizer tokenizer;
     qwen3_tts::Qwen3TTSTalkerModel talker;
     qwen3_tts::Qwen3TTSSpeechTokenizer12Hz speech_tokenizer;
@@ -150,12 +138,6 @@ struct Qwen3SharedState {
 
     ~Qwen3SharedState() {
         workspaces.clear();
-        if (speech_backend && speech_backend != talker_backend) {
-            ggml_backend_free(speech_backend);
-        }
-        if (talker_backend) {
-            ggml_backend_free(talker_backend);
-        }
     }
 };
 
@@ -395,7 +377,7 @@ private:
 
         std::filesystem::path cache_file;
         if (!cache_dir.empty()) {
-            const uint64_t h = fnv1a_hash(ref_audio_24k_.data(), ref_audio_24k_.size(), ref_text_);
+            const uint64_t h = tts::common::fnv1a_hash(ref_audio_24k_.data(), ref_audio_24k_.size(), ref_text_);
             cache_file = std::filesystem::u8path(cache_dir) / ("qwen3_ref_" + std::to_string(h) + ".bin");
             if (std::filesystem::is_regular_file(cache_file)) {
                 std::ifstream in(cache_file, std::ios::binary);
@@ -581,20 +563,16 @@ std::shared_ptr<ITTSModel> load_model(
     const std::string talker_dev = rt.resolve_device("talker");
     const std::string st_dev = rt.resolve_device("speech_tokenizer");
 
-    shared->talker_backend = ::runtime::create_backend(talker_dev, rt.n_threads);
+    shared->talker_backend = shared->backends.get(talker_dev, rt.n_threads);
     if (!shared->talker_backend) {
         std::cerr << "[Qwen3TTS] Failed to initialize talker backend: " << talker_dev << "\n";
         return nullptr;
     }
 
-    if (st_dev == talker_dev) {
-        shared->speech_backend = shared->talker_backend;
-    } else {
-        shared->speech_backend = ::runtime::create_backend(st_dev, rt.n_threads);
-        if (!shared->speech_backend) {
-            std::cerr << "[Qwen3TTS] Failed to initialize speech_tokenizer backend: " << st_dev << "\n";
-            return nullptr;
-        }
+    shared->speech_backend = shared->backends.get(st_dev, rt.n_threads);
+    if (!shared->speech_backend) {
+        std::cerr << "[Qwen3TTS] Failed to initialize speech_tokenizer backend: " << st_dev << "\n";
+        return nullptr;
     }
 
     if (!shared->talker.load(talker_path, shared->talker_backend)) {

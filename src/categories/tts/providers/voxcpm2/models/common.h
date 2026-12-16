@@ -10,186 +10,6 @@
 
 namespace voxcpm2 {
 
-struct VoxCPMRMSNorm : public nn::Module<VoxCPMRMSNorm> {
-    nn::Parameter& weight = parameter("weight", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::norm_affine));
-    float eps = 1e-5f;
-
-    VoxCPMRMSNorm() = default;
-    explicit VoxCPMRMSNorm(float eps_value) : eps(eps_value) {}
-
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input) {
-        return nn::functional::rms_norm(context.native_handle(), input, weight.tensor(), eps);
-    }
-};
-
-inline ggml_tensor* voxcpm_linear_forward(nn::Context& context, nn::Linear& layer, ggml_tensor* x) {
-    ggml_context* ctx = context.native_handle();
-    if (ggml_n_dims(x) <= 2 && x->ne[2] == 1 && x->ne[3] == 1) {
-        return layer.forward(context, x);
-    }
-    const int64_t d_in = x->ne[0];
-    const int64_t s = x->ne[1];
-    const int64_t b = x->ne[2];
-    const int64_t d4 = x->ne[3];
-    ggml_tensor* flat = ggml_reshape_2d(ctx, ggml_cont(ctx, x), d_in, s * b * d4);
-    ggml_tensor* y = layer.forward(context, flat);
-    const int64_t d_out = y->ne[0];
-    if (d4 > 1) {
-        return ggml_reshape_4d(ctx, y, d_out, s, b, d4);
-    }
-    return ggml_reshape_3d(ctx, y, d_out, s, b);
-}
-
-struct VoxCPMSwiGLU : public nn::Module<VoxCPMSwiGLU> {
-    nn::Linear& gate_proj = submodule<nn::Linear>("gate_proj");
-    nn::Linear& up_proj = submodule<nn::Linear>("up_proj");
-    nn::Linear& down_proj = submodule<nn::Linear>("down_proj");
-
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input) {
-        ggml_context* ctx = context.native_handle();
-        ggml_tensor* gate = ggml_silu(ctx, voxcpm_linear_forward(context, gate_proj, input));
-        ggml_tensor* up = voxcpm_linear_forward(context, up_proj, input);
-        return voxcpm_linear_forward(context, down_proj, ggml_mul(ctx, gate, up));
-    }
-};
-
-// Snake1d: x + sin^2(alpha * x) / (alpha + 1e-9).
-// Uses ggml_ops_snake_beta with beta = alpha + 1e-9f precomputed at export.
-struct VoxCPMSnake1d : public nn::Module<VoxCPMSnake1d> {
-    nn::Parameter& alpha = parameter("alpha", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::norm_affine));
-    nn::Parameter& beta = parameter("beta", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::norm_affine));
-
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr) {
-        ggml_backend_t target = selected_backend ? selected_backend : backend;
-        return ggml_ops_snake_beta(
-            context.native_handle(), input, alpha.tensor(), beta.tensor(), target);
-    }
-};
-
-inline ggml_tensor* conv1d_lcn_forward(
-    nn::Context& context,
-    nn::Conv1d& layer,
-    ggml_tensor* input,
-    ggml_backend_t selected_backend = nullptr
-) {
-    ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : layer.backend;
-    ggml_backend_dev_t dev = target ? ggml_backend_get_device(target) : nullptr;
-    const bool use_f16 = context.compute_policy().activation_type == GGML_TYPE_F16 &&
-                         dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
-                         input && input->type == GGML_TYPE_F32;
-    ggml_tensor* conv_input = use_f16 ? ggml_cast(ctx, input, GGML_TYPE_F16) : input;
-    ggml_tensor* out = nn::functional::conv1d_no_transpose(
-        ctx, conv_input, layer.weight.tensor(), layer.bias.local_tensor(),
-        layer.stride, layer.padding, layer.dilation, layer.groups, target);
-    return (use_f16 && out && out->type != GGML_TYPE_F32)
-        ? ggml_cast(ctx, out, GGML_TYPE_F32)
-        : out;
-}
-
-inline ggml_tensor* conv_transpose1d_lcn_forward(
-    nn::Context& context,
-    nn::ConvTranspose1d& layer,
-    ggml_tensor* input,
-    ggml_backend_t selected_backend = nullptr
-) {
-    ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : layer.backend;
-    ggml_backend_dev_t dev = target ? ggml_backend_get_device(target) : nullptr;
-    const bool use_f16 = context.compute_policy().activation_type == GGML_TYPE_F16 &&
-                         dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
-                         input && input->type == GGML_TYPE_F32;
-    ggml_tensor* conv_input = use_f16 ? ggml_cast(ctx, input, GGML_TYPE_F16) : input;
-    ggml_tensor* out = ggml_ops_conv_transpose_1d(
-        ctx, layer.weight.tensor(), conv_input,
-        layer.stride, layer.padding, layer.dilation, layer.groups, target,
-        layer.bias.local_tensor());
-    return (use_f16 && out && out->type != GGML_TYPE_F32)
-        ? ggml_cast(ctx, out, GGML_TYPE_F32)
-        : out;
-}
-
-// Causal Conv1d matching AudioVAEV2 CausalConv1d: pads (left_pad, 0) then runs padding=0 conv1d.
-struct VoxCPMCausalConv1d : public nn::Module<VoxCPMCausalConv1d> {
-    nn::Conv1d& conv = submodule<nn::Conv1d>("conv");
-    int left_pad = 0;
-
-    VoxCPMCausalConv1d() = default;
-    VoxCPMCausalConv1d(int stride, int dilation, int groups, int lpad)
-        : left_pad(lpad) {
-        conv.stride = stride;
-        conv.padding = 0;
-        conv.dilation = dilation;
-        conv.groups = groups;
-    }
-
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr) {
-        ggml_backend_t target = selected_backend ? selected_backend : backend;
-        ggml_tensor* x = input;
-        if (left_pad > 0) {
-            ggml_ops_ext::ops_pad_nd_config pad_cfg;
-            pad_cfg.spatial_dims = 1;
-            pad_cfg.input_size[0] = static_cast<int32_t>(input->ne[0]);
-            pad_cfg.padding_before[0] = left_pad;
-            pad_cfg.padding_after[0] = 0;
-            pad_cfg.mode = ggml_ops_ext::ops_pad_mode::constant;
-            pad_cfg.value = 0.0f;
-            x = nn::functional::pad1d(context.native_handle(), x, pad_cfg, target);
-        }
-        return conv1d_lcn_forward(context, conv, x, target);
-    }
-};
-
-// Causal ConvTranspose1d matching AudioVAEV2 CausalTransposeConv1d:
-// runs padding=0 ConvTranspose1d then slices [0, out_len - right_trim) on spatial dim 0.
-struct VoxCPMCausalConvTranspose1d : public nn::Module<VoxCPMCausalConvTranspose1d> {
-    nn::ConvTranspose1d& conv = submodule<nn::ConvTranspose1d>("conv");
-    int right_trim = 0;
-
-    VoxCPMCausalConvTranspose1d() = default;
-    VoxCPMCausalConvTranspose1d(int stride, int groups, int rtrim)
-        : right_trim(rtrim) {
-        conv.stride = stride;
-        conv.padding = 0;
-        conv.dilation = 1;
-        conv.groups = groups;
-    }
-
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr) {
-        ggml_backend_t target = selected_backend ? selected_backend : backend;
-        ggml_tensor* out = conv_transpose1d_lcn_forward(context, conv, input, target);
-        if (right_trim > 0 && out->ne[0] > right_trim) {
-            ggml_context* ctx = context.native_handle();
-            const int64_t trimmed_len = out->ne[0] - right_trim;
-            if (ggml_n_dims(out) <= 2) {
-                out = ggml_view_2d(ctx, out, trimmed_len, out->ne[1], out->nb[1], 0);
-            } else {
-                out = ggml_view_3d(ctx, out, trimmed_len, out->ne[1], out->ne[2], out->nb[1], out->nb[2], 0);
-            }
-            out = ggml_cont(ctx, out);
-        }
-        return out;
-    }
-};
-
-// Build an explicit [T, T, n_heads] causal additive F32 mask (0 on c <= r, -1e9 on c > r).
-inline std::vector<float> build_causal_mask(int seq_len, int n_heads) {
-    std::vector<float> mask(static_cast<size_t>(seq_len) * seq_len * n_heads, 0.0f);
-    for (int r = 0; r < seq_len; ++r) {
-        for (int c = r + 1; c < seq_len; ++c) {
-            mask[static_cast<size_t>(r) * seq_len + c] = -1e9f;
-        }
-    }
-    const size_t plane = static_cast<size_t>(seq_len) * seq_len;
-    for (int h = 1; h < n_heads; ++h) {
-        std::memcpy(mask.data() + static_cast<size_t>(h) * plane, mask.data(), plane * sizeof(float));
-    }
-    return mask;
-}
-
 // MiniCPM4 Grouped-Query Attention with optional LongRoPE (NeoX) and zero projection bias.
 struct VoxCPMAttention : public nn::Module<VoxCPMAttention> {
     nn::Linear& q_proj = submodule<nn::Linear>("q_proj");
@@ -218,9 +38,9 @@ struct VoxCPMAttention : public nn::Module<VoxCPMAttention> {
         const int64_t S = x->ne[1];
         const int64_t B = x->ne[2];
 
-        ggml_tensor* q = voxcpm_linear_forward(context, q_proj, x);
-        ggml_tensor* k = voxcpm_linear_forward(context, k_proj, x);
-        ggml_tensor* v = voxcpm_linear_forward(context, v_proj, x);
+        ggml_tensor* q = q_proj.forward(context, x);
+        ggml_tensor* k = k_proj.forward(context, x);
+        ggml_tensor* v = v_proj.forward(context, x);
 
         q = ggml_reshape_4d(ctx, q, head_dim, n_heads, S, B);
         k = ggml_reshape_4d(ctx, k, head_dim, n_kv_heads, S, B);
@@ -249,7 +69,7 @@ struct VoxCPMAttention : public nn::Module<VoxCPMAttention> {
         } else {
             attn_out = ggml_reshape_3d(ctx, attn_out, proj_in, S, B);
         }
-        return voxcpm_linear_forward(context, o_proj, attn_out);
+        return o_proj.forward(context, attn_out);
     }
 
     // Batched non-causal (kv_cache == nullptr, B >= 1) or causal KV-filling prefill (kv_cache != nullptr, B == 1).
@@ -301,10 +121,10 @@ struct VoxCPMAttention : public nn::Module<VoxCPMAttention> {
 };
 
 struct VoxCPMDecoderLayer : public nn::Module<VoxCPMDecoderLayer> {
-    VoxCPMRMSNorm& input_layernorm = submodule<VoxCPMRMSNorm>("in_norm");
+    nn::RMSNorm& input_layernorm = submodule<nn::RMSNorm>("in_norm");
     VoxCPMAttention& self_attn = submodule<VoxCPMAttention>("self_attn");
-    VoxCPMRMSNorm& post_attention_layernorm = submodule<VoxCPMRMSNorm>("post_norm");
-    VoxCPMSwiGLU& mlp = submodule<VoxCPMSwiGLU>("mlp");
+    nn::RMSNorm& post_attention_layernorm = submodule<nn::RMSNorm>("post_norm");
+    nn::SwiGLU& mlp = submodule<nn::SwiGLU>("mlp");
 
     bool use_mup = false;
     float mup_residual_scale = 1.0f;
@@ -374,7 +194,7 @@ struct VoxCPMOptionalEmbedding : public nn::Module<VoxCPMOptionalEmbedding> {
 struct MiniCPMBackbone : public nn::Module<MiniCPMBackbone> {
     VoxCPMOptionalEmbedding* embed_tokens = nullptr;
     nn::ModuleList<VoxCPMDecoderLayer>* layers = nullptr;
-    VoxCPMRMSNorm* norm = nullptr;
+    nn::RMSNorm* norm = nullptr;
 
     void configure_backbone(
         int num_layers,
@@ -397,7 +217,7 @@ struct MiniCPMBackbone : public nn::Module<MiniCPMBackbone> {
             embed_tokens = &submodule<VoxCPMOptionalEmbedding>("embed_tokens");
         }
         layers = &submodule<nn::ModuleList<VoxCPMDecoderLayer>>("layers");
-        norm = &submodule<VoxCPMRMSNorm>("norm", rms_eps);
+        norm = &submodule<nn::RMSNorm>("norm", rms_eps);
 
         const float mup_scale = (use_mup && num_layers > 0)
             ? (scale_depth / std::sqrt(static_cast<float>(num_layers)))

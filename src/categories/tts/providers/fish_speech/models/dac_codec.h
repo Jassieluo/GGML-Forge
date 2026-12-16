@@ -31,10 +31,10 @@ struct DACConfig {
 };
 
 struct DACResidualUnit : public nn::Module<DACResidualUnit> {
-    FishSnake1d* act1 = nullptr;
-    FishCausalConv1d* conv1 = nullptr;
-    FishSnake1d* act2 = nullptr;
-    FishCausalConv1d* conv2 = nullptr;
+    nn::SnakeBeta* act1 = nullptr;
+    nn::CausalConv1d* conv1 = nullptr;
+    nn::SnakeBeta* act2 = nullptr;
+    nn::CausalConv1d* conv2 = nullptr;
 
     void configure(int dilation);
     ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
@@ -42,7 +42,7 @@ struct DACResidualUnit : public nn::Module<DACResidualUnit> {
 
 struct DACWindowTransformer : public nn::Module<DACWindowTransformer> {
     nn::ModuleList<FishTransformerBlock>* layers = nullptr;
-    FishRMSNorm* norm = nullptr;
+    nn::RMSNorm* norm = nullptr;
 
     int dim = 1024;
     int n_head = 16;
@@ -58,8 +58,8 @@ struct DACEncoderBlock : public nn::Module<DACEncoderBlock> {
     DACResidualUnit* res1 = nullptr;
     DACResidualUnit* res2 = nullptr;
     DACResidualUnit* res3 = nullptr;
-    FishSnake1d* act = nullptr;
-    FishCausalConv1d* downconv = nullptr;
+    nn::SnakeBeta* act = nullptr;
+    nn::CausalConv1d* downconv = nullptr;
     DACWindowTransformer* transformer = nullptr;
 
     void configure(int stride, int in_dim, int n_t_layer);
@@ -67,7 +67,7 @@ struct DACEncoderBlock : public nn::Module<DACEncoderBlock> {
 };
 
 struct DACConvNeXtBlock : public nn::Module<DACConvNeXtBlock> {
-    FishCausalConv1d* dwconv = nullptr;
+    nn::CausalConv1d* dwconv = nullptr;
     nn::LayerNorm* norm = nullptr;
     nn::Linear* pwconv1 = nullptr;
     nn::Linear* pwconv2 = nullptr;
@@ -78,7 +78,7 @@ struct DACConvNeXtBlock : public nn::Module<DACConvNeXtBlock> {
 };
 
 struct DACDownsampleStage : public nn::Module<DACDownsampleStage> {
-    FishCausalConv1d* conv = nullptr;
+    nn::CausalConv1d* conv = nullptr;
     DACConvNeXtBlock* block = nullptr;
 
     void configure(int dim, int factor);
@@ -86,7 +86,7 @@ struct DACDownsampleStage : public nn::Module<DACDownsampleStage> {
 };
 
 struct DACUpsampleStage : public nn::Module<DACUpsampleStage> {
-    FishCausalConvTranspose1d* conv = nullptr;
+    nn::CausalConvTranspose1d* conv = nullptr;
     DACConvNeXtBlock* block = nullptr;
 
     void configure(int dim, int factor);
@@ -121,8 +121,8 @@ struct DACDownsampleRVQ : public nn::Module<DACDownsampleRVQ> {
 };
 
 struct DACDecoderBlock : public nn::Module<DACDecoderBlock> {
-    FishSnake1d* act = nullptr;
-    FishCausalConvTranspose1d* upconv = nullptr;
+    nn::SnakeBeta* act = nullptr;
+    nn::CausalConvTranspose1d* upconv = nullptr;
     DACResidualUnit* res1 = nullptr;
     DACResidualUnit* res2 = nullptr;
     DACResidualUnit* res3 = nullptr;
@@ -132,20 +132,20 @@ struct DACDecoderBlock : public nn::Module<DACDecoderBlock> {
 };
 
 struct DACEncoder : public nn::Module<DACEncoder> {
-    FishCausalConv1d* conv_in = nullptr;
+    nn::CausalConv1d* conv_in = nullptr;
     nn::ModuleList<DACEncoderBlock>* blocks = nullptr;
-    FishSnake1d* act_out = nullptr;
-    FishCausalConv1d* conv_out = nullptr;
+    nn::SnakeBeta* act_out = nullptr;
+    nn::CausalConv1d* conv_out = nullptr;
 
     void configure(const DACConfig& cfg);
     ggml_tensor* forward(nn::Context& context, ggml_tensor* audio_lcn, ggml_backend_t selected_backend = nullptr);
 };
 
 struct DACDecoder : public nn::Module<DACDecoder> {
-    FishCausalConv1d* conv_in = nullptr;
+    nn::CausalConv1d* conv_in = nullptr;
     nn::ModuleList<DACDecoderBlock>* blocks = nullptr;
-    FishSnake1d* act_out = nullptr;
-    FishCausalConv1d* conv_out = nullptr;
+    nn::SnakeBeta* act_out = nullptr;
+    nn::CausalConv1d* conv_out = nullptr;
 
     void configure(const DACConfig& cfg);
     ggml_tensor* forward(nn::Context& context, ggml_tensor* latents_lcn, ggml_backend_t selected_backend = nullptr);

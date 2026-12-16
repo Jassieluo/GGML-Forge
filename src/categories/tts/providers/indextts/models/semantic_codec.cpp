@@ -69,21 +69,21 @@ std::vector<float> IndexSemanticCodecModel::decode(
 
     // Transpose [8, T] -> [T, 8] for Conv1d out_project -> [T, 1024]
     ggml_tensor* emb_lc = ggml_cont(ctx, ggml_transpose(ctx, emb));
-    ggml_tensor* q_lc = conv1d_lcn_forward(context, self->vq_op, emb_lc, target); // [T, 1024]
+    ggml_tensor* q_lc = self->vq_op.forward_lcn(context, emb_lc); // [T, 1024]
 
     // VocosBackbone
-    ggml_tensor* h_lc = conv1d_lcn_forward(context, self->dec_emb, q_lc, target); // [T, 384]
+    ggml_tensor* h_lc = self->dec_emb.forward_lcn(context, q_lc); // [T, 384]
     ggml_tensor* h_cl = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [384, T]
     h_cl = self->dec_n.forward(context, h_cl);
     for (size_t i = 0; i < self->dec_b.size(); ++i) {
         h_cl = self->dec_b[i].forward(context, h_cl, target);
     }
     h_cl = self->dec_fn.forward(context, h_cl);
-    h_cl = indextts_linear_forward(context, self->dec_proj, h_cl); // [1024, T]
+    h_cl = self->dec_proj.forward(context, h_cl); // [1024, T]
 
     // 2x nearest upsample along length (ne[1]) + Conv1d(k=3, p=1)
     ggml_tensor* up_cl = nn::functional::interpolate_nearest_2x(ctx, h_cl); // [1024, 2*T]
-    ggml_tensor* up_lc = conv1d_lcn_forward(context, self->up, ggml_cont(ctx, ggml_transpose(ctx, up_cl)), target); // [2*T, 1024]
+    ggml_tensor* up_lc = self->up.forward_lcn(context, ggml_cont(ctx, ggml_transpose(ctx, up_cl))); // [2*T, 1024]
     ggml_tensor* out = ggml_cont(ctx, ggml_transpose(ctx, up_lc)); // [1024, 2*T]
 
     ggml_cgraph* graph = context.build(out, 4096);

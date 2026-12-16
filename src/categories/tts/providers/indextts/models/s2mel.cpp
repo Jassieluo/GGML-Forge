@@ -46,7 +46,7 @@ std::vector<float> make_sinusoidal_t(float t_val) {
 
 ggml_tensor* S2MelLRBlock::forward(nn::Context& context, ggml_tensor* x_lc, ggml_backend_t backend) {
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* h = conv1d_lcn_forward(context, c, x_lc, backend); // [L, C]
+    ggml_tensor* h = c.forward_lcn(context, x_lc); // [L, C]
     const int64_t L = h->ne[0];
     const int64_t C = h->ne[1];
     // ggml_ops_group_norm normalizes across [ne[0], ne[1]] with ne[2] as channel axis
@@ -63,20 +63,20 @@ ggml_tensor* LengthRegulator::forward(
     ggml_backend_t backend
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* h_cl = indextts_linear_forward(context, in_proj, feat_cl); // [512, T_in]
+    ggml_tensor* h_cl = in_proj.forward(context, feat_cl); // [512, T_in]
     h_cl = nn::functional::interpolate_nearest(context, h_cl, target_len);   // [512, target_len]
     ggml_tensor* h_lc = ggml_cont(ctx, ggml_transpose(ctx, h_cl));           // [target_len, 512]
     for (size_t i = 0; i < b.size(); ++i) {
         h_lc = b[i].forward(context, h_lc, backend);
     }
-    h_lc = conv1d_lcn_forward(context, out, h_lc, backend);
+    h_lc = out.forward_lcn(context, h_lc);
     return ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [512, target_len]
 }
 
 ggml_tensor* DiTAdaNorm::forward(nn::Context& context, ggml_tensor* x, ggml_tensor* emb) {
     ggml_context* ctx = context.native_handle();
     // emb: [dim, 1, B] -> wb [2*dim, 1, B]
-    ggml_tensor* wb = indextts_linear_forward(context, proj, emb);
+    ggml_tensor* wb = proj.forward(context, emb);
     const int64_t B = wb->ne[2];
     ggml_tensor* w = ggml_cont(ctx, ggml_view_3d(ctx, wb, dim, 1, B, wb->nb[1], wb->nb[2], 0));
     ggml_tensor* b = ggml_cont(ctx, ggml_view_3d(ctx, wb, dim, 1, B, wb->nb[1], wb->nb[2],
@@ -95,7 +95,7 @@ ggml_tensor* DiTBlock::forward(
 ) {
     ggml_context* ctx = context.native_handle();
     if (skip_in && skip_x) {
-        x = indextts_linear_forward(context, *skip_in, ggml_concat(ctx, x, skip_x, 0));
+        x = skip_in->forward(context, ggml_concat(ctx, x, skip_x, 0));
     }
 
     const int64_t S = x->ne[1];
@@ -103,7 +103,7 @@ ggml_tensor* DiTBlock::forward(
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     ggml_tensor* hn = an.forward(context, x, t_emb);
-    ggml_tensor* qkv = indextts_linear_forward(context, wqkv, hn); // [3*dim, S, B]
+    ggml_tensor* qkv = wqkv.forward(context, hn); // [3*dim, S, B]
     ggml_tensor* q_raw = ggml_cont(ctx, ggml_view_3d(ctx, qkv, dim, S, B, qkv->nb[1], qkv->nb[2], 0));
     ggml_tensor* k_raw = ggml_cont(ctx, ggml_view_3d(ctx, qkv, dim, S, B, qkv->nb[1], qkv->nb[2],
                                                      static_cast<size_t>(dim) * sizeof(float)));
@@ -126,18 +126,18 @@ ggml_tensor* DiTBlock::forward(
 
     ggml_tensor* att = ggml_ops_attention(ctx, Q, K, V, nullptr, nullptr, scale, -1, backend);
     att = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim, S, B);
-    ggml_tensor* h = ggml_add(ctx, x, indextts_linear_forward(context, wo, att));
+    ggml_tensor* h = ggml_add(ctx, x, wo.forward(context, att));
 
     ggml_tensor* fn_out = fn.forward(context, h, t_emb);
-    ggml_tensor* gate = ggml_silu(ctx, indextts_linear_forward(context, w1, fn_out));
-    ggml_tensor* up = indextts_linear_forward(context, w3, fn_out);
-    ggml_tensor* ff = indextts_linear_forward(context, w2, ggml_mul(ctx, gate, up));
+    ggml_tensor* gate = ggml_silu(ctx, w1.forward(context, fn_out));
+    ggml_tensor* up = w3.forward(context, fn_out);
+    ggml_tensor* ff = w2.forward(context, ggml_mul(ctx, gate, up));
     return ggml_add(ctx, h, ff);
 }
 
 ggml_tensor* S2MelTimestep::forward(nn::Context& context, ggml_tensor* t_freq) {
     ggml_context* ctx = context.native_handle();
-    return indextts_linear_forward(context, l2, ggml_silu(ctx, indextts_linear_forward(context, l0, t_freq)));
+    return l2.forward(context, ggml_silu(ctx, l0.forward(context, t_freq)));
 }
 
 ggml_tensor* S2MelWaveNet::forward(
@@ -149,14 +149,14 @@ ggml_tensor* S2MelWaveNet::forward(
     ggml_context* ctx = context.native_handle();
     const int64_t T = x_lc->ne[0];
     const int64_t B = x_lc->ne[2];
-    ggml_tensor* g_all = conv1d_lcn_forward(context, cond, g_lc, backend); // [1, 8192, B]
+    ggml_tensor* g_all = cond.forward_lcn(context, g_lc); // [1, 8192, B]
     ggml_tensor* output = nullptr;
     ggml_tensor* x = x_lc;
 
     const int n_layers = static_cast<int>(L.size());
     for (int i = 0; i < n_layers; ++i) {
         ggml_tensor* padded = pad1d_lcn(context, x, 2, 2, ggml_ops_ext::ops_pad_mode::reflect, 0.0f, backend);
-        ggml_tensor* x_in = conv1d_lcn_forward(context, L[static_cast<size_t>(i)].in_c, padded, backend); // [T, 1024, B]
+        ggml_tensor* x_in = L[static_cast<size_t>(i)].in_c.forward_lcn(context, padded); // [T, 1024, B]
 
         ggml_tensor* g_i = ggml_cont(ctx, ggml_view_3d(
             ctx, g_all, 1, 2 * hidden, B, g_all->nb[1], g_all->nb[2],
@@ -168,7 +168,7 @@ ggml_tensor* S2MelWaveNet::forward(
         ggml_tensor* acts_cl = nn::functional::gated_tanh_sigmoid(ctx, added_cl, hidden, backend);
         ggml_tensor* acts_lc = ggml_cont(ctx, ggml_permute(ctx, acts_cl, 1, 0, 2, 3));
 
-        ggml_tensor* rs = conv1d_lcn_forward(context, L[static_cast<size_t>(i)].rs_c, acts_lc, backend);
+        ggml_tensor* rs = L[static_cast<size_t>(i)].rs_c.forward_lcn(context, acts_lc);
         if (i < n_layers - 1) {
             ggml_tensor* res_act = ggml_cont(ctx, ggml_view_3d(
                 ctx, rs, T, hidden, B, rs->nb[1], rs->nb[2], 0));
@@ -334,11 +334,11 @@ std::vector<float> IndexS2MelModel::infer_cfm(
     auto* self = const_cast<IndexS2MelModel*>(this);
     ggml_tensor* emb_t1 = self->t1.forward(context, t_freq_t); // [512, 1, 2]
     ggml_tensor* emb_t2 = self->t2.forward(context, t_freq_t); // [512, 1, 2]
-    ggml_tensor* cond_p = indextts_linear_forward(context, self->cond_proj, cond_raw_t); // [512, T, 2]
+    ggml_tensor* cond_p = self->cond_proj.forward(context, cond_raw_t); // [512, T, 2]
     ggml_tensor* style_rep = ggml_repeat(ctx, style_t, style_rep_target);
 
     ggml_tensor* x_merged = ggml_concat(ctx, ggml_concat(ctx, x_in_t, px_t, 0), ggml_concat(ctx, cond_p, style_rep, 0), 0); // [864, T, 2]
-    ggml_tensor* h = indextts_linear_forward(context, self->merge, x_merged); // [512, T, 2]
+    ggml_tensor* h = self->merge.forward(context, x_merged); // [512, T, 2]
 
     // 13-layer UViT Transformer
     std::vector<ggml_tensor*> skip_stack;
@@ -355,18 +355,18 @@ std::vector<float> IndexS2MelModel::infer_cfm(
         }
     }
     ggml_tensor* x_res = self->tr_norm.forward(context, h, emb_t1); // [512, T, 2]
-    x_res = indextts_linear_forward(context, self->skip_lin, ggml_concat(ctx, x_res, x_in_t, 0)); // [512, T, 2]
+    x_res = self->skip_lin.forward(context, ggml_concat(ctx, x_res, x_in_t, 0)); // [512, T, 2]
 
     // WaveNet post-net: convert [D, T, B] -> [T, D, B]
-    ggml_tensor* wn_in_cl = indextts_linear_forward(context, self->conv1, x_res); // [512, T, 2]
+    ggml_tensor* wn_in_cl = self->conv1.forward(context, x_res); // [512, T, 2]
     ggml_tensor* wn_in_lc = ggml_cont(ctx, ggml_permute(ctx, wn_in_cl, 1, 0, 2, 3)); // [T, 512, 2]
     ggml_tensor* g_lc = ggml_cont(ctx, ggml_permute(ctx, emb_t2, 1, 0, 2, 3)); // [1, 512, 2]
     ggml_tensor* wn_out_lc = self->wn.forward(context, wn_in_lc, g_lc, target); // [T, 512, 2]
     ggml_tensor* wn_out_cl = ggml_cont(ctx, ggml_permute(ctx, wn_out_lc, 1, 0, 2, 3)); // [512, T, 2]
-    ggml_tensor* x_post = ggml_add(ctx, wn_out_cl, indextts_linear_forward(context, self->res_proj, x_res));
+    ggml_tensor* x_post = ggml_add(ctx, wn_out_cl, self->res_proj.forward(context, x_res));
 
     // FinalLayer: shift, scale = adaLN_modulation(silu(emb_t1)).chunk(2); x*(1+scale)+shift
-    ggml_tensor* fl_ss = indextts_linear_forward(context, self->fl_mod, ggml_silu(ctx, emb_t1)); // [1024, 1, 2]
+    ggml_tensor* fl_ss = self->fl_mod.forward(context, ggml_silu(ctx, emb_t1)); // [1024, 1, 2]
     ggml_tensor* shift = ggml_cont(ctx, ggml_view_3d(ctx, fl_ss, D_c, 1, 2, fl_ss->nb[1], fl_ss->nb[2], 0));
     ggml_tensor* scale_p = ggml_cont(ctx, ggml_view_3d(ctx, fl_ss, D_c, 1, 2, fl_ss->nb[1], fl_ss->nb[2],
                                                        static_cast<size_t>(D_c) * sizeof(float)));
@@ -374,9 +374,9 @@ std::vector<float> IndexS2MelModel::infer_cfm(
     ggml_tensor* scale_1 = nn::functional::add_scalar(ctx, scale_p, 1.0f);
     ggml_tensor* mod_x = ggml_add(ctx, ggml_mul(ctx, normed, ggml_repeat(ctx, scale_1, normed)),
                                   ggml_repeat(ctx, shift, normed));
-    ggml_tensor* fl_out = indextts_linear_forward(context, self->fl_lin, mod_x); // [512, T, 2]
-    ggml_tensor* out_lc = conv1d_lcn_forward(
-        context, self->conv2, ggml_cont(ctx, ggml_permute(ctx, fl_out, 1, 0, 2, 3)), target); // [T, 80, 2]
+    ggml_tensor* fl_out = self->fl_lin.forward(context, mod_x); // [512, T, 2]
+    ggml_tensor* out_lc = self->conv2.forward_lcn(
+        context, ggml_cont(ctx, ggml_permute(ctx, fl_out, 1, 0, 2, 3))); // [T, 80, 2]
     ggml_tensor* out_cl = ggml_cont(ctx, ggml_permute(ctx, out_lc, 1, 0, 2, 3)); // [80, T, 2]
     nn::Workspace local_ws(target);
     nn::Workspace* ws = workspace ? workspace : &local_ws;

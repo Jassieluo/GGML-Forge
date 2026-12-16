@@ -1,3 +1,4 @@
+#include "common/provider_utils.h"
 #include "providers/indextts/provider.h"
 
 #include "audio/audio_io.h"
@@ -71,6 +72,7 @@ std::vector<float> parse_emo_vector(const std::string& s) {
 }
 
 struct IndexTTSSharedState {
+    tts::common::BackendPool backends;
     indextts::TiktokenTokenizer tokenizer;
     indextts::IndexW2VBertModel w2v_bert;
     indextts::IndexCAMPPlusModel campplus;
@@ -79,7 +81,6 @@ struct IndexTTSSharedState {
     indextts::IndexS2MelModel s2mel;
     indextts::IndexBigVGANModel bigvgan;
 
-    std::vector<ggml_backend_t> owned_backends;
     ggml_backend_t w2v_backend = nullptr;
     ggml_backend_t camp_backend = nullptr;
     ggml_backend_t gpt_backend = nullptr;
@@ -97,9 +98,6 @@ struct IndexTTSSharedState {
 
     ~IndexTTSSharedState() {
         workspaces.clear();
-        for (ggml_backend_t b : owned_backends) {
-            if (b) ggml_backend_free(b);
-        }
     }
 };
 
@@ -255,31 +253,22 @@ private:
         if (!ensure_spk_prepared()) return false;
 
         // Parse request options
-        auto get_f = [&](const char* key, float def_v) {
-            const auto it = request.float_params.find(key);
-            return it != request.float_params.end() ? it->second : def_v;
-        };
-        auto get_s = [&](const char* key) -> std::string {
-            const auto it = request.string_params.find(key);
-            return it != request.string_params.end() ? it->second : std::string{};
-        };
-
         indextts::GPTGenerationParams gpt_params;
-        gpt_params.temperature = get_f("temperature", 0.8f);
-        gpt_params.top_p = get_f("top_p", 0.8f);
-        gpt_params.top_k = std::max(1, static_cast<int>(get_f("top_k", 30.0f)));
-        gpt_params.repetition_penalty = get_f("repetition_penalty", 10.0f);
-        gpt_params.max_new_tokens = std::max(1, static_cast<int>(get_f("max_new_tokens", 1500.0f)));
-        gpt_params.dump_dir = get_s("dump_dir");
+        gpt_params.temperature = tts::common::get_float_param(request, "temperature", 0.8f);
+        gpt_params.top_p = tts::common::get_float_param(request, "top_p", 0.8f);
+        gpt_params.top_k = std::max(1, static_cast<int>(tts::common::get_float_param(request, "top_k", 30.0f)));
+        gpt_params.repetition_penalty = tts::common::get_float_param(request, "repetition_penalty", 10.0f);
+        gpt_params.max_new_tokens = std::max(1, static_cast<int>(tts::common::get_float_param(request, "max_new_tokens", 1500.0f)));
+        gpt_params.dump_dir = tts::common::get_string_param(request, "dump_dir");
 
-        const int diffusion_steps = std::max(1, static_cast<int>(get_f("diffusion_steps", 25.0f)));
-        const float cfg_rate = get_f("cfg_rate", 0.7f);
-        const float duration_factor = std::max(0.25f, get_f("duration_factor", 1.0f));
-        const float emo_alpha = get_f("emo_alpha", 1.0f);
-        const int max_text_tokens = std::max(16, static_cast<int>(get_f("max_text_tokens", 120.0f)));
-        const int interval_silence_ms = std::max(0, static_cast<int>(get_f("interval_silence_ms", 200.0f)));
-        const std::vector<float> emo_vec_w = parse_emo_vector(get_s("emo_vector"));
-        std::string emo_audio_path = get_s("emo_audio");
+        const int diffusion_steps = std::max(1, static_cast<int>(tts::common::get_float_param(request, "diffusion_steps", 25.0f)));
+        const float cfg_rate = tts::common::get_float_param(request, "cfg_rate", 0.7f);
+        const float duration_factor = std::max(0.25f, tts::common::get_float_param(request, "duration_factor", 1.0f));
+        const float emo_alpha = tts::common::get_float_param(request, "emo_alpha", 1.0f);
+        const int max_text_tokens = std::max(16, static_cast<int>(tts::common::get_float_param(request, "max_text_tokens", 120.0f)));
+        const int interval_silence_ms = std::max(0, static_cast<int>(tts::common::get_float_param(request, "interval_silence_ms", 200.0f)));
+        const std::vector<float> emo_vec_w = parse_emo_vector(tts::common::get_string_param(request, "emo_vector"));
+        std::string emo_audio_path = tts::common::get_string_param(request, "emo_audio");
 
         const auto seed_it = request.float_params.find("seed");
         const uint64_t base_seed = (seed_it != request.float_params.end())
@@ -414,24 +403,12 @@ private:
 std::shared_ptr<ITTSModel> load_model(const ModelConfig& config, const ::runtime::RuntimeConfig& rt) {
     auto shared = std::make_shared<IndexTTSSharedState>();
 
-    std::unordered_map<std::string, ggml_backend_t> by_dev;
-    auto get_backend = [&](const std::string& comp) -> ggml_backend_t {
-        const std::string dev = rt.resolve_device(comp);
-        if (auto it = by_dev.find(dev); it != by_dev.end()) return it->second;
-        ggml_backend_t b = ::runtime::create_backend(dev, rt.n_threads);
-        if (b) {
-            by_dev[dev] = b;
-            shared->owned_backends.push_back(b);
-        }
-        return b;
-    };
-
-    shared->w2v_backend = get_backend("w2v_bert");
-    shared->camp_backend = get_backend("campplus");
-    shared->gpt_backend = get_backend("gpt");
-    shared->codec_backend = get_backend("codec");
-    shared->s2mel_backend = get_backend("s2mel");
-    shared->bigvgan_backend = get_backend("bigvgan");
+    shared->w2v_backend = shared->backends.get_for(rt, "w2v_bert");
+    shared->camp_backend = shared->backends.get_for(rt, "campplus");
+    shared->gpt_backend = shared->backends.get_for(rt, "gpt");
+    shared->codec_backend = shared->backends.get_for(rt, "codec");
+    shared->s2mel_backend = shared->backends.get_for(rt, "s2mel");
+    shared->bigvgan_backend = shared->backends.get_for(rt, "bigvgan");
 
     if (!shared->gpt_backend || !shared->w2v_backend || !shared->camp_backend ||
         !shared->codec_backend || !shared->s2mel_backend || !shared->bigvgan_backend) {

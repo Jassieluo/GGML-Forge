@@ -64,9 +64,9 @@ std::vector<float> IndexBigVGANModel::decode(
     ggml_tensor* x = context.constant<float>(
         "bg.mel", {n_frames, 80}, nn::data::copy(mel_80, static_cast<size_t>(n_frames) * 80));
 
-    x = conv1d_lcn_forward(context, self->conv_pre, x, target);
+    x = self->conv_pre.forward_lcn(context, x);
     for (size_t s = 0; s < self->ups.size(); ++s) {
-        x = conv_transpose1d_lcn_forward(context, self->ups[s], x, target);
+        x = self->ups[s].forward_lcn(context, x);
         ggml_tensor* sum = self->resblocks[s * 3].forward(context, x, target);
         sum = ggml_add(ctx, sum, self->resblocks[s * 3 + 1].forward(context, x, target));
         sum = ggml_add(ctx, sum, self->resblocks[s * 3 + 2].forward(context, x, target));
@@ -74,7 +74,7 @@ std::vector<float> IndexBigVGANModel::decode(
     }
 
     x = self->post_act.forward(context, x, target);
-    x = conv1d_lcn_forward(context, self->conv_post, x, target); // [T_out, 1]
+    x = self->conv_post.forward_lcn(context, x); // [T_out, 1]
     x = ggml_clamp(ctx, ggml_reshape_1d(ctx, x, x->ne[0]), -1.0f, 1.0f);
 
     ggml_cgraph* graph = context.build(x, 8192);

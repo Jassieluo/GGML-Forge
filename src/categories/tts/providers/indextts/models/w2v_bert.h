@@ -28,24 +28,24 @@ struct W2VBertFFN : public nn::Module<W2VBertFFN> {
 
     ggml_tensor* forward(nn::Context& context, ggml_tensor* x) {
         ggml_context* ctx = context.native_handle();
-        ggml_tensor* h = indextts_linear_forward(context, inter, x);
+        ggml_tensor* h = inter.forward(context, x);
         h = ggml_silu(ctx, h);
-        return indextts_linear_forward(context, out, h);
+        return out.forward(context, h);
     }
 };
 
 struct W2VBertConvModule : public nn::Module<W2VBertConvModule> {
-    IndexLayerNorm& ln;
+    nn::LayerNorm& ln;
     nn::Conv1d& pw1 = submodule<nn::Conv1d>("pw1");
-    IndexCausalConv1d& dw;
-    IndexLayerNorm& dw_ln;
+    nn::CausalConv1d& dw;
+    nn::LayerNorm& dw_ln;
     nn::Conv1d& pw2 = submodule<nn::Conv1d>("pw2");
     int hidden_size = 1024;
 
     explicit W2VBertConvModule(int dim, int k_size, float eps)
-        : ln(submodule<IndexLayerNorm>("ln", eps)),
-          dw(submodule<IndexCausalConv1d>("dw", k_size, 1, 1, dim)),
-          dw_ln(submodule<IndexLayerNorm>("dw_ln", eps)),
+        : ln(submodule<nn::LayerNorm>("ln", eps)),
+          dw(submodule<nn::CausalConv1d>("dw", k_size, 1, 1, dim, ggml_ops_ext::ops_pad_mode::constant, false)),
+          dw_ln(submodule<nn::LayerNorm>("dw_ln", eps)),
           hidden_size(dim) {
         pw1.stride = 1;
         pw1.padding = 0;
@@ -75,22 +75,22 @@ struct W2VBertAttention : public nn::Module<W2VBertAttention> {
 };
 
 struct W2VBertLayer : public nn::Module<W2VBertLayer> {
-    IndexLayerNorm& ffn1_ln;
+    nn::LayerNorm& ffn1_ln;
     W2VBertFFN& ffn1 = submodule<W2VBertFFN>("ffn1");
-    IndexLayerNorm& attn_ln;
+    nn::LayerNorm& attn_ln;
     W2VBertAttention& attn;
     W2VBertConvModule& conv;
-    IndexLayerNorm& ffn2_ln;
+    nn::LayerNorm& ffn2_ln;
     W2VBertFFN& ffn2 = submodule<W2VBertFFN>("ffn2");
-    IndexLayerNorm& final_ln;
+    nn::LayerNorm& final_ln;
 
     explicit W2VBertLayer(const W2VBertConfig& c)
-        : ffn1_ln(submodule<IndexLayerNorm>("ffn1_ln", c.norm_eps)),
-          attn_ln(submodule<IndexLayerNorm>("attn_ln", c.norm_eps)),
+        : ffn1_ln(submodule<nn::LayerNorm>("ffn1_ln", c.norm_eps)),
+          attn_ln(submodule<nn::LayerNorm>("attn_ln", c.norm_eps)),
           attn(submodule<W2VBertAttention>("attn", c)),
           conv(submodule<W2VBertConvModule>("conv", c.hidden_size, c.conv_kernel_size, c.norm_eps)),
-          ffn2_ln(submodule<IndexLayerNorm>("ffn2_ln", c.norm_eps)),
-          final_ln(submodule<IndexLayerNorm>("final_ln", c.norm_eps)) {}
+          ffn2_ln(submodule<nn::LayerNorm>("ffn2_ln", c.norm_eps)),
+          final_ln(submodule<nn::LayerNorm>("final_ln", c.norm_eps)) {}
 
     ggml_tensor* forward(
         nn::Context& context,
@@ -102,7 +102,7 @@ struct W2VBertLayer : public nn::Module<W2VBertLayer> {
 
 class IndexW2VBertModel final : public nn::Module<IndexW2VBertModel> {
 public:
-    IndexLayerNorm& fp_ln;
+    nn::LayerNorm& fp_ln;
     nn::Linear& fp_proj = submodule<nn::Linear>("fp_proj");
     nn::ModuleList<W2VBertLayer>& layers = submodule<nn::ModuleList<W2VBertLayer>>("L");
     nn::Parameter& sem_mean = parameter("sem_mean", nn::Parameter::required());

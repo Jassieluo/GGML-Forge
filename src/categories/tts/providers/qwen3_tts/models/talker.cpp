@@ -1,3 +1,4 @@
+#include "common/sampling.h"
 #include "models/talker.h"
 
 #include "ggml-alloc.h"
@@ -154,29 +155,12 @@ int32_t sample_logits_vec(
     std::mt19937_64& rng
 ) {
     const int vocab = static_cast<int>(logits.size());
-    if (history && repetition_penalty > 0.0f && repetition_penalty != 1.0f) {
-        std::vector<uint8_t> seen(vocab, 0);
-        for (int32_t tok : *history) {
-            if (tok >= 0 && tok < vocab && !seen[tok]) {
-                seen[tok] = 1;
-                float& s = logits[tok];
-                if (std::isfinite(s)) {
-                    s = (s < 0.0f) ? (s * repetition_penalty) : (s / repetition_penalty);
-                }
-            }
-        }
+    if (history) {
+        tts::common::apply_repetition_penalty(logits.data(), vocab, *history, repetition_penalty, true);
     }
 
     if (greedy || !do_sample || temperature <= 0.0f || top_k == 1) {
-        int best_idx = 0;
-        float best_val = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < vocab; ++i) {
-            if (std::isfinite(logits[i]) && logits[i] > best_val) {
-                best_val = logits[i];
-                best_idx = i;
-            }
-        }
-        return best_idx;
+        return tts::common::argmax_finite(logits.data(), vocab);
     }
 
     const float inv_temp = 1.0f / temperature;
@@ -212,6 +196,7 @@ int32_t sample_logits_vec(
     if (sum_p <= 0.0) return candidates[0].second;
     for (double& p : probs) p /= sum_p;
 
+    double keep_sum = 1.0;
     size_t keep = probs.size();
     if (top_p > 0.0f && top_p < 1.0f) {
         double cum = 0.0;
@@ -219,13 +204,15 @@ int32_t sample_logits_vec(
             cum += probs[i];
             if (cum >= static_cast<double>(top_p)) {
                 keep = i + 1;
+                keep_sum = cum;
                 break;
             }
         }
     }
 
-    std::discrete_distribution<size_t> dist(probs.begin(), probs.begin() + static_cast<std::ptrdiff_t>(keep));
-    return candidates[dist(rng)].second;
+    const int32_t picked = tts::common::sample_categorical(
+        probs.data(), static_cast<int>(keep), keep_sum, rng);
+    return candidates[static_cast<size_t>(picked)].second;
 }
 
 } // namespace
@@ -283,14 +270,6 @@ void Qwen3TTSTalkerSubmodule::configure(const Qwen3TTSTalkerConfig& cfg) {
     model.configure(cfg);
     code_predictor.configure(cfg);
 }
-
-struct Qwen3TTSTalkerModel::TextEmbeddingStore {
-    std::vector<uint8_t> data;
-    ggml_type storage_type = GGML_TYPE_COUNT;
-    int64_t dim = 0;
-    int64_t vocab = 0;
-    size_t row_bytes = 0;
-};
 
 struct Qwen3TTSTalkerModel::DecodeScratch {
     ggml_backend_t backend = nullptr;
@@ -588,7 +567,7 @@ void Qwen3TTSTalkerModel::configure(const Qwen3TTSTalkerConfig& cfg) {
 bool Qwen3TTSTalkerModel::load(const std::string& path, ggml_backend_t target_backend) {
     if (!target_backend) return false;
     scratch_.reset();
-    text_emb_store_.reset();
+    host_text_emb_.clear();
 
     std::unique_ptr<nn::io::GGUFSource> source;
     try {
@@ -668,46 +647,16 @@ bool Qwen3TTSTalkerModel::load(const std::string& path, ggml_backend_t target_ba
 
     configure(cfg);
 
-    bool used_offload = false;
-    if (auto te_idx = source->find("talker.model.text_embedding.weight")) {
-        const nn::io::TensorInfo& te_info = source->info(*te_idx);
-        if (te_info.storage_shape.size() == 2 && te_info.storage_shape[0] > 0 && te_info.storage_shape[1] > 0) {
-            const int64_t te_dim = te_info.storage_shape[0];
-            const int64_t te_vocab = te_info.storage_shape[1];
-            const size_t rb = ggml_row_size(te_info.storage_type, te_dim);
-            const bool decodable =
-                (te_info.storage_type == GGML_TYPE_F32) ||
-                (te_info.storage_type == GGML_TYPE_F16) ||
-                (te_info.storage_type == GGML_TYPE_BF16) ||
-                (ggml_get_type_traits(te_info.storage_type)->to_float != nullptr);
-            if (decodable && rb > 0 && rb * static_cast<size_t>(te_vocab) == te_info.bytes) {
-                FilteredSource filtered(*source, *te_idx);
-                nn::io::LoadResult loaded = nn::io::load_into(*this, filtered, target_backend);
-                if (!loaded) {
-                    std::cerr << "[Qwen3TTS Talker] Load failed: " << loaded.error << "\n";
-                    return false;
-                }
-                auto store = std::make_unique<TextEmbeddingStore>();
-                store->data.resize(te_info.bytes);
-                constexpr size_t kChunk = 16 * 1024 * 1024;
-                for (size_t offset = 0; offset < te_info.bytes;) {
-                    const size_t nbytes = std::min(kChunk, te_info.bytes - offset);
-                    if (!source->read(*te_idx, offset, store->data.data() + offset, nbytes)) {
-                        std::cerr << "[Qwen3TTS Talker] Failed to read text_embedding.weight into host memory.\n";
-                        return false;
-                    }
-                    offset += nbytes;
-                }
-                store->storage_type = te_info.storage_type;
-                store->dim = te_dim;
-                store->vocab = te_vocab;
-                store->row_bytes = rb;
-                text_emb_store_ = std::move(store);
-                used_offload = true;
-            }
+    std::optional<size_t> te_idx;
+    const bool used_offload = host_text_emb_.load(*source, "talker.model.text_embedding.weight", &te_idx);
+    if (used_offload && te_idx) {
+        FilteredSource filtered(*source, *te_idx);
+        nn::io::LoadResult loaded = nn::io::load_into(*this, filtered, target_backend);
+        if (!loaded) {
+            std::cerr << "[Qwen3TTS Talker] Load failed: " << loaded.error << "\n";
+            return false;
         }
-    }
-    if (!used_offload) {
+    } else {
         nn::io::LoadResult loaded = nn::io::load_into(*this, *source, target_backend);
         if (!loaded) {
             std::cerr << "[Qwen3TTS Talker] Load failed: " << loaded.error << "\n";
@@ -722,32 +671,7 @@ bool Qwen3TTSTalkerModel::lookup_text_embeddings_f32(
     const std::vector<int32_t>& ids,
     std::vector<float>& out
 ) const {
-    if (!text_emb_store_ || text_emb_store_->data.empty() || ids.empty()) return false;
-    const int64_t dim = text_emb_store_->dim;
-    const int64_t vocab = text_emb_store_->vocab;
-    const size_t rb = text_emb_store_->row_bytes;
-    if (static_cast<size_t>(vocab) * rb > text_emb_store_->data.size()) return false;
-    out.resize(ids.size() * static_cast<size_t>(dim));
-
-    for (size_t i = 0; i < ids.size(); ++i) {
-        const int64_t id = std::clamp<int64_t>(ids[i], 0, vocab - 1);
-        const uint8_t* raw = text_emb_store_->data.data() + static_cast<size_t>(id) * rb;
-        float* dst = out.data() + i * static_cast<size_t>(dim);
-        if (text_emb_store_->storage_type == GGML_TYPE_F32) {
-            std::memcpy(dst, raw, rb);
-        } else if (text_emb_store_->storage_type == GGML_TYPE_F16) {
-            const auto* src = reinterpret_cast<const ggml_fp16_t*>(raw);
-            for (int64_t j = 0; j < dim; ++j) dst[j] = ggml_fp16_to_fp32(src[j]);
-        } else if (text_emb_store_->storage_type == GGML_TYPE_BF16) {
-            const auto* src = reinterpret_cast<const ggml_bf16_t*>(raw);
-            for (int64_t j = 0; j < dim; ++j) dst[j] = ggml_bf16_to_fp32(src[j]);
-        } else {
-            const auto* traits = ggml_get_type_traits(text_emb_store_->storage_type);
-            if (!traits || !traits->to_float) return false;
-            traits->to_float(raw, dst, dim);
-        }
-    }
-    return true;
+    return host_text_emb_.lookup_f32(ids.data(), ids.size(), out);
 }
 
 bool Qwen3TTSTalkerModel::extract_speaker_embedding(
@@ -879,12 +803,12 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
 
     auto embed_text_proj = [&](const std::string& name, const std::vector<int32_t>& ids) -> ggml_tensor* {
         ggml_tensor* e = nullptr;
-        if (text_emb_store_) {
+        if (!host_text_emb_.empty()) {
             std::vector<float> emb_f32;
             if (lookup_text_embeddings_f32(ids, emb_f32)) {
                 e = prefill_ctx.constant<float>(
                     name + ".emb",
-                    {text_emb_store_->dim, static_cast<int64_t>(ids.size())},
+                    {host_text_emb_.dim(), static_cast<int64_t>(ids.size())},
                     nn::data::copy(emb_f32.data(), emb_f32.size()));
             }
         }
@@ -1036,7 +960,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     std::iota(prefill_pos.begin(), prefill_pos.end(), 0);
     ggml_tensor* pos_t = prefill_ctx.constant<int32_t>(
         "prefill.pos", {prefill_len}, nn::data::copy(prefill_pos.data(), prefill_len));
-    const auto causal_mask = build_causal_sliding_mask(prefill_len, config.talker_num_heads, -1);
+    const auto causal_mask = nn::functional::causal_mask(prefill_len, config.talker_num_heads, -1);
     ggml_tensor* mask_t = prefill_ctx.constant<float>(
         "prefill.mask", {prefill_len, prefill_len, config.talker_num_heads},
         nn::data::copy(causal_mask.data(), causal_mask.size()));

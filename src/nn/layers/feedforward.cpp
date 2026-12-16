@@ -35,4 +35,11 @@ struct ggml_tensor* FeedForward::forward(Context& context, struct ggml_tensor* x
     return w2.forward(context, h);
 }
 
+ggml_tensor* SwiGLU::forward(Context& context, ggml_tensor* input) {
+    ggml_context* ctx = context.native_handle();
+    ggml_tensor* gate = ggml_silu(ctx, gate_proj.forward(context, input));
+    ggml_tensor* up = up_proj.forward(context, input);
+    return down_proj.forward(context, ggml_mul(ctx, gate, up));
+}
+
 } // namespace nn

@@ -73,4 +73,18 @@ AdaLayerNormZero::Output AdaLayerNormZero::forward(
     return {modulated, gate_msa, shift_mlp, scale_mlp, gate_mlp};
 }
 
+ggml_tensor* RMSNorm::forward(Context& context, ggml_tensor* input) {
+    return functional::rms_norm(context.native_handle(), input, weight.tensor(), eps);
+}
+
+ggml_tensor* LayerScale::forward(Context& context, ggml_tensor* input) {
+    ggml_context* ctx = context.native_handle();
+    ggml_tensor* w = gamma.tensor();
+    ggml_tensor* s = w;
+    if (input->ne[0] != w->ne[0] && input->ne[1] == w->ne[0]) {
+        s = ggml_reshape_2d(ctx, w, 1, w->ne[0]);
+    }
+    return ggml_mul(ctx, input, s);
+}
+
 } // namespace nn

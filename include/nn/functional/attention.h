@@ -3,6 +3,8 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <vector>
+
 namespace nn::functional {
 
 ggml_tensor* attention(
@@ -31,5 +33,9 @@ ggml_tensor* relative_position_values(
     ggml_tensor* attention_output,
     int window,
     ggml_backend_t backend = nullptr);
+
+// Builds a [seq_len, seq_len, n_heads] F32 additive causal attention mask
+// (0 on allowed keys, -1e9 where c > r or, if window_size > 0, r - c >= window_size).
+std::vector<float> causal_mask(int seq_len, int n_heads, int window_size = -1);
 
 } // namespace nn::functional

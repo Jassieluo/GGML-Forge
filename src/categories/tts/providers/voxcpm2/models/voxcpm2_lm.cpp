@@ -164,7 +164,7 @@ ggml_tensor* VoxCPMLocEnc::forward(
 ) {
     ggml_context* ctx = context.native_handle();
     const int64_t T = audio_feats->ne[2];
-    ggml_tensor* x = voxcpm_linear_forward(context, in_proj, audio_feats); // [enc_hidden, P, T]
+    ggml_tensor* x = in_proj.forward(context, audio_feats); // [enc_hidden, P, T]
     ggml_tensor* sp = ggml_reshape_3d(ctx, special_token.tensor(), hidden_dim, 1, 1);
     ggml_tensor* sp_rep = ggml_repeat_4d(ctx, sp, hidden_dim, 1, T, 1);
     ggml_tensor* seq = ggml_concat(ctx, sp_rep, x, 1);      // [enc_hidden, P + 1, T]
@@ -212,8 +212,8 @@ ggml_tensor* VoxCPMLocDiTV2::forward(
     const int64_t mu_len = mu_in->ne[1];
     const int64_t prefix = cond_in->ne[1];
 
-    ggml_tensor* x_h = voxcpm_linear_forward(context, in_proj, x_in);       // [H, P, B]
-    ggml_tensor* c_h = voxcpm_linear_forward(context, cond_proj, cond_in);  // [H, prefix, B]
+    ggml_tensor* x_h = in_proj.forward(context, x_in);       // [H, P, B]
+    ggml_tensor* c_h = cond_proj.forward(context, cond_in);  // [H, prefix, B]
     ggml_tensor* t_h = ggml_add(
         ctx, time_mlp.forward(context, t_sin), delta_time_mlp.forward(context, dt_sin)); // [H]
     ggml_tensor* t_tok = ggml_repeat_4d(
@@ -229,16 +229,8 @@ ggml_tensor* VoxCPMLocDiTV2::forward(
     const size_t x_offset = static_cast<size_t>(mu_len + 1 + prefix) * hidden->nb[1];
     ggml_tensor* h_out = ggml_cont(
         ctx, ggml_view_3d(ctx, hidden, hidden_dim, patch_size, B, hidden->nb[1], hidden->nb[2], x_offset));
-    return voxcpm_linear_forward(context, out_proj, h_out);
+    return out_proj.forward(context, h_out);
 }
-
-struct VoxCPM2LMModel::TextEmbeddingStore {
-    std::vector<uint8_t> data;
-    ggml_type storage_type = GGML_TYPE_COUNT;
-    int64_t dim = 0;
-    int64_t vocab = 0;
-    size_t row_bytes = 0;
-};
 
 struct VoxCPM2LMModel::DecodeScratch {
     ggml_backend_t backend = nullptr;
@@ -438,7 +430,7 @@ void VoxCPM2LMModel::configure(const VoxCPM2LMConfig& cfg) {
 bool VoxCPM2LMModel::load(const std::string& path, ggml_backend_t target_backend) {
     if (!target_backend) return false;
     scratch_.reset();
-    text_emb_store_.reset();
+    host_text_emb_.clear();
 
     try {
         std::unique_ptr<nn::io::GGUFSource> source;
@@ -496,56 +488,26 @@ bool VoxCPM2LMModel::load(const std::string& path, ggml_backend_t target_backend
         }
 
         static constexpr const char* kTextEmbName = "base_lm.embed_tokens.weight";
-        const auto text_emb_idx = source->find(kTextEmbName);
-        if (!text_emb_idx.has_value()) {
-            std::cerr << "[VoxCPM2 LM] missing tensor: " << kTextEmbName << std::endl;
+        std::optional<size_t> text_emb_idx;
+        if (!host_text_emb_.load(*source, kTextEmbName, &text_emb_idx) ||
+            host_text_emb_.dim() != config.hidden_size || !text_emb_idx.has_value()) {
+            std::cerr << "[VoxCPM2 LM] missing or invalid text embedding table: " << kTextEmbName << std::endl;
+            host_text_emb_.clear();
             return false;
         }
-
-        const auto& info = source->info(*text_emb_idx);
-        if (info.storage_shape.size() < 2 || info.storage_shape[0] != config.hidden_size) {
-            std::cerr << "[VoxCPM2 LM] unexpected text embedding shape" << std::endl;
-            return false;
-        }
-        const ggml_type st = info.storage_type;
-        const auto* traits = ggml_get_type_traits(st);
-        const size_t block_size = static_cast<size_t>(ggml_blck_size(st));
-        const size_t rb = ggml_row_size(st, info.storage_shape[0]);
-        if (!traits || block_size == 0 || (static_cast<size_t>(info.storage_shape[0]) % block_size) != 0) {
-            std::cerr << "[VoxCPM2 LM] unsupported text embedding storage type" << std::endl;
-            return false;
-        }
-
-        auto store = std::make_unique<TextEmbeddingStore>();
-        store->storage_type = st;
-        store->dim = info.storage_shape[0];
-        store->vocab = info.storage_shape[1];
-        store->row_bytes = rb;
-        const size_t total_bytes = store->row_bytes * static_cast<size_t>(store->vocab);
-        store->data.resize(total_bytes);
-        constexpr size_t kChunk = 16 * 1024 * 1024;
-        for (size_t offset = 0; offset < total_bytes;) {
-            const size_t nbytes = std::min(kChunk, total_bytes - offset);
-            if (!source->read(*text_emb_idx, offset, store->data.data() + offset, nbytes)) {
-                std::cerr << "[VoxCPM2 LM] failed to read text embedding table into host RAM" << std::endl;
-                return false;
-            }
-            offset += nbytes;
-        }
-        text_emb_store_ = std::move(store);
 
         FilteredSource filtered(*source, *text_emb_idx);
         nn::io::LoadResult loaded = nn::io::load_into(*this, filtered, target_backend);
         if (!loaded) {
             std::cerr << "[VoxCPM2 LM] failed to load model parameters: " << loaded.error << std::endl;
-            text_emb_store_.reset();
+            host_text_emb_.clear();
             return false;
         }
         this->to(target_backend);
         return true;
     } catch (const std::exception& e) {
         std::cerr << "[VoxCPM2 LM] exception: " << e.what() << std::endl;
-        text_emb_store_.reset();
+        host_text_emb_.clear();
         return false;
     }
 }
@@ -553,28 +515,7 @@ bool VoxCPM2LMModel::load(const std::string& path, ggml_backend_t target_backend
 bool VoxCPM2LMModel::lookup_text_embeddings_f32(
     const std::vector<int32_t>& ids, std::vector<float>& out
 ) const {
-    if (!text_emb_store_ || text_emb_store_->data.empty()) return false;
-    const int64_t D = text_emb_store_->dim;
-    const int64_t V = text_emb_store_->vocab;
-    const size_t row_bytes = text_emb_store_->row_bytes;
-    const ggml_type st = text_emb_store_->storage_type;
-    const auto* traits = ggml_get_type_traits(st);
-    const auto* base = text_emb_store_->data.data();
-
-    out.assign(ids.size() * static_cast<size_t>(D), 0.0f);
-    for (size_t t = 0; t < ids.size(); ++t) {
-        const int64_t row = std::clamp<int64_t>(ids[t], 0, V - 1);
-        const uint8_t* src_row = base + static_cast<size_t>(row) * row_bytes;
-        float* dst_row = out.data() + t * static_cast<size_t>(D);
-        if (st == GGML_TYPE_F32) {
-            std::memcpy(dst_row, src_row, static_cast<size_t>(D) * sizeof(float));
-        } else if (traits && traits->to_float) {
-            traits->to_float(src_row, dst_row, D);
-        } else {
-            return false;
-        }
-    }
-    return true;
+    return host_text_emb_.lookup_f32(ids.data(), ids.size(), out);
 }
 
 void VoxCPM2LMModel::compute_sinusoidal_pos_emb(
@@ -710,7 +651,7 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
         std::iota(pos_vals.begin(), pos_vals.end(), 0);
         ggml_tensor* pos_t = ctx.constant<int32_t>(
             "prefill.pos", {T}, nn::data::copy(pos_vals.data(), T));
-        const auto mask_vec = build_causal_mask(T, config.num_heads);
+        const auto mask_vec = nn::functional::causal_mask(T, config.num_heads);
         ggml_tensor* mask_t = ctx.constant<float>(
             "prefill.mask", {T, T, config.num_heads}, nn::data::copy(mask_vec.data(), mask_vec.size()));
 

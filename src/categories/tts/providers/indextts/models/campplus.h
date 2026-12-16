@@ -120,8 +120,9 @@ struct CampTransit : public nn::Module<CampTransit> {
     }
 
     ggml_tensor* forward(nn::Context& context, ggml_tensor* x_lc, ggml_backend_t backend) {
+        (void)backend;
         ggml_context* ctx = context.native_handle();
-        return conv1d_lcn_forward(context, conv, ggml_relu(ctx, bn.forward(context, x_lc)), backend);
+        return conv.forward_lcn(context, ggml_relu(ctx, bn.forward(context, x_lc)));
     }
 };
 

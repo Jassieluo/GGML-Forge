@@ -74,12 +74,12 @@ struct EmoConformerAttn : public nn::Module<EmoConformerAttn> {
 struct EmoConformerConv : public nn::Module<EmoConformerConv> {
     nn::Conv1d& pw1 = submodule<nn::Conv1d>("pw1");
     nn::Conv1d& dw = submodule<nn::Conv1d>("dw");
-    IndexLayerNorm& ln;
+    nn::LayerNorm& ln;
     nn::Conv1d& pw2 = submodule<nn::Conv1d>("pw2");
     int dim = 512;
 
     explicit EmoConformerConv(int d)
-        : ln(submodule<IndexLayerNorm>("ln", 1e-5f)), dim(d) {
+        : ln(submodule<nn::LayerNorm>("ln", 1e-5f)), dim(d) {
         pw1.stride = 1; pw1.padding = 0;
         dw.stride = 1; dw.padding = 7; dw.groups = d;
         pw2.stride = 1; pw2.padding = 0;
@@ -94,26 +94,26 @@ struct EmoConformerFFN : public nn::Module<EmoConformerFFN> {
 
     ggml_tensor* forward(nn::Context& context, ggml_tensor* x) {
         ggml_context* ctx = context.native_handle();
-        return indextts_linear_forward(context, w2, ggml_silu(ctx, indextts_linear_forward(context, w1, x)));
+        return w2.forward(context, ggml_silu(ctx, w1.forward(context, x)));
     }
 };
 
 struct EmoConformerLayer : public nn::Module<EmoConformerLayer> {
-    IndexLayerNorm& nm;
+    nn::LayerNorm& nm;
     EmoConformerAttn& sa;
-    IndexLayerNorm& nc;
+    nn::LayerNorm& nc;
     EmoConformerConv& cm;
-    IndexLayerNorm& nf;
+    nn::LayerNorm& nf;
     EmoConformerFFN& ff = submodule<EmoConformerFFN>("ff");
-    IndexLayerNorm& no;
+    nn::LayerNorm& no;
 
     EmoConformerLayer(int d, int h)
-        : nm(submodule<IndexLayerNorm>("nm", 1e-5f)),
+        : nm(submodule<nn::LayerNorm>("nm", 1e-5f)),
           sa(submodule<EmoConformerAttn>("sa", h, d / h)),
-          nc(submodule<IndexLayerNorm>("nc", 1e-5f)),
+          nc(submodule<nn::LayerNorm>("nc", 1e-5f)),
           cm(submodule<EmoConformerConv>("cm", d)),
-          nf(submodule<IndexLayerNorm>("nf", 1e-5f)),
-          no(submodule<IndexLayerNorm>("no", 1e-5f)) {}
+          nf(submodule<nn::LayerNorm>("nf", 1e-5f)),
+          no(submodule<nn::LayerNorm>("no", 1e-5f)) {}
 
     ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* pos_emb, ggml_backend_t backend);
 };
@@ -133,10 +133,10 @@ struct EmoPerceiverLayer : public nn::Module<EmoPerceiverLayer> {
 };
 
 struct GPT2Block : public nn::Module<GPT2Block> {
-    IndexLayerNorm& ln1;
+    nn::LayerNorm& ln1;
     nn::Linear& c_attn = submodule<nn::Linear>("c_attn");
     nn::Linear& c_proj = submodule<nn::Linear>("c_proj");
-    IndexLayerNorm& ln2;
+    nn::LayerNorm& ln2;
     nn::Linear& fc = submodule<nn::Linear>("fc");
     nn::Linear& fcp = submodule<nn::Linear>("fcp");
 
@@ -145,8 +145,8 @@ struct GPT2Block : public nn::Module<GPT2Block> {
     int dim = 1280;
 
     GPT2Block(int d, int h, float eps)
-        : ln1(submodule<IndexLayerNorm>("ln1", eps)),
-          ln2(submodule<IndexLayerNorm>("ln2", eps)),
+        : ln1(submodule<nn::LayerNorm>("ln1", eps)),
+          ln2(submodule<nn::LayerNorm>("ln2", eps)),
           n_head(h), head_dim(d / h), dim(d) {}
 
     ggml_tensor* forward_full(
@@ -182,7 +182,7 @@ public:
     nn::Linear& ec_out = submodule<nn::Linear>("ec_out");
     nn::Parameter& ec_pe = parameter("ec_pe", nn::Parameter::required());
     nn::ModuleList<EmoConformerLayer>& ec_layers = submodule<nn::ModuleList<EmoConformerLayer>>("ec");
-    IndexLayerNorm& ec_norm;
+    nn::LayerNorm& ec_norm;
 
     // Emo Perceiver
     nn::Linear& ep_pc = submodule<nn::Linear>("ep_pc");
@@ -205,8 +205,8 @@ public:
 
     // GPT-2 backbone + head
     nn::ModuleList<GPT2Block>& blocks = submodule<nn::ModuleList<GPT2Block>>("h");
-    IndexLayerNorm& ln_f;
-    IndexLayerNorm& final_norm;
+    nn::LayerNorm& ln_f;
+    nn::LayerNorm& final_norm;
     nn::Linear& mel_head = submodule<nn::Linear>("mel_head");
 
     explicit IndexUnifiedVoiceModel(const UnifiedVoiceConfig& cfg = {});
@@ -248,7 +248,6 @@ public:
     const UnifiedVoiceConfig& config() const noexcept { return cfg_; }
 
 private:
-    struct HostTable;
     struct DecodeScratch;
 
     UnifiedVoiceConfig cfg_;
@@ -256,11 +255,11 @@ private:
     std::shared_ptr<const nn::StateDict> weights_;
     bool loaded_ = false;
 
-    std::unique_ptr<HostTable> txt_emb_store_;
-    std::unique_ptr<HostTable> lang_emb_store_;
-    std::unique_ptr<HostTable> mel_emb_store_;
-    std::unique_ptr<HostTable> txt_pe_store_;
-    std::unique_ptr<HostTable> mel_pe_store_;
+    nn::HostEmbeddingTable txt_emb_store_;
+    nn::HostEmbeddingTable lang_emb_store_;
+    nn::HostEmbeddingTable mel_emb_store_;
+    nn::HostEmbeddingTable txt_pe_store_;
+    nn::HostEmbeddingTable mel_pe_store_;
     std::vector<float> emo_spk_host_; // [73 * 192]
     std::vector<float> emo_vec_host_; // [73 * 1280]
     std::unique_ptr<DecodeScratch> scratch_;

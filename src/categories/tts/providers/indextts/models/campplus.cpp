@@ -17,7 +17,7 @@ ggml_tensor* CampLayer::forward(nn::Context& context, ggml_tensor* x_lc, ggml_ba
     const int64_t C = x_lc->ne[1];
     constexpr int seg_len = 100;
 
-    ggml_tensor* y = conv1d_lcn_forward(context, loc, x_lc, backend); // [L, 32]
+    ggml_tensor* y = loc.forward_lcn(context, x_lc); // [L, 32]
 
     // Global average pooling over length dim: x_lc [L, C] -> [1, C]
     ggml_tensor* global_mean = ggml_scale(ctx, ggml_sum_rows(ctx, x_lc), 1.0f / static_cast<float>(L));
@@ -54,15 +54,15 @@ ggml_tensor* CampLayer::forward(nn::Context& context, ggml_tensor* x_lc, ggml_ba
     ggml_tensor* seg_sliced = ggml_cont(ctx, ggml_view_2d(ctx, seg_exp, L, C, seg_exp->nb[1], 0));
 
     ggml_tensor* ctx_feat = ggml_add(ctx, ggml_repeat(ctx, global_mean, seg_sliced), seg_sliced); // [L, C]
-    ctx_feat = ggml_relu(ctx, conv1d_lcn_forward(context, l1, ctx_feat, backend));
-    ggml_tensor* mask = ggml_sigmoid(ctx, conv1d_lcn_forward(context, l2, ctx_feat, backend)); // [L, 32]
+    ctx_feat = ggml_relu(ctx, l1.forward_lcn(context, ctx_feat));
+    ggml_tensor* mask = ggml_sigmoid(ctx, l2.forward_lcn(context, ctx_feat)); // [L, 32]
     return ggml_mul(ctx, y, mask);
 }
 
 ggml_tensor* CampDenseLayer::forward(nn::Context& context, ggml_tensor* x_lc, ggml_backend_t backend) {
     ggml_context* ctx = context.native_handle();
     ggml_tensor* h = ggml_relu(ctx, bn1.forward(context, x_lc));
-    h = conv1d_lcn_forward(context, l1, h, backend);
+    h = l1.forward_lcn(context, h);
     h = ggml_relu(ctx, bn2.forward(context, h));
     return cam.forward(context, h, backend);
 }
@@ -138,7 +138,7 @@ std::vector<float> IndexCAMPPlusModel::encode(
     ggml_tensor* h_lc = ggml_reshape_2d(ctx, ggml_cont(ctx, x), L0, x->ne[1] * x->ne[2]);
 
     // xvector backbone
-    h_lc = ggml_relu(ctx, conv1d_lcn_forward(context, self->tdnn, h_lc, target));
+    h_lc = ggml_relu(ctx, self->tdnn.forward_lcn(context, h_lc));
     h_lc = self->b1.forward(context, h_lc, target);
     h_lc = self->t1.forward(context, h_lc, target);
     h_lc = self->b2.forward(context, h_lc, target);
@@ -160,7 +160,7 @@ std::vector<float> IndexCAMPPlusModel::encode(
     ggml_tensor* stats = ggml_concat(ctx, mean_1d, std_1d, 0); // [1024]
 
     // Final DenseLayer (folded Conv1d 1x1 + non-affine BatchNorm1d)
-    ggml_tensor* emb = indextts_linear_forward(context, self->dense, ggml_reshape_2d(ctx, stats, C_end * 2, 1));
+    ggml_tensor* emb = self->dense.forward(context, ggml_reshape_2d(ctx, stats, C_end * 2, 1));
     emb = ggml_reshape_1d(ctx, emb, emb->ne[0]);
 
     ggml_cgraph* graph = context.build(emb, 8192);

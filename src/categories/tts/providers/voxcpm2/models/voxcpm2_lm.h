@@ -197,8 +197,7 @@ public:
         const std::function<void(const float*, int, int)>& on_patch = nullptr);
 
 private:
-    struct TextEmbeddingStore;
-    std::unique_ptr<TextEmbeddingStore> text_emb_store_;
+    nn::HostEmbeddingTable host_text_emb_;
     bool lookup_text_embeddings_f32(const std::vector<int32_t>& ids, std::vector<float>& out) const;
 
     struct DecodeScratch;

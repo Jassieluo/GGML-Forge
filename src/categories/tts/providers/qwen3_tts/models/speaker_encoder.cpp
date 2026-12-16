@@ -191,7 +191,7 @@ ggml_tensor* TimeDelayNetBlock::forward(
     ggml_backend_t target = selected_backend ? selected_backend : backend;
     const int pad = ((kernel_size - 1) * dilation) / 2;
     ggml_tensor* padded = reflect_pad_1d_symmetric(context, input, pad, target);
-    ggml_tensor* out = conv1d_lcn_forward(context, conv, padded, target);
+    ggml_tensor* out = conv.forward_lcn(context, padded);
     return ggml_relu(context.native_handle(), out);
 }
 
@@ -236,14 +236,14 @@ ggml_tensor* Res2NetBlock::forward(
 ggml_tensor* SqueezeExcitationBlock::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
+    (void)selected_backend;
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
 
     // Mean over time (ne[0]): [L, C, N] -> [1, C, N]
     ggml_tensor* s = ggml_mean(ctx, input);
-    s = conv1d_lcn_forward(context, conv1, s, target);
+    s = conv1.forward_lcn(context, s);
     s = ggml_relu(ctx, s);
-    s = conv1d_lcn_forward(context, conv2, s, target);
+    s = conv2.forward_lcn(context, s);
     s = ggml_sigmoid(ctx, s);
     return ggml_mul(ctx, input, s);
 }
@@ -285,7 +285,7 @@ ggml_tensor* AttentiveStatisticsPooling::forward(
     attn = ggml_concat(ctx, attn, g_std_rep, 1);                      // [T, 3*C, N]
     attn = tdnn.forward(context, attn, target);                       // conv + ReLU -> [T, 128, N]
     attn = ggml_tanh(ctx, attn);
-    attn = conv1d_lcn_forward(context, conv, attn, target);           // [T, C, N]
+    attn = conv.forward_lcn(context, attn);           // [T, C, N]
     attn = ggml_soft_max(ctx, attn);                                  // softmax over ne[0]=T
 
     // Weighted mean and std
@@ -311,7 +311,7 @@ ggml_tensor* Qwen3TTSSpeakerEncoder::forward(
     agg = ggml_concat(ctx, agg, h3, 1);                               // [T, 1536, N]
     agg = mfa.forward(context, agg, target);
     agg = asp.forward(context, agg, target);                          // [1, 3072, N]
-    ggml_tensor* out = conv1d_lcn_forward(context, fc, agg, target);  // [1, enc_dim, N]
+    ggml_tensor* out = fc.forward_lcn(context, agg);  // [1, enc_dim, N]
     return ggml_reshape_1d(ctx, out, enc_dim);
 }
 

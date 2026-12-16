@@ -12,6 +12,16 @@ public:
     ggml_tensor* forward(Context& context, ggml_tensor* input);
 };
 
+class SnakeBeta : public Module<SnakeBeta> {
+public:
+    Parameter& alpha = parameter("alpha", Parameter::required(
+        std::nullopt, Parameter::Usage::norm_affine));
+    Parameter& beta = parameter("beta", Parameter::required(
+        std::nullopt, Parameter::Usage::norm_affine));
+
+    ggml_tensor* forward(Context& context, ggml_tensor* input);
+};
+
 class PReLU : public Module<PReLU> {
 public:
     Parameter& weight = parameter("weight", Parameter::optional(

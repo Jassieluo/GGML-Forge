@@ -11,6 +11,11 @@ ggml_tensor* Snake::forward(Context& context, ggml_tensor* input) {
     return ggml_ops_snake(ctx, input, alpha, target);
 }
 
+ggml_tensor* SnakeBeta::forward(Context& context, ggml_tensor* input) {
+    return ggml_ops_snake_beta(
+        context.native_handle(), input, alpha.tensor(), beta.tensor(), resolve_backend(context));
+}
+
 ggml_tensor* PReLU::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
     ggml_tensor* parameter = weight.local_tensor();

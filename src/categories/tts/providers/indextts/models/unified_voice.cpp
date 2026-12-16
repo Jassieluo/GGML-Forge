@@ -1,3 +1,4 @@
+#include "common/sampling.h"
 #include "providers/indextts/models/unified_voice.h"
 
 #include "ggml-alloc.h"
@@ -54,18 +55,6 @@ private:
     std::unordered_map<std::string, size_t> by_name_;
 };
 
-std::vector<float> build_gpt_causal_mask(int T, int n_head) {
-    std::vector<float> mask(static_cast<size_t>(T) * T * n_head, -std::numeric_limits<float>::infinity());
-    for (int h = 0; h < n_head; ++h) {
-        for (int q = 0; q < T; ++q) {
-            for (int k = 0; k <= q; ++k) {
-                mask[static_cast<size_t>(h) * T * T + q * T + k] = 0.0f;
-            }
-        }
-    }
-    return mask;
-}
-
 void dump_f32_file(const std::string& dir, const std::string& name, const float* data, size_t n) {
     if (dir.empty() || !data || n == 0) return;
     std::filesystem::create_directories(std::filesystem::u8path(dir));
@@ -89,14 +78,14 @@ int sample_token(
 
     // HF RepetitionPenaltyLogitsProcessor
     if (repetition_penalty > 1.0f && !generated.empty()) {
-        for (int32_t tok : generated) {
-            if (tok < 0 || tok >= vocab) continue;
-            float& s = logits[static_cast<size_t>(tok)];
-            s = (s < 0.0f) ? (s * repetition_penalty) : (s / repetition_penalty);
-        }
+        tts::common::apply_repetition_penalty(
+            logits.data(), vocab, generated, repetition_penalty, /*deduplicate=*/false);
     }
 
     const int k = std::clamp(top_k, 1, vocab);
+    if (k == 1) {
+        return tts::common::argmax_finite(logits.data(), vocab);
+    }
     const float temp = std::max(1e-5f, temperature);
     work.resize(static_cast<size_t>(vocab));
     for (int i = 0; i < vocab; ++i) {
@@ -132,59 +121,11 @@ int sample_token(
         probs[static_cast<size_t>(i)] = w;
         sum_w += w;
     }
-    std::uniform_real_distribution<double> u01(0.0, sum_w);
-    double r = u01(rng);
-    for (int i = 0; i < keep; ++i) {
-        r -= probs[static_cast<size_t>(i)];
-        if (r <= 0.0) return work[static_cast<size_t>(i)].second;
-    }
-    return work[static_cast<size_t>(keep - 1)].second;
+    const int32_t picked = tts::common::sample_categorical(probs.data(), keep, sum_w, rng);
+    return work[static_cast<size_t>(picked)].second;
 }
 
 } // namespace
-
-struct IndexUnifiedVoiceModel::HostTable {
-    std::vector<uint8_t> data;
-    ggml_type storage_type = GGML_TYPE_COUNT;
-    int64_t dim = 0;
-    int64_t rows = 0;
-    size_t row_bytes = 0;
-
-    bool load(nn::io::Source& src, const char* name, std::optional<size_t>& out_idx) {
-        out_idx = src.find(name);
-        if (!out_idx.has_value()) {
-            std::cerr << "[IndexTTS GPT] missing host table: " << name << std::endl;
-            return false;
-        }
-        const auto& info = src.info(*out_idx);
-        if (info.storage_shape.size() < 2) return false;
-        storage_type = info.storage_type;
-        const size_t blk = static_cast<size_t>(ggml_blck_size(storage_type));
-        if (blk == 0 || (static_cast<size_t>(info.storage_shape[0]) % blk) != 0) return false;
-        dim = info.storage_shape[0];
-        rows = info.storage_shape[1];
-        row_bytes = ggml_row_size(storage_type, dim);
-        const size_t total = row_bytes * static_cast<size_t>(rows);
-        data.resize(total);
-        constexpr size_t kChunk = 16 * 1024 * 1024;
-        for (size_t off = 0; off < total;) {
-            const size_t step = std::min(kChunk, total - off);
-            if (!src.read(*out_idx, off, data.data() + off, step)) return false;
-            off += step;
-        }
-        return true;
-    }
-
-    void read_row_f32(int64_t r, float* dst) const {
-        r = std::clamp<int64_t>(r, 0, rows - 1);
-        const uint8_t* ptr = data.data() + static_cast<size_t>(r) * row_bytes;
-        if (storage_type == GGML_TYPE_F32) {
-            std::memcpy(dst, ptr, static_cast<size_t>(dim) * sizeof(float));
-        } else if (const auto* traits = ggml_get_type_traits(storage_type); traits && traits->to_float) {
-            traits->to_float(ptr, dst, dim);
-        }
-    }
-};
 
 struct IndexUnifiedVoiceModel::DecodeScratch {
     ggml_backend_t backend = nullptr;
@@ -253,10 +194,10 @@ ggml_tensor* EmoConformerAttn::forward(nn::Context& context, ggml_tensor* x, ggm
     const int64_t T = x->ne[1];
     const float inv_sqrt_dk = 1.0f / std::sqrt(static_cast<float>(d_k));
 
-    ggml_tensor* q_h = ggml_reshape_3d(ctx, indextts_linear_forward(context, q, x), d_k, n_head, T);
-    ggml_tensor* k_h = ggml_reshape_3d(ctx, indextts_linear_forward(context, k, x), d_k, n_head, T);
-    ggml_tensor* v_h = ggml_reshape_3d(ctx, indextts_linear_forward(context, v, x), d_k, n_head, T);
-    ggml_tensor* p_h = ggml_reshape_3d(ctx, indextts_linear_forward(context, pos, pos_emb), d_k, n_head, T);
+    ggml_tensor* q_h = ggml_reshape_3d(ctx, q.forward(context, x), d_k, n_head, T);
+    ggml_tensor* k_h = ggml_reshape_3d(ctx, k.forward(context, x), d_k, n_head, T);
+    ggml_tensor* v_h = ggml_reshape_3d(ctx, v.forward(context, x), d_k, n_head, T);
+    ggml_tensor* p_h = ggml_reshape_3d(ctx, pos.forward(context, pos_emb), d_k, n_head, T);
 
     // Note ConformerEncoder RelPositionMultiHeadedAttention adds pbu/pbv on [T, H, D], then transposes to [D, T, H].
     ggml_tensor* pbu_f32 = (pbu.tensor()->type == GGML_TYPE_F32)
@@ -279,23 +220,24 @@ ggml_tensor* EmoConformerAttn::forward(nn::Context& context, ggml_tensor* x, ggm
     ggml_tensor* V_t = ggml_cont(ctx, ggml_permute(ctx, V, 1, 0, 2, 3)); // [T, d_k, n_head]
     ggml_tensor* ctx_v = ggml_mul_mat(ctx, V_t, probs); // [d_k, T, n_head]
     ctx_v = ggml_cont(ctx, ggml_permute(ctx, ctx_v, 0, 2, 1, 3)); // [d_k, n_head, T]
-    return indextts_linear_forward(context, out, ggml_reshape_2d(ctx, ctx_v, n_head * d_k, T));
+    return out.forward(context, ggml_reshape_2d(ctx, ctx_v, n_head * d_k, T));
 }
 
 ggml_tensor* EmoConformerConv::forward(nn::Context& context, ggml_tensor* x, ggml_backend_t backend) {
+    (void)backend;
     ggml_context* ctx = context.native_handle();
     const int64_t T = x->ne[1];
     ggml_tensor* h_lc = ggml_cont(ctx, ggml_transpose(ctx, x)); // [T, D]
-    h_lc = conv1d_lcn_forward(context, pw1, h_lc, backend); // [T, 2*D]
+    h_lc = pw1.forward_lcn(context, h_lc); // [T, 2*D]
     ggml_tensor* h_cl = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [2*D, T]
     ggml_tensor* a = ggml_view_2d(ctx, h_cl, dim, T, h_cl->nb[1], 0);
     ggml_tensor* b = ggml_view_2d(ctx, h_cl, dim, T, h_cl->nb[1], static_cast<size_t>(dim) * sizeof(float));
     ggml_tensor* glu = ggml_mul(ctx, a, ggml_sigmoid(ctx, b));
     h_lc = ggml_cont(ctx, ggml_transpose(ctx, glu)); // [T, D]
-    h_lc = conv1d_lcn_forward(context, dw, h_lc, backend);
+    h_lc = dw.forward_lcn(context, h_lc);
     ggml_tensor* h = ln.forward(context, ggml_cont(ctx, ggml_transpose(ctx, h_lc))); // [D, T]
     h = ggml_silu(ctx, h);
-    h_lc = conv1d_lcn_forward(context, pw2, ggml_cont(ctx, ggml_transpose(ctx, h)), backend);
+    h_lc = pw2.forward_lcn(context, ggml_cont(ctx, ggml_transpose(ctx, h)));
     return ggml_cont(ctx, ggml_transpose(ctx, h_lc));
 }
 
@@ -316,8 +258,8 @@ ggml_tensor* EmoPerceiverLayer::forward(nn::Context& context, ggml_tensor* laten
     const int dim_inner = heads * dim_head; // 256
     const float scale = 1.0f / std::sqrt(static_cast<float>(dim_head));
 
-    ggml_tensor* q_proj = ggml_reshape_3d(ctx, indextts_linear_forward(context, q, latents), dim_head, heads, N_q);
-    ggml_tensor* kv_proj = indextts_linear_forward(context, kv, full_ctx); // [512, N_k]
+    ggml_tensor* q_proj = ggml_reshape_3d(ctx, q.forward(context, latents), dim_head, heads, N_q);
+    ggml_tensor* kv_proj = kv.forward(context, full_ctx); // [512, N_k]
     ggml_tensor* k_proj = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, kv_proj, dim_inner, N_k, kv_proj->nb[1], 0)), dim_head, heads, N_k);
     ggml_tensor* v_proj = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, kv_proj, dim_inner, N_k, kv_proj->nb[1], static_cast<size_t>(dim_inner) * sizeof(float))), dim_head, heads, N_k);
 
@@ -327,16 +269,16 @@ ggml_tensor* EmoPerceiverLayer::forward(nn::Context& context, ggml_tensor* laten
     ggml_tensor* probs = ggml_soft_max(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, K, Q), scale));
     ggml_tensor* att = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_permute(ctx, V, 1, 0, 2, 3)), probs);
     att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim_inner, N_q);
-    latents = ggml_add(ctx, latents, indextts_linear_forward(context, out, att));
+    latents = ggml_add(ctx, latents, out.forward(context, att));
 
     // GEGLU FFN: perceiver.py::GEGLU splits [first=x, second=gate] -> F.gelu(gate) * x
-    ggml_tensor* ff_h = indextts_linear_forward(context, ff1, latents);
+    ggml_tensor* ff_h = ff1.forward(context, latents);
     const int64_t half_ff = ff_h->ne[0] / 2;
     ggml_tensor* ff_x = ggml_cont(ctx, ggml_view_2d(ctx, ff_h, half_ff, N_q, ff_h->nb[1], 0));
     ggml_tensor* ff_gate = ggml_cont(ctx, ggml_view_2d(
         ctx, ff_h, half_ff, N_q, ff_h->nb[1], static_cast<size_t>(half_ff) * ff_h->nb[0]));
     ggml_tensor* act = ggml_mul(ctx, ff_x, ggml_gelu_erf(ctx, ff_gate));
-    return ggml_add(ctx, latents, indextts_linear_forward(context, ff2, act));
+    return ggml_add(ctx, latents, ff2.forward(context, act));
 }
 
 ggml_tensor* GPT2Block::forward_full(
@@ -347,7 +289,7 @@ ggml_tensor* GPT2Block::forward_full(
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     ggml_tensor* h = ln1.forward(context, x);
-    ggml_tensor* qkv = indextts_linear_forward(context, c_attn, h); // [3*dim, S]
+    ggml_tensor* qkv = c_attn.forward(context, h); // [3*dim, S]
     ggml_tensor* q_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, S, qkv->nb[1], 0));
     ggml_tensor* k_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, S, qkv->nb[1], static_cast<size_t>(dim) * sizeof(float)));
     ggml_tensor* v_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, S, qkv->nb[1], static_cast<size_t>(2) * dim * sizeof(float)));
@@ -360,11 +302,11 @@ ggml_tensor* GPT2Block::forward_full(
         ? kv->prefill_attention(context, layer_idx, Q, K, V, scale, mask)
         : ggml_ops_attention(ctx, Q, K, V, mask, nullptr, scale, -1, backend);
     att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim, S);
-    x = ggml_add(ctx, x, indextts_linear_forward(context, c_proj, att));
+    x = ggml_add(ctx, x, c_proj.forward(context, att));
 
     ggml_tensor* h2 = ln2.forward(context, x);
-    ggml_tensor* m = ggml_gelu(ctx, indextts_linear_forward(context, fc, h2));
-    return ggml_add(ctx, x, indextts_linear_forward(context, fcp, m));
+    ggml_tensor* m = ggml_gelu(ctx, fc.forward(context, h2));
+    return ggml_add(ctx, x, fcp.forward(context, m));
 }
 
 ggml_tensor* GPT2Block::forward_decode(
@@ -375,7 +317,7 @@ ggml_tensor* GPT2Block::forward_decode(
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     ggml_tensor* h = ln1.forward(context, x);
-    ggml_tensor* qkv = indextts_linear_forward(context, c_attn, h);
+    ggml_tensor* qkv = c_attn.forward(context, h);
     ggml_tensor* q_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, 1, qkv->nb[1], 0));
     ggml_tensor* k_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, 1, qkv->nb[1], static_cast<size_t>(dim) * sizeof(float)));
     ggml_tensor* v_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, 1, qkv->nb[1], static_cast<size_t>(2) * dim * sizeof(float)));
@@ -387,17 +329,17 @@ ggml_tensor* GPT2Block::forward_decode(
     ggml_tensor* att = kv.decode_attention(
         context, layer_idx, Q, K, V, pos_tensor, valid_len_tensor, scale, nullptr);
     att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim, 1);
-    x = ggml_add(ctx, x, indextts_linear_forward(context, c_proj, att));
+    x = ggml_add(ctx, x, c_proj.forward(context, att));
 
     ggml_tensor* h2 = ln2.forward(context, x);
-    ggml_tensor* m = ggml_gelu(ctx, indextts_linear_forward(context, fc, h2));
-    return ggml_add(ctx, x, indextts_linear_forward(context, fcp, m));
+    ggml_tensor* m = ggml_gelu(ctx, fc.forward(context, h2));
+    return ggml_add(ctx, x, fcp.forward(context, m));
 }
 
 IndexUnifiedVoiceModel::IndexUnifiedVoiceModel(const UnifiedVoiceConfig& cfg)
-    : ec_norm(submodule<IndexLayerNorm>("ec_norm", cfg.norm_eps)),
-      ln_f(submodule<IndexLayerNorm>("ln_f", cfg.norm_eps)),
-      final_norm(submodule<IndexLayerNorm>("fn", cfg.norm_eps)),
+    : ec_norm(submodule<nn::LayerNorm>("ec_norm", cfg.norm_eps)),
+      ln_f(submodule<nn::LayerNorm>("ln_f", cfg.norm_eps)),
+      final_norm(submodule<nn::LayerNorm>("fn", cfg.norm_eps)),
       cfg_(cfg) {
     ec_conv.stride_width = 2; ec_conv.stride_height = 2;
     ec_conv.padding_width = 0; ec_conv.padding_height = 0;
@@ -422,38 +364,27 @@ bool IndexUnifiedVoiceModel::load(const std::string& gguf_path, ggml_backend_t b
     try {
         nn::io::GGUFSource source(gguf_path);
 
-        auto t_txt = std::make_unique<HostTable>();
-        auto t_lang = std::make_unique<HostTable>();
-        auto t_mel = std::make_unique<HostTable>();
-        auto t_tpe = std::make_unique<HostTable>();
-        auto t_mpe = std::make_unique<HostTable>();
-        auto t_espk = std::make_unique<HostTable>();
-        auto t_evec = std::make_unique<HostTable>();
+        nn::HostEmbeddingTable t_espk;
+        nn::HostEmbeddingTable t_evec;
 
         std::optional<size_t> i0, i1, i2, i3, i4, i5, i6;
-        if (!t_txt->load(source, "txt_emb.weight", i0) ||
-            !t_lang->load(source, "lang_emb.weight", i1) ||
-            !t_mel->load(source, "mel_emb.weight", i2) ||
-            !t_tpe->load(source, "txt_pe.weight", i3) ||
-            !t_mpe->load(source, "mel_pe.weight", i4) ||
-            !t_espk->load(source, "emo_spk_mat", i5) ||
-            !t_evec->load(source, "emo_vec_mat", i6)) {
+        if (!txt_emb_store_.load(source, "txt_emb.weight", &i0) ||
+            !lang_emb_store_.load(source, "lang_emb.weight", &i1) ||
+            !mel_emb_store_.load(source, "mel_emb.weight", &i2) ||
+            !txt_pe_store_.load(source, "txt_pe.weight", &i3) ||
+            !mel_pe_store_.load(source, "mel_pe.weight", &i4) ||
+            !t_espk.load(source, "emo_spk_mat", &i5) ||
+            !t_evec.load(source, "emo_vec_mat", &i6)) {
             return false;
         }
 
-        txt_emb_store_ = std::move(t_txt);
-        lang_emb_store_ = std::move(t_lang);
-        mel_emb_store_ = std::move(t_mel);
-        txt_pe_store_ = std::move(t_tpe);
-        mel_pe_store_ = std::move(t_mpe);
-
-        emo_spk_host_.resize(static_cast<size_t>(t_espk->rows) * t_espk->dim);
-        for (int64_t r = 0; r < t_espk->rows; ++r) {
-            t_espk->read_row_f32(r, emo_spk_host_.data() + static_cast<size_t>(r) * t_espk->dim);
+        emo_spk_host_.resize(static_cast<size_t>(t_espk.rows()) * t_espk.dim());
+        for (int64_t r = 0; r < t_espk.rows(); ++r) {
+            t_espk.read_row_f32(r, emo_spk_host_.data() + static_cast<size_t>(r) * t_espk.dim());
         }
-        emo_vec_host_.resize(static_cast<size_t>(t_evec->rows) * t_evec->dim);
-        for (int64_t r = 0; r < t_evec->rows; ++r) {
-            t_evec->read_row_f32(r, emo_vec_host_.data() + static_cast<size_t>(r) * t_evec->dim);
+        emo_vec_host_.resize(static_cast<size_t>(t_evec.rows()) * t_evec.dim());
+        for (int64_t r = 0; r < t_evec.rows(); ++r) {
+            t_evec.read_row_f32(r, emo_vec_host_.data() + static_cast<size_t>(r) * t_evec.dim());
         }
 
         std::unordered_set<size_t> excluded{*i0, *i1, *i2, *i3, *i4, *i5, *i6};
@@ -499,7 +430,7 @@ std::vector<float> IndexUnifiedVoiceModel::compute_emovec(
     const int64_t tp = c->ne[1];
     // Permute [511, t', 512, 1] -> [511, 512, t', 1] -> [261632, t']
     ggml_tensor* flat = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, c, 0, 2, 1, 3)), c->ne[0] * c->ne[2], tp);
-    ggml_tensor* x = indextts_linear_forward(context, self->ec_out, flat); // [512, tp]
+    ggml_tensor* x = self->ec_out.forward(context, flat); // [512, tp]
     x = ggml_scale(ctx, x, std::sqrt(static_cast<float>(cfg_.emo_conf_dim)));
 
     ggml_tensor* pe_all = self->ec_pe.tensor(); // [512, 5000]
@@ -511,7 +442,7 @@ std::vector<float> IndexUnifiedVoiceModel::compute_emovec(
     x = self->ec_norm.forward(context, x); // [512, tp]
 
     // PerceiverResampler
-    ggml_tensor* ctx_feat = indextts_linear_forward(context, self->ep_pc, x); // [1024, tp]
+    ggml_tensor* ctx_feat = self->ep_pc.forward(context, x); // [1024, tp]
     ggml_tensor* latents = (self->ep_lat.tensor()->type == GGML_TYPE_F32)
         ? self->ep_lat.tensor() : ggml_cast(ctx, self->ep_lat.tensor(), GGML_TYPE_F32); // [1024, 1]
     for (size_t i = 0; i < self->ep_layers.size(); ++i) {
@@ -519,8 +450,8 @@ std::vector<float> IndexUnifiedVoiceModel::compute_emovec(
     }
     // Perceiver RMSNorm: F.normalize(latents) * sqrt(1024) * gamma == ggml_rms_norm(1e-12f) * gamma
     latents = ggml_mul(ctx, ggml_rms_norm(ctx, latents, 1e-12f), self->ep_gamma.tensor());
-    ggml_tensor* emovec = indextts_linear_forward(
-        context, self->emo_layer, indextts_linear_forward(context, self->emovec_layer, latents));
+    ggml_tensor* emovec = self->emo_layer.forward(
+        context, self->emovec_layer.forward(context, latents));
 
     ggml_cgraph* graph = context.build(emovec, 4096);
     nn::Workspace local_ws(target);
@@ -686,12 +617,12 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
     // positions 1 and 2 remain zeros
 
     std::vector<float> l_vec(static_cast<size_t>(D));
-    lang_emb_store_->read_row_f32(lang_id, l_vec.data());
+    lang_emb_store_.read_row_f32(lang_id, l_vec.data());
 
     std::vector<float> row_a(static_cast<size_t>(D)), row_b(static_cast<size_t>(D));
     for (int i = 0; i < N_txt; ++i) {
-        txt_emb_store_->read_row_f32(txt_ids[static_cast<size_t>(i)], row_a.data());
-        txt_pe_store_->read_row_f32(i, row_b.data());
+        txt_emb_store_.read_row_f32(txt_ids[static_cast<size_t>(i)], row_a.data());
+        txt_pe_store_.read_row_f32(i, row_b.data());
         float* dst = prefill_emb.data() + static_cast<size_t>(3 + i) * D;
         for (int d = 0; d < D; ++d) {
             dst[d] = row_a[static_cast<size_t>(d)] + row_b[static_cast<size_t>(d)] + l_vec[static_cast<size_t>(d)];
@@ -699,8 +630,8 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
     }
 
     // Start mel token (8192) + mel_pos[0]
-    mel_emb_store_->read_row_f32(cfg_.start_mel_token, row_a.data());
-    mel_pe_store_->read_row_f32(0, row_b.data());
+    mel_emb_store_.read_row_f32(cfg_.start_mel_token, row_a.data());
+    mel_pe_store_.read_row_f32(0, row_b.data());
     float* start_dst = prefill_emb.data() + static_cast<size_t>(P - 1) * D;
     for (int d = 0; d < D; ++d) {
         start_dst[d] = row_a[static_cast<size_t>(d)] + row_b[static_cast<size_t>(d)];
@@ -715,7 +646,7 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
         ggml_context* gctx = ctx.native_handle();
 
         ggml_tensor* x = ctx.constant<float>("gpt.pre_x", {D, P}, nn::data::copy(prefill_emb));
-        const auto mask_vec = build_gpt_causal_mask(P, cfg_.num_heads);
+        const auto mask_vec = nn::functional::causal_mask(P, cfg_.num_heads);
         ggml_tensor* mask_t = ctx.constant<float>("gpt.pre_m", {P, P, cfg_.num_heads}, nn::data::copy(mask_vec));
 
         for (size_t i = 0; i < blocks.size(); ++i) {
@@ -760,9 +691,9 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
         if (kv_pos + 1 >= scratch_->max_cap) break;
 
         // Note GPT2InferenceModel uses attention_mask.shape[1] - mel_len = 2 + step for step 0 -> next step 1.
-        const int mel_pe_idx = std::min<int>(2 + step, static_cast<int>(mel_pe_store_->rows - 1));
-        mel_emb_store_->read_row_f32(tok, row_a.data());
-        mel_pe_store_->read_row_f32(mel_pe_idx, row_b.data());
+        const int mel_pe_idx = std::min<int>(2 + step, static_cast<int>(mel_pe_store_.rows() - 1));
+        mel_emb_store_.read_row_f32(tok, row_a.data());
+        mel_pe_store_.read_row_f32(mel_pe_idx, row_b.data());
         for (int d = 0; d < D; ++d) {
             step_emb[static_cast<size_t>(d)] = row_a[static_cast<size_t>(d)] + row_b[static_cast<size_t>(d)];
         }

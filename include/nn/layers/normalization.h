@@ -2,6 +2,9 @@
 
 #include "nn/layers/linear.h"
 
+#include <string>
+#include <utility>
+
 namespace nn {
 
 class LayerNorm : public Module<LayerNorm> {
@@ -13,6 +16,7 @@ public:
     float eps = 1e-5f;
 
     LayerNorm() = default;
+    explicit LayerNorm(float epsilon) : eps(epsilon) {}
     LayerNorm(ggml_tensor* gamma_value, ggml_tensor* beta_value, float epsilon = 1e-5f)
         : eps(epsilon) {
         if (gamma_value) gamma.bind(gamma_value);
@@ -78,6 +82,30 @@ public:
 
     Output forward(
         Context& context, ggml_tensor* input, ggml_tensor* embedding);
+};
+
+class RMSNorm : public Module<RMSNorm> {
+public:
+    Parameter& weight = parameter("weight", Parameter::required(
+        std::nullopt, Parameter::Usage::norm_affine));
+    float eps = 1e-6f;
+
+    RMSNorm() = default;
+    explicit RMSNorm(float epsilon) : eps(epsilon) {}
+
+    ggml_tensor* forward(Context& context, ggml_tensor* input);
+};
+
+class LayerScale : public Module<LayerScale> {
+public:
+    Parameter& gamma;
+
+    LayerScale() : LayerScale("gamma") {}
+    explicit LayerScale(std::string param_name)
+        : gamma(parameter(std::move(param_name), Parameter::required(
+              std::nullopt, Parameter::Usage::norm_affine))) {}
+
+    ggml_tensor* forward(Context& context, ggml_tensor* input);
 };
 
 } // namespace nn

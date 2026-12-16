@@ -1,4 +1,5 @@
 #include "providers/fish_speech/models/dual_ar.h"
+#include "categories/tts/common/sampling.h"
 
 #include "ggml-alloc.h"
 #include "gguf.h"
@@ -86,68 +87,6 @@ void dump_f32(const std::string& dir, const std::string& name, const float* data
 }
 
 } // namespace
-
-struct DualARModel::HostEmbeddingTable {
-    std::vector<uint8_t> data;
-    ggml_type storage_type = GGML_TYPE_COUNT;
-    int64_t dim = 0;
-    int64_t vocab = 0;
-    size_t row_bytes = 0;
-
-    bool load_from_source(nn::io::Source& src, const char* name, std::optional<size_t>& out_idx) {
-        out_idx = src.find(name);
-        if (!out_idx.has_value()) {
-            std::cerr << "[FishSpeech DualAR] missing embedding tensor: " << name << std::endl;
-            return false;
-        }
-        const auto& info = src.info(*out_idx);
-        if (info.storage_shape.size() < 2) return false;
-        storage_type = info.storage_type;
-        const auto* traits = ggml_get_type_traits(storage_type);
-        const size_t blk = static_cast<size_t>(ggml_blck_size(storage_type));
-        if (!traits || blk == 0 || (static_cast<size_t>(info.storage_shape[0]) % blk) != 0) {
-            std::cerr << "[FishSpeech DualAR] unsupported embedding type for " << name << std::endl;
-            return false;
-        }
-        dim = info.storage_shape[0];
-        vocab = info.storage_shape[1];
-        row_bytes = ggml_row_size(storage_type, dim);
-        const size_t total = row_bytes * static_cast<size_t>(vocab);
-        data.resize(total);
-        constexpr size_t kChunk = 16 * 1024 * 1024;
-        for (size_t off = 0; off < total;) {
-            const size_t n = std::min(kChunk, total - off);
-            if (!src.read(*out_idx, off, data.data() + off, n)) return false;
-            off += n;
-        }
-        return true;
-    }
-
-    const uint8_t* row_ptr(int64_t row) const {
-        const int64_t clamped = std::clamp<int64_t>(row, 0, vocab - 1);
-        return data.data() + static_cast<size_t>(clamped) * row_bytes;
-    }
-
-    void decode_row_f32(int64_t row, float* dst) const {
-        const uint8_t* src_row = row_ptr(row);
-        if (storage_type == GGML_TYPE_F32) {
-            std::memcpy(dst, src_row, static_cast<size_t>(dim) * sizeof(float));
-        } else {
-            ggml_get_type_traits(storage_type)->to_float(src_row, dst, dim);
-        }
-    }
-
-    void add_row_f32(int64_t row, float* dst, std::vector<float>& scratch) const {
-        if (storage_type == GGML_TYPE_F32) {
-            const auto* src_f = reinterpret_cast<const float*>(row_ptr(row));
-            for (int64_t d = 0; d < dim; ++d) dst[d] += src_f[d];
-        } else {
-            scratch.resize(static_cast<size_t>(dim));
-            decode_row_f32(row, scratch.data());
-            for (int64_t d = 0; d < dim; ++d) dst[d] += scratch[static_cast<size_t>(d)];
-        }
-    }
-};
 
 struct DualARModel::DecodeScratch {
     ggml_backend_t backend = nullptr;
@@ -298,7 +237,7 @@ void DualARModel::configure(const DualARConfig& cfg) {
             cfg.n_head, cfg.n_kv_heads, cfg.head_dim,
             cfg.rope_base, cfg.norm_eps, cfg.attention_qk_norm, false);
     }
-    norm = &submodule<FishRMSNorm>("norm", cfg.norm_eps);
+    norm = &submodule<nn::RMSNorm>("norm", cfg.norm_eps);
 
     fast_embeddings = &submodule<FishOptionalEmbedding>("fast_embeddings");
     if (cfg.fast_dim != cfg.dim) {
@@ -314,7 +253,7 @@ void DualARModel::configure(const DualARConfig& cfg) {
             cfg.fast_n_head, cfg.fast_n_kv_heads, cfg.fast_head_dim,
             cfg.rope_base, cfg.norm_eps, cfg.fast_attention_qk_norm, false);
     }
-    fast_norm = &submodule<FishRMSNorm>("fast_norm", cfg.norm_eps);
+    fast_norm = &submodule<nn::RMSNorm>("fast_norm", cfg.norm_eps);
     fast_output = &submodule<nn::Linear>("fast_output");
 }
 
@@ -359,16 +298,17 @@ bool DualARModel::load(const std::string& path, ggml_backend_t target_backend) {
             configure(cfg);
         }
 
-        auto s_emb = std::make_unique<HostEmbeddingTable>();
-        auto cb_emb = std::make_unique<HostEmbeddingTable>();
-        auto f_emb = std::make_unique<HostEmbeddingTable>();
+        auto s_emb = std::make_unique<nn::HostEmbeddingTable>();
+        auto cb_emb = std::make_unique<nn::HostEmbeddingTable>();
+        auto f_emb = std::make_unique<nn::HostEmbeddingTable>();
         std::optional<size_t> s_idx, cb_idx, f_idx;
-        if (!s_emb->load_from_source(source, "embeddings.weight", s_idx) ||
-            !cb_emb->load_from_source(source, "codebook_embeddings.weight", cb_idx) ||
-            !f_emb->load_from_source(source, "fast_embeddings.weight", f_idx)) {
+        if (!s_emb->load(source, "embeddings.weight", &s_idx) ||
+            !cb_emb->load(source, "codebook_embeddings.weight", &cb_idx) ||
+            !f_emb->load(source, "fast_embeddings.weight", &f_idx)) {
+            std::cerr << "[FishSpeech DualAR] failed to load host embedding tables\n";
             return false;
         }
-        if (s_emb->dim != config.dim || cb_emb->dim != config.dim || f_emb->dim != config.fast_dim) {
+        if (s_emb->dim() != config.dim || cb_emb->dim() != config.dim || f_emb->dim() != config.fast_dim) {
             std::cerr << "[FishSpeech DualAR] embedding dimension mismatch\n";
             return false;
         }
@@ -398,7 +338,7 @@ bool DualARModel::load(const std::string& path, ggml_backend_t target_backend) {
         }
 
         const int64_t active_vocab = static_cast<int64_t>(active_token_ids_.size());
-        const size_t rb = slow_emb_store_->row_bytes;
+        const size_t rb = slow_emb_store_->row_bytes();
         std::vector<uint8_t> head_bytes(rb * static_cast<size_t>(active_vocab));
         for (size_t i = 0; i < active_token_ids_.size(); ++i) {
             std::memcpy(
@@ -411,7 +351,7 @@ bool DualARModel::load(const std::string& path, ggml_backend_t target_backend) {
         active_head_ctx_ = ggml_init(h_init);
         if (!active_head_ctx_) return false;
         active_lm_head_ = ggml_new_tensor_2d(
-            active_head_ctx_, slow_emb_store_->storage_type, config.dim, active_vocab);
+            active_head_ctx_, slow_emb_store_->storage_type(), config.dim, active_vocab);
         active_head_buf_ = ggml_backend_alloc_ctx_tensors(active_head_ctx_, target_backend);
         if (!active_head_buf_) return false;
         ggml_backend_tensor_set(active_lm_head_, head_bytes.data(), 0, head_bytes.size());
@@ -441,7 +381,7 @@ bool DualARModel::build_input_embeddings_f32(
         const int32_t* col = cols + static_cast<size_t>(t) * stride;
         const int32_t tok = col[0];
         float* dst = out.data() + static_cast<size_t>(t) * D;
-        slow_emb_store_->decode_row_f32(tok, dst);
+        slow_emb_store_->read_row_f32(tok, dst);
 
         if (tok >= config.semantic_begin_id && tok <= config.semantic_end_id) {
             for (int c = 0; c < C; ++c) {
@@ -518,13 +458,8 @@ int DualARModel::sample_top_k_top_p(
     }
     if (sum_w <= 0.0) return work_buf[0].second;
 
-    std::uniform_real_distribution<double> u01(0.0, sum_w);
-    double r = u01(rng);
-    for (int i = 0; i < keep; ++i) {
-        r -= probs[static_cast<size_t>(i)];
-        if (r <= 0.0) return work_buf[static_cast<size_t>(i)].second;
-    }
-    return work_buf[static_cast<size_t>(keep - 1)].second;
+    const int32_t picked = tts::common::sample_categorical(probs.data(), keep, sum_w, rng);
+    return work_buf[static_cast<size_t>(picked)].second;
 }
 
 DualARGenerateResult DualARModel::generate(
@@ -577,7 +512,7 @@ DualARGenerateResult DualARModel::generate(
             std::iota(pos_vals.begin(), pos_vals.end(), 0);
             ggml_tensor* pos_t = ctx.constant<int32_t>(
                 "prefill.pos", {T}, nn::data::copy(pos_vals.data(), pos_vals.size()));
-            const auto mask_vec = build_causal_window_mask(T, config.n_head, -1);
+            const auto mask_vec = nn::functional::causal_mask(T, config.n_head);
             ggml_tensor* mask_t = ctx.constant<float>(
                 "prefill.mask", {T, T, config.n_head}, nn::data::copy(mask_vec.data(), mask_vec.size()));
 
@@ -665,7 +600,7 @@ DualARGenerateResult DualARModel::generate(
             cur_frame[1] = prev_code;
 
             for (int cb = 1; cb < C; ++cb) {
-                fast_emb_store_->decode_row_f32(prev_code, next_fast_in.data());
+                fast_emb_store_->read_row_f32(prev_code, next_fast_in.data());
                 const int32_t fctrl[2] = {cb, cb + 1};
                 scratch_->fast_graph.set_input(scratch_->fast_in, next_fast_in.data(), static_cast<size_t>(FD));
                 scratch_->fast_graph.set_input(scratch_->fast_ctrl, fctrl, 2);

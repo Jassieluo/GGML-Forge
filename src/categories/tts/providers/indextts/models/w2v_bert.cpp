@@ -19,7 +19,7 @@ ggml_tensor* W2VBertConvModule::forward(
     ggml_context* ctx = context.native_handle();
     ggml_tensor* h = ln.forward(context, x);                 // [1024, T]
     ggml_tensor* h_lc = ggml_cont(ctx, ggml_transpose(ctx, h)); // [T, 1024]
-    h_lc = conv1d_lcn_forward(context, pw1, h_lc, backend); // [T, 2048]
+    h_lc = pw1.forward_lcn(context, h_lc); // [T, 2048]
     // GLU along ne[1] (channel dim): transpose to [2048, T], split halves -> [1024, T]
     ggml_tensor* h_cl = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [2048, T]
     const int64_t T = h_cl->ne[1];
@@ -29,12 +29,12 @@ ggml_tensor* W2VBertConvModule::forward(
     ggml_tensor* glu_cl = ggml_mul(ctx, a, ggml_sigmoid(ctx, b)); // [1024, T]
     ggml_tensor* glu_lc = ggml_cont(ctx, ggml_transpose(ctx, glu_cl)); // [T, 1024]
 
-    h_lc = dw.forward(context, glu_lc, backend); // [T, 1024]
+    h_lc = dw.forward(context, glu_lc); // [T, 1024]
     h = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [1024, T]
     h = dw_ln.forward(context, h);
     h = ggml_silu(ctx, h);
     h_lc = ggml_cont(ctx, ggml_transpose(ctx, h)); // [T, 1024]
-    h_lc = conv1d_lcn_forward(context, pw2, h_lc, backend); // [T, 1024]
+    h_lc = pw2.forward_lcn(context, h_lc); // [T, 1024]
     return ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [1024, T]
 }
 
@@ -51,9 +51,9 @@ ggml_tensor* W2VBertAttention::forward(
     const int R = cfg.left_max_pos + cfg.right_max_pos + 1; // 73
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
 
-    ggml_tensor* q_proj = indextts_linear_forward(context, q, x); // [1024, T]
-    ggml_tensor* k_proj = indextts_linear_forward(context, k, x);
-    ggml_tensor* v_proj = indextts_linear_forward(context, v, x);
+    ggml_tensor* q_proj = q.forward(context, x); // [1024, T]
+    ggml_tensor* k_proj = k.forward(context, x);
+    ggml_tensor* v_proj = v.forward(context, x);
 
     // [D, H, T] -> permute(0, 2, 1, 3) -> [D, T, H]
     ggml_tensor* Q = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, q_proj, D, H, T), 0, 2, 1, 3));
@@ -78,7 +78,7 @@ ggml_tensor* W2VBertAttention::forward(
     attn_out = ggml_cont(ctx, ggml_permute(ctx, attn_out, 0, 2, 1, 3)); // [D, H, T]
     attn_out = ggml_reshape_2d(ctx, attn_out, H * D, T); // [1024, T]
     (void)backend;
-    return indextts_linear_forward(context, out, attn_out);
+    return out.forward(context, attn_out);
 }
 
 ggml_tensor* W2VBertLayer::forward(
@@ -103,7 +103,7 @@ ggml_tensor* W2VBertLayer::forward(
 }
 
 IndexW2VBertModel::IndexW2VBertModel(const W2VBertConfig& cfg)
-    : fp_ln(submodule<IndexLayerNorm>("fp_ln", cfg.norm_eps)), cfg_(cfg) {
+    : fp_ln(submodule<nn::LayerNorm>("fp_ln", cfg.norm_eps)), cfg_(cfg) {
     for (int i = 0; i < cfg_.num_layers; ++i) {
         layers.emplace_back(cfg_);
     }
@@ -165,7 +165,7 @@ std::vector<float> IndexW2VBertModel::encode(
                                                      nn::data::copy(flat_idx));
 
     auto* self = const_cast<IndexW2VBertModel*>(this);
-    ggml_tensor* h = indextts_linear_forward(context, self->fp_proj, self->fp_ln.forward(context, feat));
+    ggml_tensor* h = self->fp_proj.forward(context, self->fp_ln.forward(context, feat));
 
     for (int i = 0; i < cfg_.num_layers; ++i) {
         h = self->layers[static_cast<size_t>(i)].forward(context, h, rel_idx, target);

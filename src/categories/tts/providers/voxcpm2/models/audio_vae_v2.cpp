@@ -81,10 +81,11 @@ void CausalResidualUnit::configure(int dilation, int groups) {
 ggml_tensor* CausalResidualUnit::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
-    ggml_tensor* h = act1.forward(context, input, selected_backend);
-    h = conv1.forward(context, h, selected_backend);
-    h = act2.forward(context, h, selected_backend);
-    h = conv2.forward(context, h, selected_backend);
+    (void)selected_backend;
+    ggml_tensor* h = act1.forward(context, input);
+    h = conv1.forward(context, h);
+    h = act2.forward(context, h);
+    h = conv2.forward(context, h);
     return ggml_add(context.native_handle(), input, h);
 }
 
@@ -107,8 +108,8 @@ ggml_tensor* CausalEncoderBlock::forward(
     ggml_tensor* h = res1.forward(context, input, selected_backend);
     h = res2.forward(context, h, selected_backend);
     h = res3.forward(context, h, selected_backend);
-    h = act.forward(context, h, selected_backend);
-    return downconv.forward(context, h, selected_backend);
+    h = act.forward(context, h);
+    return downconv.forward(context, h);
 }
 
 void AudioVAECausalEncoder::configure(const AudioVAEV2Config& cfg) {
@@ -137,11 +138,11 @@ void AudioVAECausalEncoder::configure(const AudioVAEV2Config& cfg) {
 ggml_tensor* AudioVAECausalEncoder::forward(
     nn::Context& context, ggml_tensor* audio_lcn, ggml_backend_t selected_backend
 ) {
-    ggml_tensor* h = conv_in.forward(context, audio_lcn, selected_backend);
+    ggml_tensor* h = conv_in.forward(context, audio_lcn);
     for (size_t i = 0; i < blocks.size(); ++i) {
         h = blocks[i].forward(context, h, selected_backend);
     }
-    return fc_mu.forward(context, h, selected_backend);
+    return fc_mu.forward(context, h);
 }
 
 ggml_tensor* SampleRateCondLayer::forward(
@@ -172,8 +173,8 @@ void CausalDecoderBlock::configure(int stride, int out_dim, bool depthwise) {
 ggml_tensor* CausalDecoderBlock::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
-    ggml_tensor* h = act.forward(context, input, selected_backend);
-    h = upconv.forward(context, h, selected_backend);
+    ggml_tensor* h = act.forward(context, input);
+    h = upconv.forward(context, h);
     h = res1.forward(context, h, selected_backend);
     h = res2.forward(context, h, selected_backend);
     return res3.forward(context, h, selected_backend);
@@ -187,10 +188,13 @@ void AudioVAECausalDecoder::configure(const AudioVAEV2Config& cfg) {
     sr_cond = nullptr;
 
     if (cfg.depthwise) {
-        conv_in_dw = &submodule<VoxCPMCausalConv1d>("conv_in_dw", 1, 1, cfg.latent_dim, 6);
-        conv_in_pw = &submodule<VoxCPMCausalConv1d>("conv_in_pw", 1, 1, 1, 0);
+        conv_in_dw = &submodule<nn::CausalConv1d>(
+            "conv_in_dw", nn::CausalConv1d::fixed_pad, 1, 1, cfg.latent_dim, 6);
+        conv_in_pw = &submodule<nn::CausalConv1d>(
+            "conv_in_pw", nn::CausalConv1d::fixed_pad, 1, 1, 1, 0);
     } else {
-        conv_in = &submodule<VoxCPMCausalConv1d>("conv_in", 1, 1, 1, 6);
+        conv_in = &submodule<nn::CausalConv1d>(
+            "conv_in", nn::CausalConv1d::fixed_pad, 1, 1, 1, 6);
     }
 
     blocks = &submodule<nn::ModuleList<CausalDecoderBlock>>("blocks");
@@ -213,8 +217,9 @@ void AudioVAECausalDecoder::configure(const AudioVAEV2Config& cfg) {
         dim = out_dim;
     }
 
-    snake_out = &submodule<VoxCPMSnake1d>("snake_out");
-    conv_out = &submodule<VoxCPMCausalConv1d>("conv_out", 1, 1, 1, 6);
+    snake_out = &submodule<nn::SnakeBeta>("snake_out");
+    conv_out = &submodule<nn::CausalConv1d>(
+        "conv_out", nn::CausalConv1d::fixed_pad, 1, 1, 1, 6);
 }
 
 ggml_tensor* AudioVAECausalDecoder::forward(
@@ -225,10 +230,10 @@ ggml_tensor* AudioVAECausalDecoder::forward(
 ) {
     ggml_tensor* h = nullptr;
     if (conv_in_dw && conv_in_pw) {
-        h = conv_in_dw->forward(context, latents_lcn, selected_backend);
-        h = conv_in_pw->forward(context, h, selected_backend);
+        h = conv_in_dw->forward(context, latents_lcn);
+        h = conv_in_pw->forward(context, h);
     } else {
-        h = conv_in->forward(context, latents_lcn, selected_backend);
+        h = conv_in->forward(context, latents_lcn);
     }
 
     for (size_t i = 0; i < blocks->size(); ++i) {
@@ -238,8 +243,8 @@ ggml_tensor* AudioVAECausalDecoder::forward(
         h = (*blocks)[i].forward(context, h, selected_backend);
     }
 
-    h = snake_out->forward(context, h, selected_backend);
-    h = conv_out->forward(context, h, selected_backend);
+    h = snake_out->forward(context, h);
+    h = conv_out->forward(context, h);
     return ggml_tanh(context.native_handle(), h);
 }
 

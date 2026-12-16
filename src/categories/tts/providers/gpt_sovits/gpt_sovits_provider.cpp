@@ -11,13 +11,11 @@
 #include "providers/gpt_sovits/frontend/gpt_sovits_frontend.h"
 #include "phonemizer.h"
 #include "frontend/symbols.h"
-#define GGML_COMMON_DECL_CPP
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "runtime/runtime_internal.h"
 #include "ggml-cpu.h"
-#include "ggml-common.h"
 #include "gguf.h"
 #include <iostream>
 #include <fstream>

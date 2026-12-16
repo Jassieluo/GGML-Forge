@@ -10,7 +10,6 @@ target_include_directories(voxcpm2_models PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/include/categories/tts
     ${CMAKE_SOURCE_DIR}/ggml/include
-    ${CMAKE_SOURCE_DIR}/ggml/src
 )
 
 target_link_libraries(voxcpm2_models PUBLIC

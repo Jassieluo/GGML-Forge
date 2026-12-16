@@ -24,10 +24,10 @@ struct AudioVAEV2Config {
 };
 
 struct CausalResidualUnit : public nn::Module<CausalResidualUnit> {
-    VoxCPMSnake1d& act1 = submodule<VoxCPMSnake1d>("act1");
-    VoxCPMCausalConv1d& conv1 = submodule<VoxCPMCausalConv1d>("conv1");
-    VoxCPMSnake1d& act2 = submodule<VoxCPMSnake1d>("act2");
-    VoxCPMCausalConv1d& conv2 = submodule<VoxCPMCausalConv1d>("conv2");
+    nn::SnakeBeta& act1 = submodule<nn::SnakeBeta>("act1");
+    nn::CausalConv1d& conv1 = submodule<nn::CausalConv1d>("conv1", nn::CausalConv1d::fixed_pad, 1);
+    nn::SnakeBeta& act2 = submodule<nn::SnakeBeta>("act2");
+    nn::CausalConv1d& conv2 = submodule<nn::CausalConv1d>("conv2", nn::CausalConv1d::fixed_pad, 1);
 
     void configure(int dilation, int groups);
     ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
@@ -37,17 +37,17 @@ struct CausalEncoderBlock : public nn::Module<CausalEncoderBlock> {
     CausalResidualUnit& res1 = submodule<CausalResidualUnit>("res1");
     CausalResidualUnit& res2 = submodule<CausalResidualUnit>("res2");
     CausalResidualUnit& res3 = submodule<CausalResidualUnit>("res3");
-    VoxCPMSnake1d& act = submodule<VoxCPMSnake1d>("act");
-    VoxCPMCausalConv1d& downconv = submodule<VoxCPMCausalConv1d>("downconv");
+    nn::SnakeBeta& act = submodule<nn::SnakeBeta>("act");
+    nn::CausalConv1d& downconv = submodule<nn::CausalConv1d>("downconv", nn::CausalConv1d::fixed_pad, 1);
 
     void configure(int stride, int in_dim, bool depthwise);
     ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
 };
 
 struct AudioVAECausalEncoder : public nn::Module<AudioVAECausalEncoder> {
-    VoxCPMCausalConv1d& conv_in = submodule<VoxCPMCausalConv1d>("conv_in");
+    nn::CausalConv1d& conv_in = submodule<nn::CausalConv1d>("conv_in", nn::CausalConv1d::fixed_pad, 1);
     nn::ModuleList<CausalEncoderBlock>& blocks = submodule<nn::ModuleList<CausalEncoderBlock>>("blocks");
-    VoxCPMCausalConv1d& fc_mu = submodule<VoxCPMCausalConv1d>("fc_mu");
+    nn::CausalConv1d& fc_mu = submodule<nn::CausalConv1d>("fc_mu", nn::CausalConv1d::fixed_pad, 1);
 
     void configure(const AudioVAEV2Config& cfg);
     ggml_tensor* forward(nn::Context& context, ggml_tensor* audio_lcn, ggml_backend_t selected_backend = nullptr);
@@ -62,8 +62,8 @@ struct SampleRateCondLayer : public nn::Module<SampleRateCondLayer> {
 };
 
 struct CausalDecoderBlock : public nn::Module<CausalDecoderBlock> {
-    VoxCPMSnake1d& act = submodule<VoxCPMSnake1d>("act");
-    VoxCPMCausalConvTranspose1d& upconv = submodule<VoxCPMCausalConvTranspose1d>("upconv");
+    nn::SnakeBeta& act = submodule<nn::SnakeBeta>("act");
+    nn::CausalConvTranspose1d& upconv = submodule<nn::CausalConvTranspose1d>("upconv");
     CausalResidualUnit& res1 = submodule<CausalResidualUnit>("res1");
     CausalResidualUnit& res2 = submodule<CausalResidualUnit>("res2");
     CausalResidualUnit& res3 = submodule<CausalResidualUnit>("res3");
@@ -73,13 +73,13 @@ struct CausalDecoderBlock : public nn::Module<CausalDecoderBlock> {
 };
 
 struct AudioVAECausalDecoder : public nn::Module<AudioVAECausalDecoder> {
-    VoxCPMCausalConv1d* conv_in = nullptr;
-    VoxCPMCausalConv1d* conv_in_dw = nullptr;
-    VoxCPMCausalConv1d* conv_in_pw = nullptr;
+    nn::CausalConv1d* conv_in = nullptr;
+    nn::CausalConv1d* conv_in_dw = nullptr;
+    nn::CausalConv1d* conv_in_pw = nullptr;
     nn::ModuleList<CausalDecoderBlock>* blocks = nullptr;
     nn::ModuleList<SampleRateCondLayer>* sr_cond = nullptr;
-    VoxCPMSnake1d* snake_out = nullptr;
-    VoxCPMCausalConv1d* conv_out = nullptr;
+    nn::SnakeBeta* snake_out = nullptr;
+    nn::CausalConv1d* conv_out = nullptr;
 
     void configure(const AudioVAEV2Config& cfg);
     ggml_tensor* forward(

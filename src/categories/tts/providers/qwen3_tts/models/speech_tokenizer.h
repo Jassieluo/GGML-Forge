@@ -75,12 +75,12 @@ struct DecoderSplitRVQ : public nn::Module<DecoderSplitRVQ> {
 };
 
 struct DecoderPreTransformerLayer : public nn::Module<DecoderPreTransformerLayer> {
-    Qwen3RMSNorm& input_layernorm = submodule<Qwen3RMSNorm>("in_norm");
+    nn::RMSNorm& input_layernorm = submodule<nn::RMSNorm>("in_norm");
     Qwen3Attention& self_attn = submodule<Qwen3Attention>("self_attn");
-    Qwen3LayerScale& self_attn_layer_scale = submodule<Qwen3LayerScale>("attn_scale");
-    Qwen3RMSNorm& post_attention_layernorm = submodule<Qwen3RMSNorm>("post_norm");
-    Qwen3SwiGLU& mlp = submodule<Qwen3SwiGLU>("mlp");
-    Qwen3LayerScale& mlp_layer_scale = submodule<Qwen3LayerScale>("mlp_scale");
+    nn::LayerScale& self_attn_layer_scale = submodule<nn::LayerScale>("attn_scale", "scale");
+    nn::RMSNorm& post_attention_layernorm = submodule<nn::RMSNorm>("post_norm");
+    nn::SwiGLU& mlp = submodule<nn::SwiGLU>("mlp");
+    nn::LayerScale& mlp_layer_scale = submodule<nn::LayerScale>("mlp_scale", "scale");
 
     ggml_tensor* forward(
         nn::Context& context,
@@ -94,7 +94,7 @@ struct DecoderPreTransformer : public nn::Module<DecoderPreTransformer> {
     nn::Linear& input_proj = submodule<nn::Linear>("input_proj");
     nn::ModuleList<DecoderPreTransformerLayer>& layers =
         submodule<nn::ModuleList<DecoderPreTransformerLayer>>("layers");
-    Qwen3RMSNorm& norm = submodule<Qwen3RMSNorm>("norm");
+    nn::RMSNorm& norm = submodule<nn::RMSNorm>("norm");
     nn::Linear& output_proj = submodule<nn::Linear>("output_proj");
 
     void configure(const Qwen3TTSTokenizerConfig& cfg);
@@ -106,7 +106,7 @@ struct DecoderPreTransformer : public nn::Module<DecoderPreTransformer> {
 };
 
 struct DecoderConvNeXtBlock : public nn::Module<DecoderConvNeXtBlock> {
-    Qwen3CausalConv1d& dwconv = submodule<Qwen3CausalConv1d>("dwconv", 7, 1, 1, 1024);
+    nn::CausalConv1d& dwconv = submodule<nn::CausalConv1d>("dwconv", 7, 1, 1, 1024);
     nn::LayerNorm& norm = submodule<nn::LayerNorm>("norm");
     nn::Linear& pwconv1 = submodule<nn::Linear>("pwconv1");
     nn::Linear& pwconv2 = submodule<nn::Linear>("pwconv2");
@@ -121,12 +121,11 @@ struct DecoderConvNeXtBlock : public nn::Module<DecoderConvNeXtBlock> {
 };
 
 struct DecoderUpsampleStage : public nn::Module<DecoderUpsampleStage> {
-    Qwen3CausalConvTranspose1d& upconv = submodule<Qwen3CausalConvTranspose1d>("0", 2, 2);
+    nn::CausalConvTranspose1d& upconv = submodule<nn::CausalConvTranspose1d>("0", 2, 2);
     DecoderConvNeXtBlock& convnext = submodule<DecoderConvNeXtBlock>("1");
 
     explicit DecoderUpsampleStage(int factor = 2) {
         upconv.kernel_size = factor;
-        upconv.stride = factor;
         upconv.conv.stride = factor;
     }
 
@@ -134,13 +133,12 @@ struct DecoderUpsampleStage : public nn::Module<DecoderUpsampleStage> {
 };
 
 struct DecoderResidualUnit : public nn::Module<DecoderResidualUnit> {
-    Qwen3SnakeBeta& act1 = submodule<Qwen3SnakeBeta>("act1");
-    Qwen3CausalConv1d& conv1 = submodule<Qwen3CausalConv1d>("conv1", 7, 1, 1);
-    Qwen3SnakeBeta& act2 = submodule<Qwen3SnakeBeta>("act2");
-    Qwen3CausalConv1d& conv2 = submodule<Qwen3CausalConv1d>("conv2", 1, 1, 1);
+    nn::SnakeBeta& act1 = submodule<nn::SnakeBeta>("act1");
+    nn::CausalConv1d& conv1 = submodule<nn::CausalConv1d>("conv1", 7, 1, 1);
+    nn::SnakeBeta& act2 = submodule<nn::SnakeBeta>("act2");
+    nn::CausalConv1d& conv2 = submodule<nn::CausalConv1d>("conv2", 1, 1, 1);
 
     explicit DecoderResidualUnit(int dilation = 1) {
-        conv1.dilation = dilation;
         conv1.conv.dilation = dilation;
     }
 
@@ -148,15 +146,14 @@ struct DecoderResidualUnit : public nn::Module<DecoderResidualUnit> {
 };
 
 struct DecoderBlockInner : public nn::Module<DecoderBlockInner> {
-    Qwen3SnakeBeta& act0 = submodule<Qwen3SnakeBeta>("0");
-    Qwen3CausalConvTranspose1d& upconv = submodule<Qwen3CausalConvTranspose1d>("1", 2, 1);
+    nn::SnakeBeta& act0 = submodule<nn::SnakeBeta>("0");
+    nn::CausalConvTranspose1d& upconv = submodule<nn::CausalConvTranspose1d>("1", 2, 1);
     DecoderResidualUnit& res1 = submodule<DecoderResidualUnit>("2", 1);
     DecoderResidualUnit& res2 = submodule<DecoderResidualUnit>("3", 3);
     DecoderResidualUnit& res3 = submodule<DecoderResidualUnit>("4", 9);
 
     explicit DecoderBlockInner(int rate = 8) {
         upconv.kernel_size = 2 * rate;
-        upconv.stride = rate;
         upconv.conv.stride = rate;
     }
 
@@ -168,7 +165,6 @@ struct DecoderBlock : public nn::Module<DecoderBlock> {
 
     explicit DecoderBlock(int rate = 8) {
         block.upconv.kernel_size = 2 * rate;
-        block.upconv.stride = rate;
         block.upconv.conv.stride = rate;
     }
 
@@ -178,20 +174,20 @@ struct DecoderBlock : public nn::Module<DecoderBlock> {
 };
 
 struct DecoderAcousticStack : public nn::Module<DecoderAcousticStack> {
-    Qwen3CausalConv1d& conv_in = submodule<Qwen3CausalConv1d>("0", 7, 1);
+    nn::CausalConv1d& conv_in = submodule<nn::CausalConv1d>("0", 7, 1);
     DecoderBlock& block1 = submodule<DecoderBlock>("1", 8);
     DecoderBlock& block2 = submodule<DecoderBlock>("2", 5);
     DecoderBlock& block3 = submodule<DecoderBlock>("3", 4);
     DecoderBlock& block4 = submodule<DecoderBlock>("4", 3);
-    Qwen3SnakeBeta& snake_out = submodule<Qwen3SnakeBeta>("5");
-    Qwen3CausalConv1d& conv_out = submodule<Qwen3CausalConv1d>("6", 7, 1);
+    nn::SnakeBeta& snake_out = submodule<nn::SnakeBeta>("5");
+    nn::CausalConv1d& conv_out = submodule<nn::CausalConv1d>("6", 7, 1);
 
     ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend);
 };
 
 struct Qwen3TTSDecoder12Hz : public nn::Module<Qwen3TTSDecoder12Hz> {
     DecoderSplitRVQ& quantizer = submodule<DecoderSplitRVQ>("quantizer");
-    Qwen3CausalConv1d& pre_conv = submodule<Qwen3CausalConv1d>("pre_conv", 3, 1);
+    nn::CausalConv1d& pre_conv = submodule<nn::CausalConv1d>("pre_conv", 3, 1);
     DecoderPreTransformer& pre_transformer = submodule<DecoderPreTransformer>("pre_transformer");
     nn::ModuleList<DecoderUpsampleStage>& upsample = submodule<nn::ModuleList<DecoderUpsampleStage>>("upsample");
     DecoderAcousticStack& decoder = submodule<DecoderAcousticStack>("decoder");
@@ -207,8 +203,8 @@ struct Qwen3TTSDecoder12Hz : public nn::Module<Qwen3TTSDecoder12Hz> {
 // ---------------- Encoder Submodules (Mimi 12Hz) ----------------
 
 struct MimiResnetBlockInner : public nn::Module<MimiResnetBlockInner> {
-    Qwen3CausalConv1d& conv1 = submodule<Qwen3CausalConv1d>("1", 3, 1);
-    Qwen3CausalConv1d& conv2 = submodule<Qwen3CausalConv1d>("3", 1, 1);
+    nn::CausalConv1d& conv1 = submodule<nn::CausalConv1d>("1", 3, 1);
+    nn::CausalConv1d& conv2 = submodule<nn::CausalConv1d>("3", 1, 1);
 
     ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend);
 };
@@ -223,16 +219,16 @@ struct MimiResnetBlock : public nn::Module<MimiResnetBlock> {
 };
 
 struct MimiSeanetLayers : public nn::Module<MimiSeanetLayers> {
-    Qwen3CausalConv1d& conv_in = submodule<Qwen3CausalConv1d>("0", 7, 1);
+    nn::CausalConv1d& conv_in = submodule<nn::CausalConv1d>("0", 7, 1);
     MimiResnetBlock& res0 = submodule<MimiResnetBlock>("1");
-    Qwen3CausalConv1d& down0 = submodule<Qwen3CausalConv1d>("3", 8, 4);
+    nn::CausalConv1d& down0 = submodule<nn::CausalConv1d>("3", 8, 4);
     MimiResnetBlock& res1 = submodule<MimiResnetBlock>("4");
-    Qwen3CausalConv1d& down1 = submodule<Qwen3CausalConv1d>("6", 10, 5);
+    nn::CausalConv1d& down1 = submodule<nn::CausalConv1d>("6", 10, 5);
     MimiResnetBlock& res2 = submodule<MimiResnetBlock>("7");
-    Qwen3CausalConv1d& down2 = submodule<Qwen3CausalConv1d>("9", 12, 6);
+    nn::CausalConv1d& down2 = submodule<nn::CausalConv1d>("9", 12, 6);
     MimiResnetBlock& res3 = submodule<MimiResnetBlock>("10");
-    Qwen3CausalConv1d& down3 = submodule<Qwen3CausalConv1d>("12", 16, 8);
-    Qwen3CausalConv1d& conv_out = submodule<Qwen3CausalConv1d>("14", 3, 1);
+    nn::CausalConv1d& down3 = submodule<nn::CausalConv1d>("12", 16, 8);
+    nn::CausalConv1d& conv_out = submodule<nn::CausalConv1d>("14", 3, 1);
 
     ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend);
 };
@@ -255,10 +251,10 @@ struct MimiMLP : public nn::Module<MimiMLP> {
 struct MimiTransformerLayer : public nn::Module<MimiTransformerLayer> {
     nn::LayerNorm& input_layernorm = submodule<nn::LayerNorm>("in_norm");
     Qwen3Attention& self_attn = submodule<Qwen3Attention>("self_attn");
-    Qwen3LayerScale& self_attn_layer_scale = submodule<Qwen3LayerScale>("attn_scale");
+    nn::LayerScale& self_attn_layer_scale = submodule<nn::LayerScale>("attn_scale", "scale");
     nn::LayerNorm& post_attention_layernorm = submodule<nn::LayerNorm>("post_norm");
     MimiMLP& mlp = submodule<MimiMLP>("mlp");
-    Qwen3LayerScale& mlp_layer_scale = submodule<Qwen3LayerScale>("mlp_scale");
+    nn::LayerScale& mlp_layer_scale = submodule<nn::LayerScale>("mlp_scale", "scale");
 
     ggml_tensor* forward(
         nn::Context& context,
@@ -305,7 +301,7 @@ struct MimiSplitRVQEncoder : public nn::Module<MimiSplitRVQEncoder> {
 struct Qwen3TTSEncoder12Hz : public nn::Module<Qwen3TTSEncoder12Hz> {
     MimiSeanetEncoder& encoder = submodule<MimiSeanetEncoder>("encoder");
     MimiTransformer& encoder_transformer = submodule<MimiTransformer>("encoder_transformer");
-    Qwen3CausalConv1d& downsample = submodule<Qwen3CausalConv1d>(
+    nn::CausalConv1d& downsample = submodule<nn::CausalConv1d>(
         "downsample", 4, 2, 1, 1, ggml_ops_ext::ops_pad_mode::replicate);
     MimiSplitRVQEncoder& quantizer = submodule<MimiSplitRVQEncoder>("quantizer");
 

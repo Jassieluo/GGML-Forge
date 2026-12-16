@@ -1,3 +1,4 @@
+#include "common/provider_utils.h"
 #include "providers/voxcpm2/provider.h"
 
 #include "audio/resample.h"
@@ -41,21 +42,8 @@ std::string collapse_whitespace(const std::string& s) {
     return out;
 }
 
-uint64_t fnv1a_hash(const float* audio, size_t n, const std::string& extra) {
-    uint64_t h = 14695981039346656037ULL;
-    const auto* bytes = reinterpret_cast<const uint8_t*>(audio);
-    for (size_t i = 0; i < n * sizeof(float); ++i) {
-        h ^= bytes[i];
-        h *= 1099511628211ULL;
-    }
-    for (unsigned char c : extra) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 struct VoxCPM2SharedState {
+    tts::common::BackendPool backends;
     voxcpm2::SpmBpeTokenizer tokenizer;
     voxcpm2::VoxCPM2LMModel lm;
     voxcpm2::AudioVAEV2 audio_vae;
@@ -71,12 +59,6 @@ struct VoxCPM2SharedState {
 
     ~VoxCPM2SharedState() {
         workspaces.clear();
-        if (vae_backend && vae_backend != lm_backend) {
-            ggml_backend_free(vae_backend);
-        }
-        if (lm_backend) {
-            ggml_backend_free(lm_backend);
-        }
     }
 };
 
@@ -305,7 +287,7 @@ private:
         const int D = shared_->lm.config.feat_dim;
 
         if (!cache_dir.empty() && !ref_prepared_) {
-            const uint64_t h = fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
+            const uint64_t h = tts::common::fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
             const auto path = std::filesystem::u8path(cache_dir) / ("voxcpm2_ref_" + std::to_string(h) + ".bin");
             if (std::filesystem::is_regular_file(path)) {
                 std::ifstream in(path, std::ios::binary);
@@ -343,7 +325,7 @@ private:
         }
 
         if (!cache_dir.empty()) {
-            const uint64_t h = fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
+            const uint64_t h = tts::common::fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
             const auto path = std::filesystem::u8path(cache_dir) / ("voxcpm2_ref_" + std::to_string(h) + ".bin");
             std::filesystem::create_directories(path.parent_path());
             std::ofstream out(path, std::ios::binary);
@@ -557,20 +539,16 @@ std::shared_ptr<ITTSModel> load_model(
     const std::string lm_dev = rt.resolve_device("lm");
     const std::string vae_dev = rt.resolve_device("audio_vae");
 
-    shared->lm_backend = ::runtime::create_backend(lm_dev, rt.n_threads);
+    shared->lm_backend = shared->backends.get(lm_dev, rt.n_threads);
     if (!shared->lm_backend) {
         std::cerr << "[VoxCPM2] Failed to initialize LM backend: " << lm_dev << "\n";
         return nullptr;
     }
 
-    if (vae_dev == lm_dev) {
-        shared->vae_backend = shared->lm_backend;
-    } else {
-        shared->vae_backend = ::runtime::create_backend(vae_dev, rt.n_threads);
-        if (!shared->vae_backend) {
-            std::cerr << "[VoxCPM2] Failed to initialize audio_vae backend: " << vae_dev << "\n";
-            return nullptr;
-        }
+    shared->vae_backend = shared->backends.get(vae_dev, rt.n_threads);
+    if (!shared->vae_backend) {
+        std::cerr << "[VoxCPM2] Failed to initialize audio_vae backend: " << vae_dev << "\n";
+        return nullptr;
     }
 
     if (!shared->lm.load(lm_path, shared->lm_backend)) {

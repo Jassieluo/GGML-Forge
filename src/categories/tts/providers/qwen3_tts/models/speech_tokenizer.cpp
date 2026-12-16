@@ -123,7 +123,7 @@ ggml_tensor* DecoderRVQGroup::forward(
     }
     // Transpose [256, T] -> [T, 256] for Conv1d(256 -> 512, k=1)
     ggml_tensor* sum_t = ggml_cont(ctx, ggml_transpose(ctx, sum));
-    return conv1d_lcn_forward(context, output_proj, sum_t, selected_backend); // [T, 512]
+    return output_proj.forward_lcn(context, sum_t); // [T, 512]
 }
 
 ggml_tensor* DecoderPreTransformerLayer::forward(
@@ -177,7 +177,7 @@ ggml_tensor* DecoderPreTransformer::forward(
     std::iota(pos.begin(), pos.end(), 0);
     ggml_tensor* pos_t = context.constant<int32_t>(
         "dec.pre_tf.pos", {T}, nn::data::copy(pos.data(), T));
-    const auto mask_vec = build_causal_sliding_mask(T, cfg.dec_num_heads, cfg.dec_sliding_window);
+    const auto mask_vec = nn::functional::causal_mask(T, cfg.dec_num_heads, cfg.dec_sliding_window);
     ggml_tensor* mask_t = context.constant<float>(
         "dec.pre_tf.mask", {T, T, cfg.dec_num_heads}, nn::data::copy(mask_vec.data(), mask_vec.size()));
 
@@ -192,8 +192,9 @@ ggml_tensor* DecoderPreTransformer::forward(
 ggml_tensor* DecoderConvNeXtBlock::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
+    (void)selected_backend;
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* h = dwconv.forward(context, input, selected_backend); // [L, 1024]
+    ggml_tensor* h = dwconv.forward(context, input); // [L, 1024]
     h = ggml_cont(ctx, ggml_transpose(ctx, h));                        // [1024, L]
     h = norm.forward(context, h);
     h = pwconv1.forward(context, h);                                   // [4096, L]
@@ -207,25 +208,26 @@ ggml_tensor* DecoderConvNeXtBlock::forward(
 ggml_tensor* DecoderUpsampleStage::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
-    ggml_tensor* h = upconv.forward(context, input, selected_backend);
+    ggml_tensor* h = upconv.forward(context, input);
     return convnext.forward(context, h, selected_backend);
 }
 
 ggml_tensor* DecoderResidualUnit::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
-    ggml_tensor* h = act1.forward(context, input, selected_backend);
-    h = conv1.forward(context, h, selected_backend);
-    h = act2.forward(context, h, selected_backend);
-    h = conv2.forward(context, h, selected_backend);
+    (void)selected_backend;
+    ggml_tensor* h = act1.forward(context, input);
+    h = conv1.forward(context, h);
+    h = act2.forward(context, h);
+    h = conv2.forward(context, h);
     return ggml_add(context.native_handle(), input, h);
 }
 
 ggml_tensor* DecoderBlockInner::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
-    ggml_tensor* h = act0.forward(context, input, selected_backend);
-    h = upconv.forward(context, h, selected_backend);
+    ggml_tensor* h = act0.forward(context, input);
+    h = upconv.forward(context, h);
     h = res1.forward(context, h, selected_backend);
     h = res2.forward(context, h, selected_backend);
     return res3.forward(context, h, selected_backend);
@@ -234,13 +236,13 @@ ggml_tensor* DecoderBlockInner::forward(
 ggml_tensor* DecoderAcousticStack::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
-    ggml_tensor* h = conv_in.forward(context, input, selected_backend);
+    ggml_tensor* h = conv_in.forward(context, input);
     h = block1.forward(context, h, selected_backend);
     h = block2.forward(context, h, selected_backend);
     h = block3.forward(context, h, selected_backend);
     h = block4.forward(context, h, selected_backend);
-    h = snake_out.forward(context, h, selected_backend);
-    h = conv_out.forward(context, h, selected_backend);
+    h = snake_out.forward(context, h);
+    h = conv_out.forward(context, h);
     return ggml_clamp(context.native_handle(), h, -1.0f, 1.0f);
 }
 
@@ -255,16 +257,12 @@ void Qwen3TTSDecoder12Hz::configure(const Qwen3TTSTokenizerConfig& cfg) {
     const std::vector<int>& r = cfg.dec_upsample_rates;
     if (r.size() >= 4) {
         decoder.block1.block.upconv.kernel_size = 2 * r[0];
-        decoder.block1.block.upconv.stride = r[0];
         decoder.block1.block.upconv.conv.stride = r[0];
         decoder.block2.block.upconv.kernel_size = 2 * r[1];
-        decoder.block2.block.upconv.stride = r[1];
         decoder.block2.block.upconv.conv.stride = r[1];
         decoder.block3.block.upconv.kernel_size = 2 * r[2];
-        decoder.block3.block.upconv.stride = r[2];
         decoder.block3.block.upconv.conv.stride = r[2];
         decoder.block4.block.upconv.kernel_size = 2 * r[3];
-        decoder.block4.block.upconv.stride = r[3];
         decoder.block4.block.upconv.conv.stride = r[3];
     }
 }
@@ -281,7 +279,7 @@ ggml_tensor* Qwen3TTSDecoder12Hz::forward_chunk(
     ggml_tensor* q2 = quantizer.rvq_rest.forward(context, rest_vec, selected_backend);
     ggml_tensor* hidden = ggml_add(context.native_handle(), q1, q2); // [T, 512]
 
-    hidden = pre_conv.forward(context, hidden, selected_backend);     // [T, 1024]
+    hidden = pre_conv.forward(context, hidden);     // [T, 1024]
     hidden = pre_transformer.forward(context, hidden, cfg, selected_backend); // [T, 1024]
     for (size_t i = 0; i < upsample.size(); ++i) {
         hidden = upsample[i].forward(context, hidden, selected_backend);
@@ -294,23 +292,24 @@ ggml_tensor* Qwen3TTSDecoder12Hz::forward_chunk(
 ggml_tensor* MimiResnetBlockInner::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
+    (void)selected_backend;
     ggml_context* ctx = context.native_handle();
     ggml_tensor* h = ggml_elu(ctx, input);
-    h = conv1.forward(context, h, selected_backend);
+    h = conv1.forward(context, h);
     h = ggml_elu(ctx, h);
-    return conv2.forward(context, h, selected_backend);
+    return conv2.forward(context, h);
 }
 
 ggml_tensor* MimiSeanetLayers::forward(
     nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* h = conv_in.forward(context, input, selected_backend);
-    h = down0.forward(context, ggml_elu(ctx, res0.forward(context, h, selected_backend)), selected_backend);
-    h = down1.forward(context, ggml_elu(ctx, res1.forward(context, h, selected_backend)), selected_backend);
-    h = down2.forward(context, ggml_elu(ctx, res2.forward(context, h, selected_backend)), selected_backend);
-    h = down3.forward(context, ggml_elu(ctx, res3.forward(context, h, selected_backend)), selected_backend);
-    return conv_out.forward(context, ggml_elu(ctx, h), selected_backend);
+    ggml_tensor* h = conv_in.forward(context, input);
+    h = down0.forward(context, ggml_elu(ctx, res0.forward(context, h, selected_backend)));
+    h = down1.forward(context, ggml_elu(ctx, res1.forward(context, h, selected_backend)));
+    h = down2.forward(context, ggml_elu(ctx, res2.forward(context, h, selected_backend)));
+    h = down3.forward(context, ggml_elu(ctx, res3.forward(context, h, selected_backend)));
+    return conv_out.forward(context, ggml_elu(ctx, h));
 }
 
 ggml_tensor* MimiMLP::forward(nn::Context& context, ggml_tensor* input) {
@@ -368,7 +367,7 @@ ggml_tensor* MimiTransformer::forward(
     std::iota(pos.begin(), pos.end(), 0);
     ggml_tensor* pos_t = context.constant<int32_t>(
         "enc.tf.pos", {T}, nn::data::copy(pos.data(), T));
-    const auto mask_vec = build_causal_sliding_mask(T, cfg.enc_num_heads, cfg.enc_sliding_window);
+    const auto mask_vec = nn::functional::causal_mask(T, cfg.enc_num_heads, cfg.enc_sliding_window);
     ggml_tensor* mask_t = context.constant<float>(
         "enc.tf.mask", {T, T, cfg.enc_num_heads}, nn::data::copy(mask_vec.data(), mask_vec.size()));
 
@@ -585,10 +584,10 @@ std::vector<int32_t> Qwen3TTSSpeechTokenizer12Hz::encode(
         "enc.audio", {static_cast<int64_t>(sample_count), 1}, nn::data::copy(audio_24k, sample_count));
     ggml_tensor* h = encoder.encoder.forward(ctx, wav_t, b);                 // [T_enc, 512]
     h = encoder.encoder_transformer.forward(ctx, h, config, b);            // [T_enc, 512]
-    h = encoder.downsample.forward(ctx, h, b);                               // [T_frames, 512]
+    h = encoder.downsample.forward(ctx, h);                               // [T_frames, 512]
 
-    ggml_tensor* sem_in = conv1d_lcn_forward(ctx, encoder.quantizer.semantic.input_proj, h, b); // [T_frames, 256]
-    ggml_tensor* aco_in = conv1d_lcn_forward(ctx, encoder.quantizer.acoustic.input_proj, h, b); // [T_frames, 256]
+    ggml_tensor* sem_in = encoder.quantizer.semantic.input_proj.forward_lcn(ctx, h); // [T_frames, 256]
+    ggml_tensor* aco_in = encoder.quantizer.acoustic.input_proj.forward_lcn(ctx, h); // [T_frames, 256]
     ggml_tensor* sem_t = ggml_cont(gctx, ggml_transpose(gctx, sem_in));      // [256, T_frames]
     ggml_tensor* aco_t = ggml_cont(gctx, ggml_transpose(gctx, aco_in));      // [256, T_frames]
 

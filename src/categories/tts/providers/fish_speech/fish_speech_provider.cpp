@@ -1,6 +1,7 @@
 #include "providers/fish_speech/provider.h"
 
 #include "audio/resample.h"
+#include "categories/tts/common/provider_utils.h"
 #include "runtime/runtime_internal.h"
 #include "providers/fish_speech/frontend/fish_tokenizer.h"
 #include "providers/fish_speech/models/dac_codec.h"
@@ -121,21 +122,8 @@ void append_vq_tokens(
     prompt_len += n_frames;
 }
 
-uint64_t fnv1a_hash(const float* audio, size_t n, const std::string& extra) {
-    uint64_t h = 14695981039346656037ULL;
-    const auto* bytes = reinterpret_cast<const uint8_t*>(audio);
-    for (size_t i = 0; i < n * sizeof(float); ++i) {
-        h ^= bytes[i];
-        h *= 1099511628211ULL;
-    }
-    for (unsigned char c : extra) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 struct FishSpeechSharedState {
+    tts::common::BackendPool backends;
     fish_speech::FishTokenizer tokenizer;
     fish_speech::DualARModel lm;
     fish_speech::DACCodec dac;
@@ -151,12 +139,6 @@ struct FishSpeechSharedState {
 
     ~FishSpeechSharedState() {
         workspaces.clear();
-        if (dac_backend && dac_backend != lm_backend) {
-            ggml_backend_free(dac_backend);
-        }
-        if (lm_backend) {
-            ggml_backend_free(lm_backend);
-        }
     }
 };
 
@@ -338,7 +320,7 @@ private:
 
         std::filesystem::path cache_file;
         if (!cache_dir.empty()) {
-            const uint64_t key = fnv1a_hash(ref_audio_44k_.data(), ref_audio_44k_.size(), ref_text_);
+            const uint64_t key = tts::common::fnv1a_hash(ref_audio_44k_.data(), ref_audio_44k_.size(), ref_text_);
             cache_file = std::filesystem::u8path(cache_dir) / ("fish_ref_" + std::to_string(key) + ".bin");
             if (std::filesystem::is_regular_file(cache_file)) {
                 std::ifstream in(cache_file, std::ios::binary | std::ios::ate);
@@ -492,19 +474,15 @@ std::shared_ptr<ITTSModel> load_model(
     const std::string lm_dev = rt.resolve_device("lm");
     const std::string dac_dev = rt.resolve_device("dac");
 
-    shared->lm_backend = ::runtime::create_backend(lm_dev, rt.n_threads);
+    shared->lm_backend = shared->backends.get(lm_dev, rt.n_threads);
     if (!shared->lm_backend) {
         std::cerr << "[FishSpeech] Failed to initialize LM backend: " << lm_dev << std::endl;
         return nullptr;
     }
-    if (dac_dev == lm_dev) {
-        shared->dac_backend = shared->lm_backend;
-    } else {
-        shared->dac_backend = ::runtime::create_backend(dac_dev, rt.n_threads);
-        if (!shared->dac_backend) {
-            std::cerr << "[FishSpeech] Failed to initialize DAC backend: " << dac_dev << std::endl;
-            return nullptr;
-        }
+    shared->dac_backend = shared->backends.get(dac_dev, rt.n_threads);
+    if (!shared->dac_backend) {
+        std::cerr << "[FishSpeech] Failed to initialize DAC backend: " << dac_dev << std::endl;
+        return nullptr;
     }
 
     if (!shared->lm.load(lm_path, shared->lm_backend)) {
