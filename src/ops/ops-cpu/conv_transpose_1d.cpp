@@ -65,14 +65,140 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
         if (!quantized && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) {
             return false;
         }
-        if (quantized && !avx2_microtile && (!traits || !traits->to_float)) {
+        if (quantized && (!traits || !traits->to_float)) {
             return false;
         }
         if (quantized &&
             (block_size <= 0 || block_size > QK_K || row_size == 0 || C_out_group % block_size != 0)) {
             return false;
         }
-        constexpr int output_block = 32;
+
+        const bool use_quant_gemm = C_in_group >= 16 && C_out_group >= 16 && L_in >= 8;
+        if (use_quant_gemm) {
+            std::vector<float> bias_vec((size_t)C_out_group * groups, 0.0f);
+            if (params.bias) {
+                const struct ggml_tensor* bias = params.bias;
+                for (int oc = 0; oc < C_out_group * groups; ++oc) {
+                    const char* bias_ptr = static_cast<const char*>(bias->data) + oc * bias->nb[0];
+                    bias_vec[oc] = bias->type == GGML_TYPE_F16
+                        ? ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(bias_ptr))
+                        : *reinterpret_cast<const float*>(bias_ptr);
+                }
+            }
+
+            const int64_t n_cols = static_cast<int64_t>(kW) * C_out_group;
+            const int ic_tile = std::max<int>(
+                1, std::min<int>(C_in_group, static_cast<int>((8LL * 1024 * 1024) / std::max<int64_t>(1, n_cols))));
+            const int l_tile = std::max<int>(
+                1, std::min<int>(L_in, static_cast<int>(std::min<int64_t>(256, (8LL * 1024 * 1024) / std::max<int64_t>(1, n_cols)))));
+
+            std::vector<float> W_flat((size_t)ic_tile * n_cols);
+            std::vector<float> x_gemm((size_t)l_tile * ic_tile);
+            std::vector<float> col((size_t)l_tile * n_cols);
+            std::vector<float> accum((size_t)L_out * C_out_group);
+
+            for (int b = 0; b < batch; ++b) {
+                for (int g = 0; g < groups; ++g) {
+                    const int group_oc_base = g * C_out_group;
+                    #pragma omp parallel for num_threads(omp_threads)
+                    for (int ow = 0; ow < L_out; ++ow) {
+                        float* accum_row = accum.data() + (size_t)ow * C_out_group;
+                        for (int local_oc = 0; local_oc < C_out_group; ++local_oc) {
+                            accum_row[local_oc] = bias_vec[group_oc_base + local_oc];
+                        }
+                    }
+
+                    for (int ic_begin = 0; ic_begin < C_in_group; ic_begin += ic_tile) {
+                        const int cur_ic = std::min(ic_tile, C_in_group - ic_begin);
+
+                        #pragma omp parallel for collapse(2) num_threads(omp_threads)
+                        for (int ti = 0; ti < cur_ic; ++ti) {
+                            for (int kw = 0; kw < kW; ++kw) {
+                                const int ic = g * C_in_group + ic_begin + ti;
+                                float* dst_row = W_flat.data() + ((size_t)ti * kW + kw) * C_out_group;
+                                if (quantized) {
+                                    const int row = ic * kW + kw;
+                                    const char* row_data = static_cast<const char*>(w->data) + row * row_size;
+                                    traits->to_float(row_data, dst_row, C_out_group);
+                                } else if (w->type == GGML_TYPE_BF16) {
+                                    for (int local_oc = 0; local_oc < C_out_group; ++local_oc) {
+                                        const size_t offset = ic * w->nb[2] + local_oc * w->nb[1] + kw * w->nb[0];
+                                        dst_row[local_oc] = ggml_bf16_to_fp32(
+                                            *reinterpret_cast<const ggml_bf16_t*>(static_cast<const char*>(w->data) + offset));
+                                    }
+                                } else {
+                                    for (int local_oc = 0; local_oc < C_out_group; ++local_oc) {
+                                        const size_t offset = ic * w->nb[2] + local_oc * w->nb[1] + kw * w->nb[0];
+                                        dst_row[local_oc] = ggml_fp16_to_fp32(
+                                            *reinterpret_cast<const ggml_fp16_t*>(static_cast<const char*>(w->data) + offset));
+                                    }
+                                }
+                            }
+                        }
+
+                        for (int iw_start = 0; iw_start < L_in; iw_start += l_tile) {
+                            const int cur_l = std::min(l_tile, L_in - iw_start);
+
+                            #pragma omp parallel for num_threads(omp_threads)
+                            for (int t = 0; t < cur_l; ++t) {
+                                const int iw = iw_start + t;
+                                float* x_row = x_gemm.data() + (size_t)t * cur_ic;
+                                for (int ti = 0; ti < cur_ic; ++ti) {
+                                    const int ic = g * C_in_group + ic_begin + ti;
+                                    const char* input_ptr = static_cast<const char*>(x->data) +
+                                        b * x->nb[2] + ic * x->nb[1] + iw * x->nb[0];
+                                    x_row[ti] = x->type == GGML_TYPE_F16
+                                        ? ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(input_ptr))
+                                        : *reinterpret_cast<const float*>(input_ptr);
+                                }
+                            }
+
+                            ops_matmul_f32_nn(
+                                cur_l, n_cols, cur_ic,
+                                x_gemm.data(), W_flat.data(), col.data(),
+                                omp_threads);
+
+                            #pragma omp parallel for num_threads(omp_threads)
+                            for (int oc_begin = 0; oc_begin < C_out_group; oc_begin += 64) {
+                                const int oc_len = std::min(64, C_out_group - oc_begin);
+                                for (int t = 0; t < cur_l; ++t) {
+                                    const int iw = iw_start + t;
+                                    const float* col_t = col.data() + (size_t)t * n_cols;
+                                    for (int kw = 0; kw < kW; ++kw) {
+                                        const int ow = iw * stride - padding + kw * dilation;
+                                        if (ow < 0 || ow >= L_out) continue;
+                                        const float* src_row = col_t + (size_t)kw * C_out_group + oc_begin;
+                                        float* dst_row = accum.data() + (size_t)ow * C_out_group + oc_begin;
+                                        #pragma omp simd
+                                        for (int j = 0; j < oc_len; ++j) {
+                                            dst_row[j] += src_row[j];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    #pragma omp parallel for num_threads(omp_threads)
+                    for (int local_oc = 0; local_oc < C_out_group; ++local_oc) {
+                        const int oc = group_oc_base + local_oc;
+                        char* dst_row = static_cast<char*>(dst->data) + b * dst->nb[2] + oc * dst->nb[1];
+                        for (int ow = 0; ow < L_out; ++ow) {
+                            const float val = accum[(size_t)ow * C_out_group + local_oc];
+                            char* ptr = dst_row + ow * dst->nb[0];
+                            if (dst->type == GGML_TYPE_F16) {
+                                *reinterpret_cast<ggml_fp16_t*>(ptr) = ggml_fp32_to_fp16(val);
+                            } else {
+                                *reinterpret_cast<float*>(ptr) = val;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        const int output_block = (quantized && !avx2_microtile) ? block_size : 32;
         const int output_blocks = (C_out_group + output_block - 1) / output_block;
         #pragma omp parallel for collapse(3) num_threads(omp_threads)
         for (int b = 0; b < batch; ++b) {

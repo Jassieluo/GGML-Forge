@@ -239,6 +239,30 @@ bool VITSModel::configure_modules() {
         speaker = &submodule<SpeakerStack>("speaker");
     }
     generator = &submodule<vits::Generator>("generator", profile);
+
+    const auto mark_high_weights = [](nn::ModuleBase& mod) {
+        mod.for_each_parameter([](std::string_view, nn::Parameter& p) {
+            const auto u = p.spec().usage;
+            if (u == nn::Parameter::Usage::linear_weight ||
+                u == nn::Parameter::Usage::conv1d_weight ||
+                u == nn::Parameter::Usage::conv_transpose1d_weight ||
+                u == nn::Parameter::Usage::conv2d_weight ||
+                u == nn::Parameter::Usage::conv_transpose2d_weight) {
+                p.set_sensitivity(nn::Parameter::Sensitivity::high);
+            }
+        });
+    };
+
+    prompt_ssl_projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    semantic.ssl_projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    semantic.output_projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    mark_high_weights(reference_encoder);
+
+    if (auto* classic = dynamic_cast<VITSModelClassic*>(this)) {
+        mark_high_weights(classic->flow);
+        mark_high_weights(semantic.mrte);
+        mark_high_weights(semantic.output_encoder);
+    }
     return true;
 }
 

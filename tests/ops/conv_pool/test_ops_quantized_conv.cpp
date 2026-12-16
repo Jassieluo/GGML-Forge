@@ -266,14 +266,14 @@ static bool run_benchmark_case(
     const std::string& backend_name,
     ggml_type weight_type,
     bool transpose,
-    ggml_type activation_type = GGML_TYPE_F32
+    ggml_type activation_type = GGML_TYPE_F32,
+    int64_t kernel = 3,
+    int64_t channels = 256,
+    int64_t input_length = 64
 ) {
-    constexpr int64_t kernel = 3;
-    constexpr int64_t channels = 256;
     constexpr int64_t batch = 1;
-    constexpr int64_t input_length = 64;
     const int stride = transpose ? 2 : 1;
-    const int padding = 1;
+    const int padding = static_cast<int>(kernel / 2);
     const int64_t output_length = transpose
         ? (input_length - 1) * stride - 2 * padding + kernel
         : input_length;
@@ -337,7 +337,9 @@ static bool run_benchmark_case(
     const double milliseconds = std::chrono::duration<double, std::milli>(end - start).count() / iterations;
     std::cout << "BENCH " << backend_name << " " << ggml_type_name(weight_type)
               << "/" << ggml_type_name(activation_type) << " "
-              << (transpose ? "ConvT" : "Conv") << " " << milliseconds << " ms" << std::endl;
+              << (transpose ? "ConvT" : "Conv")
+              << " (" << channels << "x" << input_length << " k" << kernel << ") "
+              << milliseconds << " ms" << std::endl;
 
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
@@ -360,15 +362,19 @@ int main(int argc, char** argv) {
         if (!backend) continue;
         if (name.rfind("CPU", 0) == 0) ggml_ops_ext_cpu_set_n_threads(backend, 4);
         if (benchmark) {
-            for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K }) {
+            for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
                 passed &= run_benchmark_case(backend, name, type, false);
                 passed &= run_benchmark_case(backend, name, type, true);
+                passed &= run_benchmark_case(backend, name, type, false, GGML_TYPE_F32, 7, 512, 256);
+                passed &= run_benchmark_case(backend, name, type, true, GGML_TYPE_F32, 7, 512, 256);
                 passed &= run_small_group_convt_case(backend, name, type, true);
             }
             for (const auto& types : { std::pair{ GGML_TYPE_F32, GGML_TYPE_F32 },
                                        std::pair{ GGML_TYPE_F16, GGML_TYPE_F16 } }) {
                 passed &= run_benchmark_case(backend, name, types.first, false, types.second);
                 passed &= run_benchmark_case(backend, name, types.first, true, types.second);
+                passed &= run_benchmark_case(backend, name, types.first, false, types.second, 7, 512, 256);
+                passed &= run_benchmark_case(backend, name, types.first, true, types.second, 7, 512, 256);
             }
             ggml_backend_free(backend);
             continue;

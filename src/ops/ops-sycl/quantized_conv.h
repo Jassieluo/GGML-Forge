@@ -518,70 +518,83 @@ void launch_quantized_conv_transpose_1d_direct_sycl(
 }
 
 template <int WeightType, typename DstT>
-class DequantizeConv1dTransposedKernel;
+class DequantizeConvWeightTiledKernel;
 
 template <int WeightType, typename DstT>
-inline void launch_dequantize_conv1d_transposed_sycl(
+inline void launch_dequantize_conv_weight_tiled_sycl(
     ::sycl::queue* queue,
     const void* weight,
     DstT* dst,
-    int64_t input_channels_per_group,
+    int64_t cols,
     int64_t kernel,
-    int64_t output_channels,
-    int groups
+    int64_t outer_channels
 ) {
-    const int64_t k_dim = input_channels_per_group * kernel;
-    const int64_t total = k_dim * output_channels;
-    const int64_t channels_per_group = output_channels / groups;
-    constexpr int64_t local_size = 256;
-    const int64_t global_size = ((total + local_size - 1) / local_size) * local_size;
+    // 32x33 local-memory tile turns coalesced row reads (along cols) into
+    // coalesced destination writes (along kernel-innermost [outer_ch, cols, kernel]).
+    const int64_t col_tiles = (cols + 31) / 32;
+    const int64_t workgroups = outer_channels * col_tiles;
     queue->submit([&](::sycl::handler& cgh) {
-        cgh.parallel_for<DequantizeConv1dTransposedKernel<WeightType, DstT>>(
-            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
-            [=](::sycl::nd_item<1> item) {
-                const int64_t idx = item.get_global_id(0);
-                if (idx >= total) return;
-                const int64_t local_col = idx % channels_per_group;
-                const int64_t k = (idx / channels_per_group) % k_dim;
-                const int64_t group = idx / (channels_per_group * k_dim);
-                const int64_t oc = group * channels_per_group + local_col;
-                const int64_t kw = k % kernel;
-                const int64_t ic = k / kernel;
-                dst[idx] = static_cast<DstT>(
-                    load_quantized_row_value_sycl<WeightType>(
-                        weight, oc * kernel + kw, ic, input_channels_per_group));
+        ::sycl::local_accessor<DstT, 2> smem(::sycl::range<2>(32, 33), cgh);
+        cgh.parallel_for<DequantizeConvWeightTiledKernel<WeightType, DstT>>(
+            ::sycl::nd_range<2>(::sycl::range<2>(workgroups * 8, 32), ::sycl::range<2>(8, 32)),
+            [=](::sycl::nd_item<2> item) {
+                const int64_t group_idx = item.get_group(0);
+                const int64_t outer_ch = group_idx / col_tiles;
+                if (outer_ch >= outer_channels) return;
+                const int64_t col_base = (group_idx % col_tiles) * 32;
+                const int64_t ty = item.get_local_id(0);
+                const int64_t tx = item.get_local_id(1);
+                const int64_t col = col_base + tx;
+
+                for (int64_t kw = ty; kw < kernel; kw += 8) {
+                    if (col < cols) {
+                        smem[tx][kw] = static_cast<DstT>(
+                            load_quantized_row_value_sycl<WeightType>(
+                                weight, outer_ch * kernel + kw, col, cols));
+                    }
+                }
+                item.barrier(::sycl::access::fence_space::local_space);
+
+                const int64_t rem = cols - col_base;
+                const int64_t valid_cols = rem < 32 ? rem : 32;
+                const int64_t tile_elems = valid_cols * kernel;
+                const int64_t base_dst = (outer_ch * cols + col_base) * kernel;
+                const int64_t tid = ty * 32 + tx;
+                for (int64_t e = tid; e < tile_elems; e += 256) {
+                    dst[base_dst + e] = smem[e / kernel][e % kernel];
+                }
             });
     });
 }
 
 template <int WeightType, typename DstT>
-class DequantizeConvTranspose1dKernel;
+class DequantizeConvWeightCoalescedKernel;
 
 template <int WeightType, typename DstT>
-inline void launch_dequantize_conv_transpose1d_sycl(
+inline void launch_dequantize_conv_weight_coalesced_sycl(
     ::sycl::queue* queue,
     const void* weight,
     DstT* dst,
-    int64_t output_channels_per_group,
+    int64_t cols,
     int64_t kernel,
-    int64_t input_channels
+    int64_t outer_channels
 ) {
-    const int64_t total = input_channels * output_channels_per_group * kernel;
     constexpr int64_t local_size = 256;
-    const int64_t global_size = ((total + local_size - 1) / local_size) * local_size;
+    const int64_t col_blocks = (cols + local_size - 1) / local_size;
+    const int64_t workgroups = outer_channels * kernel * col_blocks;
     queue->submit([&](::sycl::handler& cgh) {
-        cgh.parallel_for<DequantizeConvTranspose1dKernel<WeightType, DstT>>(
-            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
+        cgh.parallel_for<DequantizeConvWeightCoalescedKernel<WeightType, DstT>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(workgroups * local_size), ::sycl::range<1>(local_size)),
             [=](::sycl::nd_item<1> item) {
-                const int64_t idx = item.get_global_id(0);
-                if (idx >= total) return;
-                const int64_t kw = idx % kernel;
-                const int64_t tmp = idx / kernel;
-                const int64_t oc = tmp % output_channels_per_group;
-                const int64_t ic = tmp / output_channels_per_group;
-                dst[idx] = static_cast<DstT>(
-                    load_quantized_row_value_sycl<WeightType>(
-                        weight, ic * kernel + kw, oc, output_channels_per_group));
+                const int64_t group_id = item.get_group(0);
+                const int64_t col_block = group_id % col_blocks;
+                const int64_t row = group_id / col_blocks;
+                const int64_t col = col_block * local_size + item.get_local_id(0);
+                if (col >= cols) return;
+                const int64_t kw = row % kernel;
+                const int64_t outer_ch = row / kernel;
+                dst[(outer_ch * cols + col) * kernel + kw] = static_cast<DstT>(
+                    load_quantized_row_value_sycl<WeightType>(weight, row, col, cols));
             });
     });
 }

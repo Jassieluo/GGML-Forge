@@ -13,7 +13,10 @@ class ConvParameter final : public nn::Module<ConvParameter> {
 public:
     nn::Parameter& weight;
     nn::Parameter& bias;
-    explicit ConvParameter(bool weight_required = true, bool transpose = false);
+    explicit ConvParameter(
+        bool weight_required = true,
+        bool transpose = false,
+        nn::Parameter::Sensitivity sensitivity = nn::Parameter::Sensitivity::normal);
 };
 
 class AliasFreeActivation final : public nn::Module<AliasFreeActivation> {
@@ -31,7 +34,10 @@ public:
 
 class GeneratorResidualBlock final : public nn::Module<GeneratorResidualBlock> {
 public:
-    GeneratorResidualBlock(int kernel, bool alias_free);
+    GeneratorResidualBlock(
+        int kernel,
+        bool alias_free,
+        nn::Parameter::Sensitivity sensitivity = nn::Parameter::Sensitivity::normal);
     ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_backend_t backend);
 
 private:

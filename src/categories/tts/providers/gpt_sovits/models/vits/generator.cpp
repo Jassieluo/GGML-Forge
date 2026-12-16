@@ -4,14 +4,17 @@
 
 namespace gpt_sovits::vits {
 
-ConvParameter::ConvParameter(bool weight_required, bool transpose)
+ConvParameter::ConvParameter(
+    bool weight_required, bool transpose, nn::Parameter::Sensitivity sensitivity)
     : weight(parameter("weight", weight_required
           ? nn::Parameter::required(
                 std::nullopt, transpose ? nn::Parameter::Usage::conv_transpose1d_weight
-                                        : nn::Parameter::Usage::conv1d_weight)
+                                        : nn::Parameter::Usage::conv1d_weight,
+                sensitivity)
           : nn::Parameter::optional(
                 std::nullopt, transpose ? nn::Parameter::Usage::conv_transpose1d_weight
-                                        : nn::Parameter::Usage::conv1d_weight))),
+                                        : nn::Parameter::Usage::conv1d_weight,
+                sensitivity))),
       bias(parameter("bias", nn::Parameter::optional(
           std::nullopt, nn::Parameter::Usage::bias))) {}
 
@@ -24,11 +27,12 @@ ggml_tensor* AliasFreeActivation::forward(
         ctx, x, up_filter.tensor(), down_filter.tensor(), alpha.tensor(), beta.tensor(), backend);
 }
 
-GeneratorResidualBlock::GeneratorResidualBlock(int kernel, bool alias_free)
+GeneratorResidualBlock::GeneratorResidualBlock(
+    int kernel, bool alias_free, nn::Parameter::Sensitivity sensitivity)
     : kernel_(kernel), alias_free_(alias_free) {
     for (int i = 0; i < 3; ++i) {
-        conv1_.emplace_back();
-        conv2_.emplace_back();
+        conv1_.emplace_back(true, false, sensitivity);
+        conv2_.emplace_back(true, false, sensitivity);
     }
     if (alias_free_) {
         for (int i = 0; i < 6; ++i) {
@@ -61,12 +65,19 @@ ggml_tensor* GeneratorResidualBlock::forward(
 }
 
 Generator::Generator(const ModelProfile& profile) : profile_(profile) {
+    pre.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    condition.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    post.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+
     const bool alias_free = profile_.vocoder_architecture == "bigvgan-v2";
     const int kernels[3] = {3, 7, 11};
     for (size_t stage = 0; stage < profile_.upsample_rates.size(); ++stage) {
-        upsample_.emplace_back(true, true);
+        upsample_.emplace_back(true, true, nn::Parameter::Sensitivity::high);
+        const auto residual_sens = (profile_.is_classic || stage >= 1)
+            ? nn::Parameter::Sensitivity::high
+            : nn::Parameter::Sensitivity::normal;
         for (int branch = 0; branch < 3; ++branch) {
-            residuals_.emplace_back(kernels[branch], alias_free);
+            residuals_.emplace_back(kernels[branch], alias_free, residual_sens);
         }
     }
     if (alias_free) {

@@ -217,10 +217,11 @@ bool ggml_sycl_op_conv_transpose_1d(
                          x->nb[1] == static_cast<size_t>(L_in) * x_element_size;
     const int64_t w_len = ggml_nelements(w);
     const bool quantized_weight = ggml_is_quantized(w->type);
+    const bool len_ok = (L_in >= 16 || (L_in >= 4 && C_in_group >= 32 && C_out_group >= 32));
     const bool use_quant_gemm =
-        quantized_weight && dense_x &&
-        C_in_group >= 16 && C_out_group * kW >= 16 && L_in >= 16 &&
-        w_len <= 16LL * 1024LL * 1024LL;
+        quantized_weight && dense_x && len_ok &&
+        C_in_group >= 16 && C_out_group * kW >= 16 &&
+        w_len <= 64LL * 1024LL * 1024LL;
 
     if (quantized_weight && !use_quant_gemm) {
 #define LAUNCH_DIRECT_QUANT_CONVT_SYCL(weight_type, value_type) \
@@ -284,7 +285,7 @@ bool ggml_sycl_op_conv_transpose_1d(
                               (prepared_nb0 == w_element_size &&
                                prepared_nb1 == static_cast<size_t>(kW) * w_element_size &&
                                prepared_nb2 == static_cast<size_t>(kW * C_out) * w_element_size));
-    const bool use_gemm = dense_inputs && C_in_group >= 16 && C_out_group * kW >= 16 && L_in >= 16;
+    const bool use_gemm = dense_inputs && C_in_group >= 16 && C_out_group * kW >= 16 && len_ok;
     // The GEMM path reads the weight through the activation's type, so a
     // mismatched weight must be converted in BOTH directions — leaving an F32
     // weight in place for an F16 activation would reinterpret it as half.
@@ -292,9 +293,17 @@ bool ggml_sycl_op_conv_transpose_1d(
     ops_sycl_pool_alloc<::sycl::half> w_f16(backend);
     const void* gemm_w = prepared_w;
     if (use_quant_gemm) {
+        const bool use_tiled_dq = (kW > 1 && kW <= 32);
 #define LAUNCH_DEQUANT_CONVT1D_SYCL(weight_type, dst_t) \
-        launch_dequantize_conv_transpose1d_sycl<weight_type, dst_t>( \
-            q, w->data, dq_dst, C_out_group, kW, C_in)
+        do { \
+            if (use_tiled_dq) { \
+                launch_dequantize_conv_weight_tiled_sycl<weight_type, dst_t>( \
+                    q, w->data, dq_dst, C_out_group, kW, C_in); \
+            } else { \
+                launch_dequantize_conv_weight_coalesced_sycl<weight_type, dst_t>( \
+                    q, w->data, dq_dst, C_out_group, kW, C_in); \
+            } \
+        } while (false)
 #define DISPATCH_DEQUANT_CONVT1D_SYCL(dst_t) \
         switch (w->type) { \
             case GGML_TYPE_Q4_0: LAUNCH_DEQUANT_CONVT1D_SYCL(GGML_TYPE_Q4_0, dst_t); break; \

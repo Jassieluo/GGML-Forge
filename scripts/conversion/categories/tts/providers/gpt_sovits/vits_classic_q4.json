@@ -6,20 +6,16 @@
       "types": ["Q8_0", "F16"]
     },
     {
-      "name": "^(generator\\.(pre|post|condition|upsample)|reference_encoder|prompt_ssl_projection|semantic\\.(ssl_projection|output_projection|mrte)|flow)\\.",
-      "types": ["Q6_K", "Q8_0", "F16"]
+      "name": "^(generator\\.(pre|post|condition|upsample|residuals)|reference_encoder|prompt_ssl_projection|semantic\\.(ssl_projection|output_projection|mrte|output_encoder)|flow)\\.",
+      "types": ["Q8_0", "F16"]
     },
     {
       "name": "^speaker\\.",
       "types": ["Q5_K", "Q6_K", "Q8_0", "F16"]
     },
     {
-      "name": "^(generator\\.residuals|semantic\\.output_encoder)\\.",
-      "types": ["Q6_K", "Q5_1", "Q8_0", "F16"]
-    },
-    {
       "role": ["conv1d_weight", "conv_transpose1d_weight", "linear_weight"],
-      "types": ["Q5_K", "Q5_1", "IQ4_NL", "Q8_0", "F16"]
+      "types": ["Q8_0", "F16"]
     }
   ]
 }
