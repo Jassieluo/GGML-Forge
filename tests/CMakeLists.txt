@@ -4,6 +4,7 @@ add_subdirectory(nn_test)
 
 if (INFERENCE_BUILD_TTS)
     add_subdirectory(model_config_test)
+    add_subdirectory(qwen3_tts_test)
 endif()
 if (INFERENCE_BUILD_ASR)
     add_subdirectory(asr_test)

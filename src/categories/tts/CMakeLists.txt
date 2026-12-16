@@ -1,11 +1,14 @@
 add_subdirectory(providers/gpt_sovits/models)
 add_subdirectory(providers/gpt_sovits/frontend)
+add_subdirectory(providers/qwen3_tts)
 
 add_library(tts SHARED
     providers/gpt_sovits/provider.cpp
     providers/gpt_sovits/gpt_sovits_provider.cpp
     providers/gpt_sovits/dsp.cpp
     providers/gpt_sovits/voice_manager.cpp
+    providers/qwen3_tts/provider.cpp
+    providers/qwen3_tts/qwen3_tts_provider.cpp
     model_config.cpp
     tts_core.cpp
 )
@@ -28,6 +31,7 @@ target_include_directories(tts PRIVATE
 target_link_libraries(tts PRIVATE
     ggml
     gpt_sovits_models
+    qwen3_tts_models
     ggml_ops_ext
     ggml_ops_ext_cpu
     ggml_nn_ext

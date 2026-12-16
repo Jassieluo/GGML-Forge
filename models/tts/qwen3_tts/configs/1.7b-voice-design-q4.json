@@ -1,0 +1,10 @@
+{
+  "format": "tts-model",
+  "name": "qwen3-tts-12hz-1.7b-voice-design-q4",
+  "provider": "qwen3-tts",
+  "models": {
+    "tokenizer": "../resources/tokenizer",
+    "talker": "../weights/qwen3_tts_12hz_1.7b_voice_design_q4_k_m.gguf",
+    "speech_tokenizer": "../weights/qwen3_tts_tokenizer_12hz_f16.gguf"
+  }
+}

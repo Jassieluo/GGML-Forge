@@ -1,0 +1,37 @@
+{
+  "name": "Qwen3-TTS Talker Q4_K_M quality policy",
+  "rules": [
+    {
+      "name": "^talker\\.model\\.text_embedding\\.weight$",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "role": ["embedding_weight"],
+      "types": ["F16"]
+    },
+    {
+      "name": "^speaker_encoder\\.",
+      "types": ["F16"]
+    },
+    {
+      "name": "^talker\\.(text_projection|codec_head)\\.",
+      "types": ["F16"]
+    },
+    {
+      "name": "^talker\\.cp\\.(mtp_proj|lm_head)\\.",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "name": "^talker\\.model\\.layers\\.(0|27)\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "\\.self_attn\\.(v_proj|o_proj)\\.weight$",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "role": ["linear_weight"],
+      "types": ["Q4_K", "Q8_0", "F16"]
+    }
+  ]
+}

@@ -6,6 +6,8 @@
 #include "providers/gpt_sovits/models/speaker_encoder/eres2net_v2.h"
 #include "providers/gpt_sovits/models/t2s/gpt_t2s.h"
 #include "providers/gpt_sovits/models/vits/vits.h"
+#include "providers/qwen3_tts/models/speech_tokenizer.h"
+#include "providers/qwen3_tts/models/talker.h"
 #endif
 #ifdef FORGE_SCHEMA_HAS_YOLO
 #include "providers/yolo/v8/instance_model.h"
@@ -106,6 +108,21 @@ int main(int argc, char** argv) {
                 gpt_sovits::VITSModel::create_for_version(argv[2]);
             if (!model) throw std::invalid_argument("unsupported VITS version");
             std::cout << model->schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "qwen3_tts_talker") {
+            qwen3_tts::Qwen3TTSTalkerConfig cfg;
+            if (argc >= 3) cfg.talker_num_layers = positive_int(argv[2], "layers");
+            if (argc >= 4) cfg.talker_hidden_size = positive_int(argv[3], "hidden_size");
+            if (argc >= 5) cfg.has_speaker_encoder = (std::string(argv[4]) != "0" && std::string(argv[4]) != "false");
+            if (argc >= 6) cfg.cp_hidden_size = positive_int(argv[5], "cp_hidden_size");
+            if (argc > 6) throw std::invalid_argument("qwen3_tts_talker schema accepts up to 4 args: [layers] [hidden_size] [has_speaker_encoder] [cp_hidden_size]");
+            qwen3_tts::Qwen3TTSTalkerModel model(cfg);
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "qwen3_tts_tokenizer") {
+            if (argc != 2) throw std::invalid_argument("qwen3_tts_tokenizer schema takes no topology arguments");
+            qwen3_tts::Qwen3TTSSpeechTokenizer12Hz model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
         }
 #endif
 #ifdef FORGE_SCHEMA_HAS_YOLO
