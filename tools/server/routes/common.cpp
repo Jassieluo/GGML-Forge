@@ -67,7 +67,8 @@ void register_common_routes(httplib::Server& server, ModelRegistry& registry) {
             {"endpoints", Json::array({
                 "/v1/chat/completions", "/v1/completions", "/v1/responses",
                 "/v1/messages", "/v1/audio/transcriptions", "/v1/audio/speech",
-                "/v1/images/generations", "/forge/v1/videos/generations"
+                "/v1/images/generations", "/forge/v1/videos/generations",
+                "/forge/v1/audio/voices", "/forge/v1/audio/voices/prepare"
             })}
         });
     });

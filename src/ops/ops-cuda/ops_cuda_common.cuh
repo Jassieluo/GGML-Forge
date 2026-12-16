@@ -7,6 +7,13 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
 // ────────────────────────────────────────────────────────────
 // Bridge function pointer types (resolved at runtime from
 // ggml-cuda.dll via GetProcAddress, since ggml-cuda is a
@@ -91,31 +98,198 @@ static __global__ void convert_bf16_to_f32_kernel(const unsigned short* src, flo
     }
 }
 
-// Custom stream-ordered allocator to replace ggml_cuda_pool_alloc
+struct OpsCudaStreamArena {
+    int device = 0;
+    cudaStream_t stream = nullptr;
+    uint8_t* base = nullptr;
+    size_t capacity = 0;
+    size_t offset = 0;
+    size_t active_allocs = 0;
+    std::vector<uint8_t*> retired_blocks;
+};
+
+struct OpsCudaScratchRegistry {
+    std::mutex mutex;
+    std::unordered_map<uint64_t, OpsCudaStreamArena*> arenas;
+
+    OpsCudaStreamArena* get_or_create(int device, cudaStream_t stream) {
+        static thread_local int cached_device = -1;
+        static thread_local cudaStream_t cached_stream = reinterpret_cast<cudaStream_t>(uintptr_t(-1));
+        static thread_local OpsCudaStreamArena* cached_arena = nullptr;
+        if (cached_arena && cached_device == device && cached_stream == stream) {
+            return cached_arena;
+        }
+        const uint64_t key =
+            (static_cast<uint64_t>(static_cast<uint32_t>(device)) * 11400714819323198485ULL) ^
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream));
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = arenas.find(key);
+        if (it == arenas.end() || it->second->device != device || it->second->stream != stream) {
+            // Handle rare hash collisions deterministically with linear probing if needed.
+            uint64_t probe = key;
+            while (true) {
+                auto found = arenas.find(probe);
+                if (found == arenas.end()) {
+                    auto* arena = new OpsCudaStreamArena{};
+                    arena->device = device;
+                    arena->stream = stream;
+                    arenas.emplace(probe, arena);
+                    it = arenas.find(probe);
+                    break;
+                }
+                if (found->second->device == device && found->second->stream == stream) {
+                    it = found;
+                    break;
+                }
+                ++probe;
+            }
+        }
+        cached_device = device;
+        cached_stream = stream;
+        cached_arena = it->second;
+        return cached_arena;
+    }
+};
+
+inline OpsCudaScratchRegistry& get_ops_cuda_scratch_registry() {
+    static OpsCudaScratchRegistry registry;
+    return registry;
+}
+
+// Persistent per-(device, stream) bump scratch arena with stream-ordered async
+// fallback during CUDA Graph capture when capacity unexpectedly grows.
 template <typename T>
 class ops_cuda_alloc {
     T* ptr = nullptr;
     cudaStream_t stream;
+    OpsCudaStreamArena* arena = nullptr;
+    uint8_t* allocated_base = nullptr;
+    size_t prev_offset = 0;
+    bool active = false;
+    bool fallback_async = false;
+
+    void release() {
+        if (!active) return;
+        if (fallback_async) {
+            if (ptr) {
+                cudaFreeAsync(ptr, stream);
+            }
+        } else if (arena) {
+            if (arena->active_allocs > 0) {
+                --arena->active_allocs;
+            }
+            if (arena->active_allocs == 0) {
+                arena->offset = 0;
+            } else if (arena->base == allocated_base) {
+                arena->offset = prev_offset;
+            }
+        }
+        ptr = nullptr;
+        allocated_base = nullptr;
+        prev_offset = 0;
+        active = false;
+        fallback_async = false;
+    }
+
 public:
     ops_cuda_alloc(cudaStream_t stream) : stream(stream) {}
+    ops_cuda_alloc(const ops_cuda_alloc&) = delete;
+    ops_cuda_alloc& operator=(const ops_cuda_alloc&) = delete;
+
     ~ops_cuda_alloc() {
-        if (ptr) {
-            cudaFreeAsync(ptr, stream);
-        }
+        release();
     }
+
     bool alloc(size_t n) {
-        if (ptr) {
-            cudaFreeAsync(ptr, stream);
-            ptr = nullptr;
+        release();
+        if (n == 0) {
+            return true;
         }
-        const cudaError_t err = cudaMallocAsync(&ptr, n * sizeof(T), stream);
+        const size_t bytes = n * sizeof(T);
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            device = 0;
+        }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool is_capturing =
+            (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+            (cap_status != cudaStreamCaptureStatusNone);
+
+        arena = get_ops_cuda_scratch_registry().get_or_create(device, stream);
+        if (!is_capturing && arena->active_allocs == 0 && !arena->retired_blocks.empty()) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (uint8_t* old_ptr : arena->retired_blocks) {
+                cudaFree(old_ptr);
+            }
+            arena->retired_blocks.clear();
+        }
+
+        const size_t saved_offset = arena->offset;
+        const size_t aligned_offset = (saved_offset + 255u) & ~size_t(255);
+        if (arena->base != nullptr && aligned_offset + bytes <= arena->capacity) {
+            ptr = reinterpret_cast<T*>(arena->base + aligned_offset);
+            allocated_base = arena->base;
+            prev_offset = saved_offset;
+            arena->offset = aligned_offset + bytes;
+            ++arena->active_allocs;
+            active = true;
+            fallback_async = false;
+            return true;
+        }
+
+        if (is_capturing) {
+            const cudaError_t err = cudaMallocAsync(&ptr, bytes, stream);
+            if (err != cudaSuccess) {
+                fprintf(stderr, "CUDA Error: %s at %s:%d\n", cudaGetErrorString(err), __FILE__, __LINE__);
+                ptr = nullptr;
+                return false;
+            }
+            active = true;
+            fallback_async = true;
+            return true;
+        }
+
+        const size_t min_cap = std::max(bytes, std::max<size_t>(size_t(4) << 20, arena->capacity * 2));
+        const size_t align_mb = size_t(1) << 20;
+        const size_t new_cap = (min_cap + align_mb - 1) & ~(align_mb - 1);
+
+        if (arena->base != nullptr) {
+            if (arena->active_allocs == 0) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                cudaFree(arena->base);
+                arena->base = nullptr;
+                for (uint8_t* old_ptr : arena->retired_blocks) {
+                    cudaFree(old_ptr);
+                }
+                arena->retired_blocks.clear();
+            } else {
+                arena->retired_blocks.push_back(arena->base);
+                arena->base = nullptr;
+            }
+        }
+
+        uint8_t* new_base = nullptr;
+        const cudaError_t err = cudaMalloc(&new_base, new_cap);
         if (err != cudaSuccess) {
             fprintf(stderr, "CUDA Error: %s at %s:%d\n", cudaGetErrorString(err), __FILE__, __LINE__);
+            arena->capacity = 0;
+            arena->offset = 0;
             ptr = nullptr;
             return false;
         }
+
+        arena->base = new_base;
+        arena->capacity = new_cap;
+        arena->offset = bytes;
+        ptr = reinterpret_cast<T*>(new_base);
+        allocated_base = new_base;
+        prev_offset = saved_offset;
+        ++arena->active_allocs;
+        active = true;
+        fallback_async = false;
         return true;
     }
+
     T* get() const { return ptr; }
 };
 

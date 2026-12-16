@@ -1,0 +1,29 @@
+{
+  "name": "GPT-SoVITS CFM VITS Q4 quality policy",
+  "rules": [
+    {
+      "role": ["embedding_weight"],
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "name": "^generator\\.(pre|post|condition|upsample)\\.",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "name": "^generator\\.residuals\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "^(estimator\\.(input_projection|output_projection|delta_embedding|time_embedding|position_convolution|final_norm|text_blocks|transformer_blocks\\.(0|21))|reference_encoder|bridge_projection|wns1|prompt_ssl_projection|semantic\\.(ssl_projection|output_projection))\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "^estimator\\.transformer_blocks\\.\\d+\\.(attn_norm|attn\\.(v_proj|out_proj))\\.",
+      "types": ["Q5_K", "Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "role": ["conv1d_weight", "conv_transpose1d_weight", "linear_weight"],
+      "types": ["Q4_K", "IQ4_NL", "Q8_0", "F16"]
+    }
+  ]
+}

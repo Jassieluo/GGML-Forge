@@ -18,7 +18,7 @@ static bool use_cpu_policy(ggml_backend_t backend) {
 
 ggml_tensor* linear(
     ggml_context* ctx, ggml_tensor* input, ggml_tensor* weight,
-    ggml_tensor* bias, ggml_backend_t backend
+    ggml_tensor* bias, ggml_backend_t backend, const ComputePolicy& policy
 ) {
     if (weight->ne[2] > 1 && weight->ne[0] == 1) {
         weight = ggml_cont(ctx, ggml_reshape_2d(ctx, weight, weight->ne[1], weight->ne[2]));
@@ -26,10 +26,10 @@ ggml_tensor* linear(
     ggml_tensor* matmul_weight = weight;
     ggml_tensor* matmul_input = input;
     if (use_cpu_policy(backend)) {
-        if (matmul_weight->type == GGML_TYPE_F16) {
+        if (policy.cast_f16_weights_on_cpu && matmul_weight->type == GGML_TYPE_F16) {
             matmul_weight = ggml_cont(ctx, ggml_cast(ctx, matmul_weight, GGML_TYPE_F32));
         }
-        if (matmul_input->type == GGML_TYPE_F16) {
+        if (policy.cast_f16_inputs_on_cpu && matmul_input->type == GGML_TYPE_F16) {
             matmul_input = ggml_cont(ctx, ggml_cast(ctx, matmul_input, GGML_TYPE_F32));
         }
     }
@@ -42,7 +42,7 @@ ggml_tensor* linear(
             "] shapes");
     }
     ggml_tensor* output = ggml_mul_mat(ctx, matmul_weight, matmul_input);
-    ggml_prec_set_acc(output, GGML_PREC_F32);
+    ggml_prec_set_acc(output, policy.accumulation_precision);
     if (bias) output = ggml_add(ctx, output, ggml_reshape_2d(ctx, bias, bias->ne[0], 1));
     return output;
 }

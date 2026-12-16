@@ -119,7 +119,7 @@ static bool read_float_vector(std::ifstream& in, std::vector<float>& values) {
     return true;
 }
 
-static bool cache_matches_current_profile(
+bool cache_matches_current_profile(
     const PromptCache& cache,
     Impl* impl,
     int expected_device_type,

@@ -17,6 +17,27 @@ namespace sycl {
 template <typename SrcT, typename DstT>
 class CastKernel;
 
+template <typename DstT>
+class CastBf16Kernel;
+
+template <typename DstT>
+static void cast_bf16_to_tensor_sycl(::sycl::queue* q, const void* src, void* dst, int64_t n) {
+    int64_t local_size = 256;
+    int64_t global_size = ((n + local_size - 1) / local_size) * local_size;
+    q->submit([&](::sycl::handler &cgh) {
+        cgh.parallel_for<CastBf16Kernel<DstT>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
+            [=](::sycl::nd_item<1> item) {
+                int64_t idx = item.get_global_id(0);
+                if (idx < n) {
+                    const uint32_t bits = static_cast<uint32_t>(static_cast<const uint16_t*>(src)[idx]) << 16;
+                    ((DstT*)dst)[idx] = static_cast<DstT>(::sycl::bit_cast<float>(bits));
+                }
+            }
+        );
+    });
+}
+
 template <typename SrcT, typename DstT>
 class TransposeWeightsKernel;
 
@@ -279,45 +300,96 @@ bool ggml_sycl_op_conv_1d(
 
     int64_t C_in_group = C / groups;
     int64_t C_out_group = K / groups;
+    const int64_t w_len = ggml_nelements(w);
+    const bool quantized_weight = ggml_is_quantized(w->type);
+    const bool use_quant_gemm =
+        quantized_weight &&
+        C_in_group >= 16 && C_out_group >= 16 && OW >= 16 &&
+        w_len <= 16LL * 1024LL * 1024LL;
 
-    if (ggml_is_quantized(w->type)) {
+    if (quantized_weight && !use_quant_gemm) {
         const int bias_type = bias && bias->type == GGML_TYPE_F16 ? 1 : 0;
 #define LAUNCH_DIRECT_QUANT_CONV_SYCL(weight_type, value_type) \
         launch_quantized_conv_1d_direct_sycl<weight_type, value_type>( \
             q, w->data, static_cast<const value_type*>(x->data), bias ? bias->data : nullptr, bias_type, \
             static_cast<value_type*>(dst->data), W, OW, C, K, kW, N, stride, padding, dilation, groups, \
             x->nb[0], x->nb[1], x->nb[2], dst->nb[0], dst->nb[1], dst->nb[2])
-        if (x->type == GGML_TYPE_F16) {
-            switch (w->type) {
-                case GGML_TYPE_Q4_0: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q4_0, ::sycl::half); break;
-                case GGML_TYPE_Q4_K: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q4_K, ::sycl::half); break;
-                case GGML_TYPE_Q8_0: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q8_0, ::sycl::half); break;
-                default: return false;
-            }
-        } else {
-            switch (w->type) {
-                case GGML_TYPE_Q4_0: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q4_0, float); break;
-                case GGML_TYPE_Q4_K: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q4_K, float); break;
-                case GGML_TYPE_Q8_0: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q8_0, float); break;
-                default: return false;
-            }
+#define DISPATCH_DIRECT_QUANT_CONV_SYCL(value_type) \
+        switch (w->type) { \
+            case GGML_TYPE_Q4_0: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q4_0, value_type); break; \
+            case GGML_TYPE_Q4_1: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q4_1, value_type); break; \
+            case GGML_TYPE_Q5_0: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q5_0, value_type); break; \
+            case GGML_TYPE_Q5_1: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q5_1, value_type); break; \
+            case GGML_TYPE_Q8_0: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q8_0, value_type); break; \
+            case GGML_TYPE_Q2_K: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q2_K, value_type); break; \
+            case GGML_TYPE_Q3_K: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q3_K, value_type); break; \
+            case GGML_TYPE_Q4_K: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q4_K, value_type); break; \
+            case GGML_TYPE_Q5_K: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q5_K, value_type); break; \
+            case GGML_TYPE_Q6_K: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_Q6_K, value_type); break; \
+            case GGML_TYPE_IQ4_NL: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_IQ4_NL, value_type); break; \
+            case GGML_TYPE_IQ4_XS: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_IQ4_XS, value_type); break; \
+            case GGML_TYPE_MXFP4: LAUNCH_DIRECT_QUANT_CONV_SYCL(GGML_TYPE_MXFP4, value_type); break; \
+            default: return false; \
         }
+        if (x->type == GGML_TYPE_F16) {
+            DISPATCH_DIRECT_QUANT_CONV_SYCL(::sycl::half);
+        } else {
+            DISPATCH_DIRECT_QUANT_CONV_SYCL(float);
+        }
+#undef DISPATCH_DIRECT_QUANT_CONV_SYCL
 #undef LAUNCH_DIRECT_QUANT_CONV_SYCL
         return true;
     }
 
-    int64_t w_len = ggml_nelements(w);
     const void* w_d_actual = nullptr;
     ops_sycl_pool_alloc<float> transposed_w_f32(backend);
     ops_sycl_pool_alloc<::sycl::half> transposed_w_f16(backend);
     ops_sycl_pool_alloc<float> converted_w_f32(backend);
     ops_sycl_pool_alloc<::sycl::half> converted_w_f16(backend);
 
-    if (x->type == GGML_TYPE_F32) {
+    if (use_quant_gemm) {
+#define LAUNCH_DEQUANT_CONV1D_SYCL(weight_type, dst_t) \
+        launch_dequantize_conv1d_transposed_sycl<weight_type, dst_t>( \
+            q, w->data, dq_dst, C_in_group, kW, K, groups)
+#define DISPATCH_DEQUANT_CONV1D_SYCL(dst_t) \
+        switch (w->type) { \
+            case GGML_TYPE_Q4_0: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q4_0, dst_t); break; \
+            case GGML_TYPE_Q4_1: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q4_1, dst_t); break; \
+            case GGML_TYPE_Q5_0: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q5_0, dst_t); break; \
+            case GGML_TYPE_Q5_1: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q5_1, dst_t); break; \
+            case GGML_TYPE_Q8_0: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q8_0, dst_t); break; \
+            case GGML_TYPE_Q2_K: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q2_K, dst_t); break; \
+            case GGML_TYPE_Q3_K: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q3_K, dst_t); break; \
+            case GGML_TYPE_Q4_K: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q4_K, dst_t); break; \
+            case GGML_TYPE_Q5_K: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q5_K, dst_t); break; \
+            case GGML_TYPE_Q6_K: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_Q6_K, dst_t); break; \
+            case GGML_TYPE_IQ4_NL: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_IQ4_NL, dst_t); break; \
+            case GGML_TYPE_IQ4_XS: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_IQ4_XS, dst_t); break; \
+            case GGML_TYPE_MXFP4: LAUNCH_DEQUANT_CONV1D_SYCL(GGML_TYPE_MXFP4, dst_t); break; \
+            default: return false; \
+        }
+        if (x->type == GGML_TYPE_F32) {
+            if (!transposed_w_f32.alloc(w_len)) return false;
+            float* dq_dst = transposed_w_f32.get();
+            DISPATCH_DEQUANT_CONV1D_SYCL(float);
+            w_d_actual = dq_dst;
+        } else {
+            if (!transposed_w_f16.alloc(w_len)) return false;
+            ::sycl::half* dq_dst = transposed_w_f16.get();
+            DISPATCH_DEQUANT_CONV1D_SYCL(::sycl::half);
+            w_d_actual = dq_dst;
+        }
+#undef DISPATCH_DEQUANT_CONV1D_SYCL
+#undef LAUNCH_DEQUANT_CONV1D_SYCL
+    } else if (x->type == GGML_TYPE_F32) {
         if (!transposed_w_f32.alloc(w_len)) return false;
         if (w->type == GGML_TYPE_F16) {
             if (!converted_w_f32.alloc(w_len)) return false;
             cast_tensor_sycl<::sycl::half, float>(q, w_d, converted_w_f32.get(), w_len);
+            transpose_weights_sycl<float, float>(q, converted_w_f32.get(), transposed_w_f32.get(), C_in_group * kW, K, groups);
+        } else if (w->type == GGML_TYPE_BF16) {
+            if (!converted_w_f32.alloc(w_len)) return false;
+            cast_bf16_to_tensor_sycl<float>(q, w_d, converted_w_f32.get(), w_len);
             transpose_weights_sycl<float, float>(q, converted_w_f32.get(), transposed_w_f32.get(), C_in_group * kW, K, groups);
         } else {
             transpose_weights_sycl<float, float>(q, (const float*)w_d, transposed_w_f32.get(), C_in_group * kW, K, groups);
@@ -328,6 +400,10 @@ bool ggml_sycl_op_conv_1d(
         if (w->type == GGML_TYPE_F32) {
             if (!converted_w_f16.alloc(w_len)) return false;
             cast_tensor_sycl<float, ::sycl::half>(q, w_d, converted_w_f16.get(), w_len);
+            transpose_weights_sycl<::sycl::half, ::sycl::half>(q, converted_w_f16.get(), transposed_w_f16.get(), C_in_group * kW, K, groups);
+        } else if (w->type == GGML_TYPE_BF16) {
+            if (!converted_w_f16.alloc(w_len)) return false;
+            cast_bf16_to_tensor_sycl<::sycl::half>(q, w_d, converted_w_f16.get(), w_len);
             transpose_weights_sycl<::sycl::half, ::sycl::half>(q, converted_w_f16.get(), transposed_w_f16.get(), C_in_group * kW, K, groups);
         } else {
             transpose_weights_sycl<::sycl::half, ::sycl::half>(q, (const ::sycl::half*)w_d, transposed_w_f16.get(), C_in_group * kW, K, groups);

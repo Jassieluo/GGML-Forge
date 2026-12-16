@@ -119,13 +119,19 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
 
     if (w->type != GGML_TYPE_F32) {
         const bool quantized = ggml_is_quantized(w->type);
+        const bool avx2_microtile =
+            w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q8_0;
         const int64_t block_size = quantized ? ggml_blck_size(w->type) : 1;
         const size_t row_size = quantized ? ggml_row_size(w->type, C_in_group) : 0;
-        if (quantized &&
-            w->type != GGML_TYPE_Q4_0 && w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q8_0) {
+        const ggml_type_traits* traits = quantized ? ggml_get_type_traits(w->type) : nullptr;
+        if (!quantized && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) {
             return false;
         }
-        if (quantized && (block_size <= 0 || block_size > QK_K || row_size == 0)) {
+        if (quantized && !avx2_microtile && (!traits || !traits->to_float)) {
+            return false;
+        }
+        if (quantized && (block_size <= 0 || block_size > QK_K || row_size == 0 ||
+                          C_in_group % block_size != 0)) {
             return false;
         }
         std::vector<float> input_rows((size_t)batch * groups * L_in * C_in_group);
@@ -146,7 +152,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                 }
             }
         }
-        if (quantized) {
+        if (avx2_microtile) {
             constexpr int64_t time_tile = 8;
             const size_t quant_block_bytes = ggml_type_size(w->type);
             #pragma omp parallel for collapse(2) num_threads(omp_threads)
@@ -191,11 +197,9 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                 }
             }
         } else {
-            GGML_ASSERT(w->type == GGML_TYPE_F16);
-
             // Decode a bounded output-channel tile once, then reuse it for every
-            // output position. This avoids both an entire-layer F32 weight cache
-            // and repeatedly converting the same FP16 values in the inner loop.
+            // output position. Covers F16, BF16, and all non-AVX2 quantized types
+            // via ggml_type_traits::to_float without inflating layer memory.
             constexpr int64_t output_channel_tile = 32;
             const int64_t ow_start = (padding + stride - 1) / stride;
             const int64_t ow_end = std::max<int64_t>(ow_start, (L_in + padding - (kW - 1) * dilation) / stride);
@@ -213,10 +217,22 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                         for (int64_t kw = 0; kw < kW; ++kw) {
                             const int64_t oc = tile_begin + tile_oc;
                             float* decoded_row = decoded_weights.data() + (tile_oc * kW + kw) * C_in_group;
-                            for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
-                                const size_t offset = oc * w->nb[2] + local_ic * w->nb[1] + kw * w->nb[0];
-                                decoded_row[local_ic] = ggml_fp16_to_fp32(
-                                    *reinterpret_cast<const ggml_fp16_t*>(static_cast<const char*>(w->data) + offset));
+                            if (quantized) {
+                                const int64_t weight_row = oc * kW + kw;
+                                const char* row_data = static_cast<const char*>(w->data) + weight_row * row_size;
+                                traits->to_float(row_data, decoded_row, C_in_group);
+                            } else if (w->type == GGML_TYPE_BF16) {
+                                for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
+                                    const size_t offset = oc * w->nb[2] + local_ic * w->nb[1] + kw * w->nb[0];
+                                    decoded_row[local_ic] = ggml_bf16_to_fp32(
+                                        *reinterpret_cast<const ggml_bf16_t*>(static_cast<const char*>(w->data) + offset));
+                                }
+                            } else {
+                                for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
+                                    const size_t offset = oc * w->nb[2] + local_ic * w->nb[1] + kw * w->nb[0];
+                                    decoded_row[local_ic] = ggml_fp16_to_fp32(
+                                        *reinterpret_cast<const ggml_fp16_t*>(static_cast<const char*>(w->data) + offset));
+                                }
                             }
                         }
                     }

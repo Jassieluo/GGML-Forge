@@ -46,7 +46,27 @@ class ProviderCheckpointTest(unittest.TestCase):
             process.map_vits_key("cfm.estimator.transformer_blocks.3.attn.to_q.weight", "v3"),
             "estimator.transformer_blocks.3.attn.q_proj.weight",
         )
+        self.assertEqual(
+            process.map_vits_key("cfm.estimator.transformer_blocks.3.attn.to_q.weight", "v5dev"),
+            "estimator.transformer_blocks.3.attn.q_proj.weight",
+        )
+        self.assertEqual(
+            process.map_vits_key("cfm.estimator.d_embed.time_mlp.0.weight", "v4"),
+            "estimator.delta_embedding.first.weight",
+        )
+        self.assertIsNone(process.map_vits_key("cfm.estimator.d_embed.time_mlp.0.weight", "v5dev"))
+        self.assertIsNone(process.map_vits_key("cfm.estimator.d_embed.time_mlp.0.weight", "v5turbo"))
         self.assertIsNone(process.map_vits_key("linear_mel.weight", "v3"))
+
+    def test_v5_contracts_and_t2s_family(self):
+        self.assertEqual(process.t2s_family_for_version("v5dev"), 3)
+        self.assertEqual(process.t2s_family_for_version("v5turbo"), 3)
+        self.assertEqual(process.VITS_ARTIFACT_CONTRACTS["v5dev"]["api_version"], 5)
+        self.assertEqual(process.VITS_ARTIFACT_CONTRACTS["v5dev"]["default_steps"], 32)
+        self.assertAlmostEqual(process.VITS_ARTIFACT_CONTRACTS["v5dev"]["default_cfg_rate"], 1.30)
+        self.assertEqual(process.VITS_ARTIFACT_CONTRACTS["v5turbo"]["api_version"], 5)
+        self.assertEqual(process.VITS_ARTIFACT_CONTRACTS["v5turbo"]["default_steps"], 4)
+        self.assertAlmostEqual(process.VITS_ARTIFACT_CONTRACTS["v5turbo"]["default_cfg_rate"], 0.0)
 
     def test_loads_legacy_utils_hparams_without_source_repository(self):
         legacy_utils = types.ModuleType("utils")
@@ -147,6 +167,41 @@ class ProviderCheckpointTest(unittest.TestCase):
         self.assertIn("stage3.blocks.5.fusions.2.second", targets)
         self.assertIn("stage4.blocks.2.output", targets)
         self.assertIn("output_fusion.second", targets)
+
+    def test_g2p_en_names_map_to_canonical_module_paths(self):
+        self.assertEqual(process.map_g2p_en_key("enc_emb"), "enc_emb.weight")
+        self.assertEqual(process.map_g2p_en_key("enc_w_ih"), "enc_gru.ih.weight")
+        self.assertEqual(process.map_g2p_en_key("enc_b_hh"), "enc_gru.hh.bias")
+        self.assertEqual(process.map_g2p_en_key("dec_w_hh"), "dec_gru.hh.weight")
+        self.assertEqual(process.map_g2p_en_key("fc_b"), "fc.bias")
+        self.assertIsNone(process.map_g2p_en_key("unknown_key"))
+
+    def test_g2pw_mapping_and_lossless_sparse_descriptors(self):
+        import numpy as np
+        self.assertEqual(
+            process.map_g2pw_bert_key("bert.embeddings.word_embeddings.weight"),
+            "word_embeddings.weight",
+        )
+        self.assertEqual(
+            process.map_g2pw_bert_key("bert.encoder.layer.11.output.dense.weight"),
+            "encoder.layers.11.ffn.w2.weight",
+        )
+        self.assertIsNone(process.map_g2pw_bert_key("bert.encoder.layer.12.output.dense.weight"))
+
+        poly_clean = [("行", "ㄏㄤ2"), ("行", "ㄒㄧㄥ2"), ("重", "ㄔㄨㄥ2"), ("重", "ㄓㄨㄥ4")]
+        b2p = {"ㄏㄤ": "hang", "ㄒㄧㄥ": "xing", "ㄔㄨㄥ": "chong", "ㄓㄨㄥ": "zhong"}
+        desc_bias = np.zeros((1, 4), dtype=np.float32)
+        char_desc = np.ones((2, 4), dtype=np.float32) * 0.5
+        sec_desc = np.zeros((2 * 11, 4), dtype=np.float32)
+        sec_desc[0 * 11 + 3, 0] = 1.5
+        sparse = process.build_g2pw_sparse_descriptors(
+            poly_clean, b2p, desc_bias, char_desc, sec_desc, num_pos=11
+        )
+        self.assertEqual(sparse["polyphonic_chars"], ["行", "重"])
+        self.assertEqual(sparse["char_offsets"].tolist(), [0, 2, 4])
+        self.assertEqual(sparse["descriptor_weights"].shape, (4, 11))
+        expected = 1.0 / (1.0 + np.exp(-2.0))
+        self.assertAlmostEqual(float(sparse["descriptor_weights"][0, 3]), expected, places=5)
 
 
 if __name__ == "__main__":

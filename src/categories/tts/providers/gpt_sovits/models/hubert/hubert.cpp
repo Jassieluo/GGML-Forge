@@ -118,49 +118,35 @@ struct ggml_tensor* HubertRunner::forward(struct ggml_context* ctx_graph, const 
         return output_context.empty<float>("hubert.output", {768, 0});
     }
 
-    nn::Context execution_context(512 * 1024 * 1024, true);
-    struct ggml_context* ctx_hubert = execution_context.native_handle();
+    nn::Context execution_context(24 * 1024 * 1024, true);
+    execution_context.set_compute_policy(nn::ComputePolicy::for_backend(backend_));
 
-    // Create input audio tensor in ctx_hubert as 2D: [in_channels, seq_len] = [1, audio_len]
     struct ggml_tensor* input_audio_tensor = execution_context.input<float>(
         "hubert.audio", {1, audio_len}, nn::data::borrow(audio_data, static_cast<size_t>(audio_len)));
-    
+
     struct ggml_tensor* hidden_states = model_.forward(execution_context, input_audio_tensor, backend_);
     if (!hidden_states) {
         std::cerr << "[CNHuBERT] Positional convolution is unsupported by the selected backend.\n";
         return nullptr;
     }
     int seq_len = (int)hidden_states->ne[1];
-    
-    // Allocate all tensors in ctx_hubert on the backend
-    ggml_backend_buffer_t hubert_buffer = ggml_backend_alloc_ctx_tensors(ctx_hubert, backend_);
-    if (!hubert_buffer) {
-        std::cerr << "[CNHuBERT] Error: Failed to allocate GPU backend buffer for CNHuBERT context!\n";
+
+    struct ggml_cgraph* gf = execution_context.build(hidden_states, 32768);
+    try {
+        nn::Executor executor(backend_, workspace_);
+        executor.prepare(execution_context, gf);
+        executor.compute(execution_context, gf);
+    } catch (const std::exception& error) {
+        std::cerr << "[CNHuBERT] " << error.what() << "\n";
         return nullptr;
     }
 
-    execution_context.materialize();
-    
-    // Build and compute the graph on the backend
-    struct ggml_cgraph* gf = execution_context.build(hidden_states, 32768);
-    const enum ggml_status status = ggml_ops_ext::ops_backend_graph_compute(backend_, gf);
-    if (status != GGML_STATUS_SUCCESS) {
-        std::cerr << "[CNHuBERT] Graph execution failed with status " << status << "\n";
-        ggml_backend_buffer_free(hubert_buffer);
-        return nullptr;
-    }
-    
-    // Retrieve computed output features back to CPU
     int out_elements = 768 * seq_len;
     std::vector<float> host_out(out_elements);
     ggml_backend_tensor_get(hidden_states, host_out.data(), 0, out_elements * sizeof(float));
-    
-    // Clean up private context
-    ggml_backend_buffer_free(hubert_buffer);
 
     struct ggml_tensor* out_tensor = output_context.empty<float>("hubert.output", {768, seq_len});
     output_context.write(out_tensor, host_out.data(), host_out.size());
-    
     return out_tensor;
 }
 

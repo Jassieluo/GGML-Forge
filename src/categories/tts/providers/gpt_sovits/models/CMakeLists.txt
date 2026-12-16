@@ -1,5 +1,7 @@
 add_library(gpt_sovits_models STATIC
     bert/bert.cpp
+    g2p_en/g2p_en.cpp
+    g2pw/g2pw.cpp
     hubert/hubert.cpp
     speaker_encoder/eres2net_v2.cpp
     t2s/gpt_t2s.cpp

@@ -57,7 +57,8 @@ bool BertModel::load(const std::string& path, ggml_backend_t backend) {
         std::cerr << "[BERT] Invalid embedding shape or attention head count.\n";
         return false;
     }
-    const int head_dim = static_cast<int>(embedding_shape[0] / n_heads);
+    hidden_dim = static_cast<int>(embedding_shape[0]);
+    const int head_dim = hidden_dim / n_heads;
     for (auto& layer : encoder.layers) {
         layer.self_attn.n_heads = n_heads;
         layer.self_attn.head_dim = head_dim;
@@ -93,60 +94,45 @@ struct ggml_tensor* BertModel::forward(
 }
 
 struct ggml_tensor* BertRunner::forward(struct ggml_context* ctx_graph, const std::vector<int32_t>& input_ids) {
-    int seq_len = (int)input_ids.size();
+    const int seq_len = static_cast<int>(input_ids.size());
+    const int hidden_dim = model_.hidden_dim > 0 ? model_.hidden_dim : 1024;
     nn::Context output_context = nn::Context::borrow(ctx_graph);
     if (seq_len == 0) {
-        return output_context.empty<float>("bert.output", {1024, 0});
+        return output_context.empty<float>("bert.output", {hidden_dim, 0});
     }
 
-    nn::Context execution_context(128 * 1024 * 1024, true);
-    
+    nn::Context execution_context(32 * 1024 * 1024, true);
+    execution_context.set_compute_policy(nn::ComputePolicy::for_backend(backend_));
+
     // Inputs belong to this graph execution, not the shared model replica.
     std::vector<int32_t> position_ids(seq_len);
     for (int i = 0; i < seq_len; ++i) {
-        position_ids[i] = i + 2;
+        position_ids[i] = i;
     }
     std::vector<int32_t> token_type_ids(seq_len, 0);
     struct ggml_tensor* input_ids_tensor = execution_context.input<int32_t>("bert.input_ids", {seq_len}, nn::data::borrow(input_ids));
     struct ggml_tensor* position_ids_tensor = execution_context.input<int32_t>("bert.position_ids", {seq_len}, nn::data::borrow(position_ids));
     struct ggml_tensor* token_type_ids_tensor = execution_context.input<int32_t>("bert.token_type_ids", {seq_len}, nn::data::borrow(token_type_ids));
-    
+
     struct ggml_tensor* x = model_.forward(
         execution_context, input_ids_tensor, position_ids_tensor, token_type_ids_tensor, backend_);
-    
+
     struct ggml_cgraph* gf = execution_context.build(x);
- 
-    // Create and use the graph allocator (ggml_gallocr) for memory planning and alignment
-    bool is_local_galloc = false;
-    ggml_gallocr_t galloc = allocator_;
-    if (!galloc) {
-        galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        is_local_galloc = true;
-        if (!galloc) {
-            std::cerr << "[BERT] Error: Failed to create graph allocator (gallocr)!\n";
-            return nullptr;
-        }
-    }
-    if (!ggml_gallocr_alloc_graph(galloc, gf)) {
-        std::cerr << "[BERT] Error: Failed to allocate graph using gallocr!\n";
-        if (is_local_galloc) {
-            ggml_gallocr_free(galloc);
-        }
+
+    try {
+        nn::Executor executor(backend_, workspace_);
+        executor.prepare(execution_context, gf);
+        executor.compute(execution_context, gf);
+    } catch (const std::exception& error) {
+        std::cerr << "[BERT] Error: " << error.what() << "\n";
         return nullptr;
     }
 
-    execution_context.materialize();
-    
-    ggml_ops_ext::ops_backend_graph_compute(backend_, gf);
-    
     // Retrieve computed output features back to CPU
-    int out_elements = 1024 * seq_len;
-    std::vector<float> host_out(out_elements);
-    ggml_backend_tensor_get(x, host_out.data(), 0, out_elements * sizeof(float));
-    if (is_local_galloc) {
-        ggml_gallocr_free(galloc);
-    }
-    struct ggml_tensor* out_tensor = output_context.empty<float>("bert.output", {1024, seq_len});
+    const int64_t out_elements = static_cast<int64_t>(hidden_dim) * seq_len;
+    std::vector<float> host_out(static_cast<size_t>(out_elements));
+    ggml_backend_tensor_get(x, host_out.data(), 0, host_out.size() * sizeof(float));
+    struct ggml_tensor* out_tensor = output_context.empty<float>("bert.output", {hidden_dim, seq_len});
     output_context.write(out_tensor, host_out.data(), host_out.size());
     return out_tensor;
 }

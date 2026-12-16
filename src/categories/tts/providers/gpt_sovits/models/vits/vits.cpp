@@ -78,14 +78,18 @@ static ModelProfile structural_profile(const std::string& version) {
     ModelProfile profile;
     profile.exact_version = canonical_model_version(version);
     profile.vits_version = coarse_version_from_string(version);
+    const bool is_v5 = (profile.exact_version == "v5dev" || profile.exact_version == "v5turbo");
     profile.is_classic = profile.vits_version > 0 && profile.vits_version < 3;
-    profile.uses_cfm = version == "v3" || version == "v4";
-    profile.requires_sv_emb = version == "v2Pro" || version == "v2ProPlus";
-    profile.vocoder_architecture = version == "v3" ? "bigvgan-v2" :
-                                   version == "v4" ? "hifigan" : "sovits";
-    profile.upsample_rates = version == "v3" ? std::vector<int>{4, 4, 2, 2, 2, 2} :
-                             version == "v4" ? std::vector<int>{10, 6, 2, 2, 2} :
-                                               std::vector<int>{10, 8, 2, 2, 2};
+    profile.uses_cfm = (profile.exact_version == "v3" || profile.exact_version == "v4" || is_v5);
+    profile.requires_sv_emb = profile.exact_version == "v2Pro" || profile.exact_version == "v2ProPlus";
+    profile.uses_step_embedding = !is_v5;
+    profile.default_cfg_rate = (profile.exact_version == "v5dev") ? 1.30f : 0.0f;
+    profile.noise_temperature = is_v5 ? 0.875f : 1.0f;
+    profile.vocoder_architecture = profile.exact_version == "v3" ? "bigvgan-v2" :
+                                   (profile.exact_version == "v4" || is_v5) ? "hifigan" : "sovits";
+    profile.upsample_rates = profile.exact_version == "v3" ? std::vector<int>{4, 4, 2, 2, 2, 2} :
+                             (profile.exact_version == "v4" || is_v5) ? std::vector<int>{10, 6, 2, 2, 2} :
+                                                                        std::vector<int>{10, 8, 2, 2, 2};
     return profile;
 }
 
@@ -155,7 +159,16 @@ bool VITSModel::read_metadata(const struct gguf_context* ctx_gguf, const std::st
 
     metadata.uses_cfm = implementation == "cfm";
     metadata.is_classic = implementation == "classic";
-    const bool valid = metadata.vits_version >= 1 && metadata.vits_version <= 4 &&
+    const bool is_v5 = metadata.exact_version == "v5dev" || metadata.exact_version == "v5turbo";
+    metadata.uses_step_embedding = !is_v5;
+    metadata.noise_temperature = is_v5 ? 0.875f : 1.0f;
+    float cfg_rate_meta = (metadata.exact_version == "v5dev") ? 1.30f : 0.0f;
+    if (read_f32("tts.inference.default_cfg_rate", cfg_rate_meta)) {
+        metadata.default_cfg_rate = std::max(0.0f, cfg_rate_meta);
+    } else {
+        metadata.default_cfg_rate = (metadata.exact_version == "v5dev") ? 1.30f : 0.0f;
+    }
+    const bool valid = metadata.vits_version >= 1 && metadata.vits_version <= 5 &&
         (metadata.symbol_version == 1 || metadata.symbol_version == 2) &&
         metadata.expected_t2s_family >= 1 && metadata.expected_t2s_family <= 3 &&
         metadata.semantic_frame_stride > 0 && metadata.output_sampling_rate > 0 &&
@@ -398,7 +411,10 @@ std::unique_ptr<VITSModel> VITSModel::create(const std::string& path) {
     }
 
     if (version == "v3" || version == "v4") {
-        return std::make_unique<VITSModelCFM>();
+        return std::make_unique<VITSModelCFM>(true);
+    }
+    if (version == "v5dev" || version == "v5turbo") {
+        return std::make_unique<VITSModelCFM>(false);
     }
     return std::make_unique<VITSModelClassic>();
 }
@@ -406,8 +422,9 @@ std::unique_ptr<VITSModel> VITSModel::create(const std::string& path) {
 std::unique_ptr<VITSModel> VITSModel::create_for_version(const std::string& version) {
     const std::string canonical = canonical_model_version(version);
     if (canonical.empty()) return nullptr;
-    std::unique_ptr<VITSModel> model = canonical == "v3" || canonical == "v4"
-        ? std::unique_ptr<VITSModel>(std::make_unique<VITSModelCFM>())
+    const bool is_v5 = (canonical == "v5dev" || canonical == "v5turbo");
+    std::unique_ptr<VITSModel> model = (canonical == "v3" || canonical == "v4" || is_v5)
+        ? std::unique_ptr<VITSModel>(std::make_unique<VITSModelCFM>(!is_v5))
         : std::unique_ptr<VITSModel>(std::make_unique<VITSModelClassic>());
     model->profile = structural_profile(canonical);
     return model->configure_modules() ? std::move(model) : nullptr;

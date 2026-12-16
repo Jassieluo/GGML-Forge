@@ -40,29 +40,32 @@ __global__ void alias_free_activation_kernel(
 
   for (int64_t local = lane; local < kLocalSamples; local += blockDim.x) {
     const int64_t upsample_index = upsample_start + local;
+    const int64_t clamped_upsample =
+        upsample_index < 0
+            ? 0
+            : (upsample_index >= 2 * length ? 2 * length - 1 : upsample_index);
     float value = 0.0f;
-    if (upsample_index >= 0 && upsample_index < 2 * length) {
-      for (int64_t kernel = 0; kernel < kFilterSize; ++kernel) {
-        const int64_t numerator = upsample_index + kPadding - kernel;
-        if (numerator < 0 || (numerator & 1) != 0) {
-          continue;
-        }
-        const int64_t input_index = numerator / 2;
-        if (input_index >= length) {
-          continue;
-        }
-        const int64_t input_offset =
-            i3 * x_nb3 + i2 * x_nb2 + channel * x_nb1 + input_index * x_nb0;
-        const int64_t filter_offset = channel * up_nb2 + kernel * up_nb0;
-        value += load_float(x_data, x_type, input_offset) *
-                 load_float(up_data, up_type, filter_offset);
+    for (int64_t kernel = 0; kernel < kFilterSize; ++kernel) {
+      const int64_t numerator = clamped_upsample + kPadding - kernel;
+      if ((numerator & 1) != 0) {
+        continue;
       }
-      value *= 2.0f;
-      const float sine = sinf(value * a);
-      // Same near-zero beta convention as the snake kernels: identity.
-      if (fabsf(b) >= 1e-6f) {
-        value += sine * sine / b;
-      }
+      const int64_t raw_input_index = numerator >> 1;
+      const int64_t input_index =
+          raw_input_index < 0
+              ? 0
+              : (raw_input_index >= length ? length - 1 : raw_input_index);
+      const int64_t input_offset =
+          i3 * x_nb3 + i2 * x_nb2 + channel * x_nb1 + input_index * x_nb0;
+      const int64_t filter_offset = channel * up_nb2 + kernel * up_nb0;
+      value += load_float(x_data, x_type, input_offset) *
+               load_float(up_data, up_type, filter_offset);
+    }
+    value *= 2.0f;
+    const float sine = sinf(value * a);
+    // Same near-zero beta convention as the snake kernels: identity.
+    if (fabsf(b) >= 1e-9f) {
+      value += sine * sine / (b + 1e-9f);
     }
     activated[local] = value;
   }

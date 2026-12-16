@@ -1,9 +1,12 @@
 #pragma once
 
 #include "server_config.h"
+#include "speech_voices.h"
 
 #include <cstdint>
 #include <functional>
+#include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -98,7 +101,12 @@ public:
         const SpeechReference* reference,
         std::vector<float>& audio,
         int32_t& sample_rate,
-        std::string& error);
+        std::string& error,
+        const std::string& voice = "",
+        int* status = nullptr,
+        float max_output_seconds = 0);
+    std::vector<std::string> speech_voices() const;
+    bool prepare_speech_voice(const std::string& voice, std::string& error, int& status);
 #endif
 
 #if FORGE_SERVER_HAS_VISUAL
@@ -135,6 +143,17 @@ private:
     tts_runtime_ptr tts_runtime_ = nullptr;
     tts_model_ptr tts_model_ = nullptr;
     mutable std::mutex tts_mutex_;
+    std::map<std::string, SpeechVoice> speech_voices_;
+    struct CachedVoice {
+        std::shared_ptr<tts_session> session;
+        uint64_t used = 0;
+    };
+    std::map<std::string, CachedVoice> cached_voices_;
+    size_t voice_cache_limit_ = 8;
+    uint32_t speech_pending_limit_ = 4;
+    std::atomic<uint32_t> speech_pending_{0};
+    uint64_t voice_clock_ = 0;
+    std::shared_ptr<tts_session> get_speech_voice_locked(const std::string& voice, std::string& error, int* status);
 #endif
 #if FORGE_SERVER_HAS_VISUAL
     visual_runtime_ptr visual_runtime_ = nullptr;

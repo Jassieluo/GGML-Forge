@@ -3,27 +3,36 @@
 import os
 from pathlib import Path
 import subprocess
-from typing import Iterable
+from typing import Iterable, Optional
 
 from .model_schema import ModelSchema
 
 
-def _find_schema_tool() -> Path:
-    configured = os.environ.get("NN_MODEL_SCHEMA_TOOL")
+def _find_binary(env_var: str, base_name: str) -> Optional[Path]:
+    configured = os.environ.get(env_var)
     if configured:
         path = Path(configured)
         if path.is_file():
             return path
-        raise FileNotFoundError(f"NN_MODEL_SCHEMA_TOOL does not exist: {path}")
+        raise FileNotFoundError(f"{env_var} does not exist: {path}")
 
     root = Path(__file__).resolve().parents[3]
-    executable = "nn-model-schema.exe" if os.name == "nt" else "nn-model-schema"
+    executable = f"{base_name}.exe" if os.name == "nt" else base_name
     preferred = root / "build-x64-windows-cuda-sycl-cpu-dl-release-f16" / "bin" / executable
     if preferred.is_file():
         return preferred
     candidates = sorted(root.glob(f"build-*/bin/{executable}"))
-    if candidates:
-        return candidates[0]
+    return candidates[0] if candidates else None
+
+
+def find_quantize_tool() -> Optional[Path]:
+    return _find_binary("FORGE_QUANTIZE_TOOL", "forge-quantize")
+
+
+def _find_schema_tool() -> Path:
+    found = _find_binary("NN_MODEL_SCHEMA_TOOL", "nn-model-schema")
+    if found is not None:
+        return found
     raise FileNotFoundError(
         "nn-model-schema is not built; build the nn-model-schema CMake target first"
     )

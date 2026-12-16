@@ -1,5 +1,6 @@
 #include "providers/gpt_sovits/models/vits/cfm_modules.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -31,6 +32,7 @@ ggml_tensor* TimestepEmbedding::forward(
 ConvNeXtV2Block::ConvNeXtV2Block() {
     depthwise.groups = 512;
     depthwise.padding = 3;
+    norm.eps = 1e-6f;
 }
 
 ggml_tensor* ConvNeXtV2Block::forward(
@@ -49,7 +51,7 @@ ggml_tensor* ConvNeXtV2Block::forward(
     value = ggml_cont(ctx, ggml_transpose(ctx, value));
     value = norm.forward(context, value, backend);
     value = pointwise_in.forward(context, value);
-    value = ggml_gelu(ctx, value);
+    value = ggml_gelu_erf(ctx, value);
 
     ggml_tensor* squared = ggml_sqr(ctx, value);
     ggml_tensor* sums = ggml_sum_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, squared)));
@@ -110,18 +112,24 @@ ggml_tensor* AdaLNFinal::forward(
         ggml_repeat(ctx, shift, normalized));
 }
 
-FlowMatchingEstimator::FlowMatchingEstimator() {
+FlowMatchingEstimator::FlowMatchingEstimator(bool use_step_embedding)
+    : use_step_embedding_(use_step_embedding) {
+    if (use_step_embedding_) {
+        delta_embedding = &submodule<TimestepEmbedding>("delta_embedding");
+    }
     for (int i = 0; i < 4; ++i) text_blocks.emplace_back();
     for (int i = 0; i < 22; ++i) {
         nn::DiTBlock& block = transformer_blocks.emplace_back();
         block.attn.n_heads = 16;
         block.attn.head_dim = 64;
+        block.ff_norm_eps = 1e-6f;
     }
 }
 
 ggml_tensor* FlowMatchingEstimator::embed_delta(
     nn::Context& context, float value, ggml_backend_t backend) {
-    return delta_embedding.forward(context, value, 256, backend);
+    if (!has_step_embedding()) return nullptr;
+    return delta_embedding->forward(context, value, 256, backend);
 }
 
 ggml_tensor* FlowMatchingEstimator::embed_time(
@@ -144,6 +152,48 @@ ggml_tensor* FlowMatchingEstimator::encode_text(
     return encoded;
 }
 
+ggml_tensor* FlowMatchingEstimator::trunk(
+    nn::Context& context,
+    ggml_tensor* state,
+    ggml_tensor* prompt,
+    ggml_tensor* text,
+    ggml_backend_t backend
+) {
+    ggml_context* ctx = context.native_handle();
+    ggml_tensor* input = ggml_concat(ctx, ggml_concat(ctx, state, prompt, 0), text, 0);
+    ggml_tensor* hidden = input_projection.forward(context, input);
+    return ggml_add(ctx, hidden, position_convolution.forward(context, hidden, backend));
+}
+
+ggml_tensor* FlowMatchingEstimator::run_blocks(
+    nn::Context& context,
+    ggml_tensor* hidden,
+    ggml_tensor* condition,
+    ggml_tensor* positions,
+    int start_block,
+    int end_block,
+    ggml_backend_t backend
+) {
+    const int n_blocks = static_cast<int>(transformer_blocks.size());
+    const int begin = std::max(0, start_block);
+    const int end = std::min(n_blocks, end_block);
+    for (int i = begin; i < end; ++i) {
+        hidden = transformer_blocks[static_cast<size_t>(i)].forward(
+            context, hidden, condition, nullptr, backend, positions);
+    }
+    return hidden;
+}
+
+ggml_tensor* FlowMatchingEstimator::head(
+    nn::Context& context,
+    ggml_tensor* hidden,
+    ggml_tensor* condition,
+    ggml_backend_t backend
+) {
+    hidden = final_norm.forward(context, hidden, condition, 1024, backend);
+    return output_projection.forward(context, hidden);
+}
+
 ggml_tensor* FlowMatchingEstimator::velocity(
     nn::Context& context,
     ggml_tensor* state,
@@ -153,15 +203,10 @@ ggml_tensor* FlowMatchingEstimator::velocity(
     ggml_tensor* positions,
     ggml_backend_t backend
 ) {
-    ggml_context* ctx = context.native_handle();
-    ggml_tensor* input = ggml_concat(ctx, ggml_concat(ctx, state, prompt, 0), text, 0);
-    ggml_tensor* hidden = input_projection.forward(context, input);
-    hidden = ggml_add(ctx, hidden, position_convolution.forward(context, hidden, backend));
-    for (nn::DiTBlock& block : transformer_blocks) {
-        hidden = block.forward(context, hidden, condition, nullptr, backend, positions);
-    }
-    hidden = final_norm.forward(context, hidden, condition, 1024, backend);
-    return output_projection.forward(context, hidden);
+    ggml_tensor* hidden = trunk(context, state, prompt, text, backend);
+    hidden = run_blocks(
+        context, hidden, condition, positions, 0, num_blocks(), backend);
+    return head(context, hidden, condition, backend);
 }
 
 } // namespace gpt_sovits::vits

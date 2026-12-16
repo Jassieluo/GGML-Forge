@@ -4,10 +4,12 @@
   "provider": "gpt-sovits",
   "models": {
     "dict": "../resources/dictionaries",
-    "bert": "../weights/bert/bert_q4_0.gguf",
-    "hubert": "../weights/cnhubert/cnhubert_q4_0.gguf",
-    "t2s": "../weights/t2s/t2s_v1_q4_0.gguf",
-    "vits": "../weights/vits/vits_v1_q4_0.gguf"
+    "bert": "../weights/bert/bert_q4_k_m.gguf",
+    "hubert": "../weights/cnhubert/cnhubert_q4_k_m.gguf",
+    "t2s": "../weights/t2s/t2s_v1_q4_k_m.gguf",
+    "vits": "../weights/vits/vits_v1_q4_k_m.gguf",
+    "g2p_en": "../weights/g2p_en/g2p_en_f16.gguf",
+    "g2pw": "../weights/g2pw/g2pw_q4_0.gguf"
   },
   "adapters": []
 }

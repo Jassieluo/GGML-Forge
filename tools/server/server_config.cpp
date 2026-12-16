@@ -14,13 +14,17 @@ void print_usage(std::ostream& output, const char* executable) {
         << "  --api-key <key>           Optional Bearer/x-api-key authentication\n"
         << "  --device <name>           auto, cpu, CUDA0, or another backend device\n"
         << "  --threads <count>         CPU worker count\n"
-        << "  --max-concurrency <count> TTS runtime execution lanes\n"
+        << "  --max-concurrency <count> Compatibility option; HTTP TTS remains serial\n"
         << "  --llm-context <tokens>    LLM context size (default: 4096)\n"
         << "  --llm-gpu-layers <count>  LLM layers offloaded to GPU (-1 means all)\n"
         << "  --llm-model <gguf>        LLM model\n"
         << "  --llm-mmproj <gguf>       Optional multimodal projector\n"
         << "  --asr-model <bin>         ASR model\n"
         << "  --tts-model <json>        TTS model composition\n"
+        << "  --tts-voices <directory>  Voice catalog; repeat for separate workspace roots\n"
+        << "  --tts-voice-cache <count> Resident reference sessions (default: 8)\n"
+        << "  --tts-max-pending <count> Running + waiting TTS requests (default: 4)\n"
+        << "  --tts-reference-on-demand Load reference encoders only on cache miss\n"
         << "  --visual-model <path>     Visual generation model\n";
 }
 
@@ -66,6 +70,16 @@ bool parse_server_config(int argc, char** argv, ServerConfig& config, std::strin
         } else if (option == "--max-concurrency") {
             const char* next = value();
             if (!next || !parse_uint(next, config.max_concurrency)) { error = "invalid --max-concurrency"; return false; }
+        } else if (option == "--tts-voice-cache" || option == "--tts-max-pending") {
+            const char* next = value();
+            uint32_t& count = option == "--tts-voice-cache" ? config.tts_voice_cache : config.tts_max_pending;
+            if (!next || !parse_uint(next, count)) { error = "invalid " + option; return false; }
+        } else if (option == "--tts-reference-on-demand") {
+            config.tts_reference_on_demand = true;
+        } else if (option == "--tts-voices") {
+            const char* next = value();
+            if (!next || !next[0]) { error = "--tts-voices requires a directory"; return false; }
+            config.tts_voices.emplace_back(next);
         } else if (option == "--llm-context") {
             const char* next = value();
             if (!next || !parse_uint(next, config.llm_context)) { error = "invalid --llm-context"; return false; }
@@ -94,6 +108,9 @@ bool parse_server_config(int argc, char** argv, ServerConfig& config, std::strin
             error = "unknown option: " + option;
             return false;
         }
+    }
+    if (!config.tts_voices.empty() && config.tts_model.empty()) {
+        error = "--tts-voices requires --tts-model"; return false;
     }
     if (config.llm_model.empty() && config.asr_model.empty() &&
         config.tts_model.empty() && config.visual_model.empty()) {

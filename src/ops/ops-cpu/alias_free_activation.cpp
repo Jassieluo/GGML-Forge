@@ -56,19 +56,22 @@ void execute(const ggml_tensor *x, const ggml_tensor *up,
       const int64_t upsample_start = 2 * output_start - kPadding;
       for (int64_t local = 0; local < kLocalSamples; ++local) {
         const int64_t upsample_index = upsample_start + local;
-        if (upsample_index < 0 || upsample_index >= 2 * length) {
-          continue;
-        }
+        const int64_t clamped_upsample =
+            upsample_index < 0
+                ? 0
+                : (upsample_index >= 2 * length ? 2 * length - 1
+                                                : upsample_index);
         float value = 0.0f;
         for (int64_t kernel = 0; kernel < kFilterSize; ++kernel) {
-          const int64_t numerator = upsample_index + kPadding - kernel;
-          if (numerator < 0 || (numerator & 1) != 0) {
+          const int64_t numerator = clamped_upsample + kPadding - kernel;
+          if ((numerator & 1) != 0) {
             continue;
           }
-          const int64_t input_index = numerator / 2;
-          if (input_index >= length) {
-            continue;
-          }
+          const int64_t raw_input_index = numerator >> 1;
+          const int64_t input_index =
+              raw_input_index < 0
+                  ? 0
+                  : (raw_input_index >= length ? length - 1 : raw_input_index);
           const int64_t input_offset = i3 * x->nb[3] + i2 * x->nb[2] +
                                        channel * x->nb[1] +
                                        input_index * x->nb[0];
@@ -77,7 +80,9 @@ void execute(const ggml_tensor *x, const ggml_tensor *up,
         value *= 2.0f;
         const float sine = std::sin(value * a);
         // Same near-zero beta convention as the snake kernels: identity.
-        activated[local] = std::fabs(b) < 1e-6f ? value : value + sine * sine / b;
+        activated[local] = std::fabs(b) < 1e-9f
+                               ? value
+                               : value + sine * sine / (b + 1e-9f);
       }
 
       const int64_t tile_outputs =

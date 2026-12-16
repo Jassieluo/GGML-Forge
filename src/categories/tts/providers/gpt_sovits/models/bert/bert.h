@@ -11,12 +11,13 @@ namespace gpt_sovits {
 // RoBERTa BERT Graph Builder
 struct BertModel : public nn::Module<BertModel> {
     nn::TransformerEncoder& encoder = submodule<nn::TransformerEncoder>(
-        "encoder", 22, 16, 64, nn::ActivationType::GELU, 1e-12f, false);
+        "encoder", 22, 16, 64, nn::ActivationType::GELU_ERF, 1e-12f, false);
     nn::Embedding& word_embeddings = submodule<nn::Embedding>("word_embeddings");
     nn::Embedding& position_embeddings = submodule<nn::Embedding>("position_embeddings");
     nn::Embedding& token_type_embeddings = submodule<nn::Embedding>("token_type_embeddings");
     nn::LayerNorm& embeddings_ln = submodule<nn::LayerNorm>("embeddings_ln");
     int n_heads = 0;
+    int hidden_dim = 0;
 
     BertModel() { embeddings_ln.eps = 1e-12f; }
 
@@ -32,14 +33,14 @@ struct BertModel : public nn::Module<BertModel> {
 
 class BertRunner {
 public:
-    BertRunner(BertModel& model, ggml_backend_t backend, ggml_gallocr_t allocator = nullptr)
-        : model_(model), backend_(backend), allocator_(allocator) {}
+    BertRunner(BertModel& model, ggml_backend_t backend, nn::Workspace* workspace = nullptr)
+        : model_(model), backend_(backend), workspace_(workspace) {}
     ggml_tensor* forward(ggml_context* output_context, const std::vector<int32_t>& input_ids);
 
 private:
     BertModel& model_;
     ggml_backend_t backend_ = nullptr;
-    ggml_gallocr_t allocator_ = nullptr;
+    nn::Workspace* workspace_ = nullptr;
 };
 
 } // namespace gpt_sovits

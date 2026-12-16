@@ -1,0 +1,21 @@
+{
+  "name": "GPT-SoVITS BERT Q4 quality policy",
+  "rules": [
+    {
+      "role": ["embedding_weight"],
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "name": "^encoder\\.layers\\.(0|20|21)\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "\\.self_attn\\.(v_proj|out_proj)\\.weight$",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "role": ["linear_weight"],
+      "types": ["Q4_K", "IQ4_NL", "Q8_0", "F16"]
+    }
+  ]
+}

@@ -73,6 +73,26 @@ if (GGML_SYCL AND GGML_SYCL_DEVICE_ARCH AND TARGET ggml-sycl)
         "-fsycl-device-code-split=${FORGE_SYCL_DEVICE_CODE_SPLIT}")
 endif()
 
+# CUDA 13 places runtime DLLs in bin/x64; older toolkits use bin. Keep the
+# selected toolkit's versioned BLAS/runtime DLLs beside dynamic backends.
+if (GGML_CUDA AND WIN32)
+    get_filename_component(FORGE_CUDA_BIN_DIR "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+    file(GLOB FORGE_CUDA_RUNTIME_DLLS
+        "${FORGE_CUDA_BIN_DIR}/cublas64_*.dll"
+        "${FORGE_CUDA_BIN_DIR}/cublasLt64_*.dll"
+        "${FORGE_CUDA_BIN_DIR}/cudart64_*.dll"
+        "${FORGE_CUDA_BIN_DIR}/x64/cublas64_*.dll"
+        "${FORGE_CUDA_BIN_DIR}/x64/cublasLt64_*.dll"
+        "${FORGE_CUDA_BIN_DIR}/x64/cudart64_*.dll")
+    file(MAKE_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    foreach(dll_path IN LISTS FORGE_CUDA_RUNTIME_DLLS)
+        get_filename_component(dll_name "${dll_path}" NAME)
+        if (NOT EXISTS "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${dll_name}")
+            file(COPY "${dll_path}" DESTINATION "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+        endif()
+    endforeach()
+endif()
+
 # ggml-sycl.dll links against the Intel oneAPI runtime. Copy those DLLs next
 # to the binaries so SYCL devices are available without an oneAPI shell
 # (missing files are skipped; ze_loader.dll ships with the GPU driver).
@@ -88,9 +108,13 @@ if (GGML_SYCL AND WIN32 AND DEFINED ENV{ONEAPI_ROOT})
         "compiler/latest/bin/ur_adapter_opencl.dll"
         "compiler/latest/bin/svml_dispmd.dll"
         "compiler/latest/bin/libmmd.dll"
+        "compiler/latest/bin/libiomp5md.dll"
         "mkl/latest/bin/mkl_sycl_blas.5.dll"
         "mkl/latest/bin/mkl_core.2.dll"
         "mkl/latest/bin/mkl_tbb_thread.2.dll"
+        "mkl/latest/bin/mkl_intel_thread.2.dll"
+        "mkl/latest/bin/mkl_avx2.2.dll"
+        "mkl/latest/bin/mkl_def.2.dll"
         "dnnl/latest/bin/dnnl.dll"
         "tbb/latest/bin/tbb12.dll"
     )
@@ -110,6 +134,7 @@ endif()
 
 add_subdirectory(src)
 add_subdirectory(tools/model_schema)
+add_subdirectory(tools/quantize)
 
 if (INFERENCE_BUILD_UI)
     add_subdirectory(ui)

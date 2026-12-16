@@ -10,6 +10,7 @@ Supported Model Types:
   - bert: Chinese RoBERTa WWM Ext Large Text Encoder
   - hubert: Chinese HuBERT Speech Feature Extractor
   - speaker_encoder: ERes2NetV2 V2Pro Speaker Encoder
+  - g2pw: Chinese G2PW Polyphonic Disambiguation BERT Model
 
 Quantization Rules:
   - Schema-compatible artifacts support F16, Q4_0/Q4_1, Q5_0/Q5_1,
@@ -19,8 +20,10 @@ Quantization Rules:
 """
 
 import argparse
+import json
 import os
 import re
+import struct
 import sys
 import types
 from pathlib import Path
@@ -57,7 +60,7 @@ from conversion.common.quantization import QuantizationPolicy, SUPPORTED_TARGETS
 from conversion.common.validation import ArtifactContract, validate_artifact
 
 VITS_ARTIFACT_CONTRACTS = {
-    "v1": dict(api_version=1, symbol_version=1, family=1, semantic_stride=1,
+    "v1": dict(api_version=1, symbol_version=1, family=1, semantic_stride=2,
                implementation="classic", vocoder="sovits", requires_sv=False, output_sr=32000,
                reference_sr=32000, prompt_sr=0, filter_length=2048, hop_length=640,
                window_length=2048, mel_channels=0, default_steps=0,
@@ -85,8 +88,18 @@ VITS_ARTIFACT_CONTRACTS = {
     "v4": dict(api_version=4, symbol_version=2, family=3, semantic_stride=2,
                implementation="cfm", vocoder="hifigan", requires_sv=False, output_sr=48000,
                reference_sr=32000, prompt_sr=32000, filter_length=1280, hop_length=320,
-               window_length=1280, mel_channels=100, default_steps=8,
+               window_length=1280, mel_channels=100, default_steps=8, default_cfg_rate=0.0,
                feature_rate_scale=2.0, max_prompt_frames=500, upsample_rates=[10, 6, 2, 2, 2]),
+    "v5dev": dict(api_version=5, symbol_version=2, family=3, semantic_stride=2,
+                  implementation="cfm", vocoder="hifigan", requires_sv=False, output_sr=48000,
+                  reference_sr=32000, prompt_sr=32000, filter_length=1280, hop_length=320,
+                  window_length=1280, mel_channels=100, default_steps=32, default_cfg_rate=1.30,
+                  feature_rate_scale=2.0, max_prompt_frames=500, upsample_rates=[10, 6, 2, 2, 2]),
+    "v5turbo": dict(api_version=5, symbol_version=2, family=3, semantic_stride=2,
+                    implementation="cfm", vocoder="hifigan", requires_sv=False, output_sr=48000,
+                    reference_sr=32000, prompt_sr=32000, filter_length=1280, hop_length=320,
+                    window_length=1280, mel_channels=100, default_steps=4, default_cfg_rate=0.0,
+                    feature_rate_scale=2.0, max_prompt_frames=500, upsample_rates=[10, 6, 2, 2, 2]),
 }
 
 
@@ -108,6 +121,8 @@ def write_vits_artifact_contract(writer: Any, version: str) -> None:
     writer.add_uint32("tts.audio.window_length", contract["window_length"])
     writer.add_uint32("tts.audio.mel_channels", contract["mel_channels"])
     writer.add_uint32("tts.inference.default_steps", contract["default_steps"])
+    if "default_cfg_rate" in contract:
+        writer.add_float32("tts.inference.default_cfg_rate", contract["default_cfg_rate"])
     writer.add_float32("tts.acoustic.feature_rate_scale", contract["feature_rate_scale"])
     writer.add_uint32("tts.acoustic.max_prompt_frames", contract["max_prompt_frames"])
     writer.add_array("tts.vocoder.upsample_rates", contract["upsample_rates"])
@@ -132,7 +147,7 @@ def validate_vits_gguf(path: str, version: str) -> None:
         "generator.pre.weight",
         "generator.post.weight",
     }
-    if version in ("v3", "v4"):
+    if version in ("v3", "v4", "v5dev", "v5turbo"):
         required_tensors.add("estimator.input_projection.weight")
     validate_artifact(path, ArtifactContract.create(required_metadata, required_tensors))
     print(f"  Artifact contract validated: {path}")
@@ -264,6 +279,11 @@ def tensor_to_fp32(t: torch.Tensor) -> np.ndarray:
     if t.dtype != torch.float32:
         t = t.float()
     return t.contiguous().numpy()
+
+
+def weight_array(t: torch.Tensor, target_type: str) -> np.ndarray:
+    """Preserve FP32 source weights whenever forge-quantize will quantize them."""
+    return tensor_to_fp16(t) if target_type.upper() == "F16" else tensor_to_fp32(t)
 
 
 def fold_weight_norm_parameters(state_dict: Dict[str, torch.Tensor]) -> int:
@@ -537,6 +557,279 @@ def map_t2s_key(pt_key: str) -> Optional[str]:
     return None
 
 
+def map_g2p_en_key(npz_key: str) -> Optional[str]:
+    """Map g2p_en checkpoint20.npz array names to the inference Module tree."""
+    mapping = {
+        "enc_emb": "enc_emb.weight",
+        "enc_w_ih": "enc_gru.ih.weight",
+        "enc_b_ih": "enc_gru.ih.bias",
+        "enc_w_hh": "enc_gru.hh.weight",
+        "enc_b_hh": "enc_gru.hh.bias",
+        "dec_emb": "dec_emb.weight",
+        "dec_w_ih": "dec_gru.ih.weight",
+        "dec_b_ih": "dec_gru.ih.bias",
+        "dec_w_hh": "dec_gru.hh.weight",
+        "dec_b_hh": "dec_gru.hh.bias",
+        "fc_w": "fc.weight",
+        "fc_b": "fc.bias",
+    }
+    return mapping.get(npz_key)
+
+
+def map_g2pw_bert_key(pt_key: str) -> Optional[str]:
+    """Map G2PW BertModel state_dict names to the canonical C++ Module tree."""
+    embeddings = {
+        "bert.embeddings.word_embeddings.weight": "word_embeddings.weight",
+        "bert.embeddings.position_embeddings.weight": "position_embeddings.weight",
+        "bert.embeddings.token_type_embeddings.weight": "token_type_embeddings.weight",
+        "bert.embeddings.LayerNorm.weight": "embeddings_ln.weight",
+        "bert.embeddings.LayerNorm.bias": "embeddings_ln.bias",
+    }
+    if pt_key in embeddings:
+        return embeddings[pt_key]
+    match = re.fullmatch(r"bert\.encoder\.layer\.(\d+)\.(.+)", pt_key)
+    if not match or int(match.group(1)) >= 12:
+        return None
+    layer, suffix = match.groups()
+    suffixes = {
+        "attention.self.query.weight": "self_attn.q_proj.weight",
+        "attention.self.query.bias": "self_attn.q_proj.bias",
+        "attention.self.key.weight": "self_attn.k_proj.weight",
+        "attention.self.key.bias": "self_attn.k_proj.bias",
+        "attention.self.value.weight": "self_attn.v_proj.weight",
+        "attention.self.value.bias": "self_attn.v_proj.bias",
+        "attention.output.dense.weight": "self_attn.out_proj.weight",
+        "attention.output.dense.bias": "self_attn.out_proj.bias",
+        "attention.output.LayerNorm.weight": "norm1.weight",
+        "attention.output.LayerNorm.bias": "norm1.bias",
+        "intermediate.dense.weight": "ffn.w1.weight",
+        "intermediate.dense.bias": "ffn.w1.bias",
+        "output.dense.weight": "ffn.w2.weight",
+        "output.dense.bias": "ffn.w2.bias",
+        "output.LayerNorm.weight": "norm2.weight",
+        "output.LayerNorm.bias": "norm2.bias",
+    }
+    target = suffixes.get(suffix)
+    return f"encoder.layers.{layer}.{target}" if target else None
+
+
+def _pb_read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
+    result = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+
+
+def _pb_iter_fields(buf: memoryview):
+    pos = 0
+    end = len(buf)
+    while pos < end:
+        tag, pos = _pb_read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            val, pos = _pb_read_varint(buf, pos)
+            yield field_num, wire_type, val
+        elif wire_type == 1:
+            yield field_num, wire_type, bytes(buf[pos:pos + 8])
+            pos += 8
+        elif wire_type == 2:
+            length, pos = _pb_read_varint(buf, pos)
+            yield field_num, wire_type, buf[pos:pos + length]
+            pos += length
+        elif wire_type == 5:
+            yield field_num, wire_type, bytes(buf[pos:pos + 4])
+            pos += 4
+        else:
+            raise ValueError(f"Unsupported protobuf wire type {wire_type}")
+
+
+def _pb_parse_tensor_proto(buf: memoryview) -> Tuple[str, np.ndarray]:
+    dims = []
+    data_type = 1
+    name = ""
+    raw_data = None
+    float_vals = []
+    int64_vals = []
+    for field_num, wire_type, val in _pb_iter_fields(buf):
+        if field_num == 1:
+            if wire_type == 2:
+                p = 0
+                while p < len(val):
+                    d, p = _pb_read_varint(val, p)
+                    dims.append(d)
+            else:
+                dims.append(val)
+        elif field_num == 2:
+            data_type = int(val)
+        elif field_num == 4:
+            if wire_type == 2:
+                float_vals.extend(np.frombuffer(val, dtype="<f4").tolist())
+            else:
+                float_vals.append(struct.unpack("<f", val)[0])
+        elif field_num == 7:
+            if wire_type == 2:
+                p = 0
+                while p < len(val):
+                    v, p = _pb_read_varint(val, p)
+                    int64_vals.append(v - (1 << 64) if v >= (1 << 63) else v)
+            else:
+                int64_vals.append(val - (1 << 64) if val >= (1 << 63) else val)
+        elif field_num == 8:
+            name = bytes(val).decode("utf-8")
+        elif field_num == 9:
+            raw_data = val
+
+    np_dtypes = {1: np.dtype("<f4"), 6: np.dtype("<i4"), 7: np.dtype("<i8"), 10: np.dtype("<f2")}
+    if data_type not in np_dtypes:
+        raise ValueError(f"Unsupported ONNX TensorProto data_type={data_type} for {name}")
+    dtype = np_dtypes[data_type]
+    if raw_data is not None:
+        arr = np.frombuffer(raw_data, dtype=dtype).copy()
+    elif float_vals:
+        arr = np.asarray(float_vals, dtype=dtype)
+    elif int64_vals:
+        arr = np.asarray(int64_vals, dtype=dtype)
+    else:
+        arr = np.zeros(tuple(dims) if dims else (), dtype=dtype)
+    if dims:
+        arr = arr.reshape(tuple(dims))
+    elif arr.size == 1:
+        arr = arr.reshape(())
+    return name, arr
+
+
+def _pb_parse_node_proto(buf: memoryview) -> Tuple[str, list[str], list[str]]:
+    op_type = ""
+    inputs = []
+    outputs = []
+    for field_num, _, val in _pb_iter_fields(buf):
+        if field_num == 1:
+            inputs.append(bytes(val).decode("utf-8"))
+        elif field_num == 2:
+            outputs.append(bytes(val).decode("utf-8"))
+        elif field_num == 4:
+            op_type = bytes(val).decode("utf-8")
+    return op_type, inputs, outputs
+
+
+def load_onnx_graph_tensors_and_nodes(onnx_path: str) -> Tuple[Dict[str, np.ndarray], list[Tuple[str, list[str], list[str]]]]:
+    """Load ONNX initializers and nodes using onnxruntime/onnx if available or stdlib protobuf."""
+    raw = Path(onnx_path).read_bytes()
+    graph_buf = None
+    for field_num, wire_type, val in _pb_iter_fields(memoryview(raw)):
+        if field_num == 7 and wire_type == 2:
+            graph_buf = val
+            break
+    if graph_buf is None:
+        raise ValueError(f"ONNX file contains no GraphProto: {onnx_path}")
+    initializers: Dict[str, np.ndarray] = {}
+    nodes: list[Tuple[str, list[str], list[str]]] = []
+    for field_num, wire_type, val in _pb_iter_fields(graph_buf):
+        if wire_type != 2:
+            continue
+        if field_num == 1:
+            nodes.append(_pb_parse_node_proto(val))
+        elif field_num == 5:
+            tname, arr = _pb_parse_tensor_proto(val)
+            if tname:
+                initializers[tname] = arr
+    return initializers, nodes
+
+
+def build_g2pw_sparse_descriptors(
+    polyphonic_chars: list[Tuple[str, str]],
+    bopomofo_to_pinyin: Dict[str, str],
+    descriptor_bias: np.ndarray,
+    char_descriptor: np.ndarray,
+    second_order_descriptor: np.ndarray,
+    num_pos: int = 11,
+) -> Dict[str, Any]:
+    """Pack dense G2PW conditional descriptor tables losslessly into sparse valid (char, phoneme) entries."""
+    labels = sorted({phoneme for _, phoneme in polyphonic_chars})
+    char2phonemes: Dict[str, list[int]] = {}
+    for ch, phoneme in polyphonic_chars:
+        char2phonemes.setdefault(ch, []).append(labels.index(phoneme))
+    chars = sorted(char2phonemes.keys())
+
+    phoneme_labels = []
+    for bp in labels:
+        tone = bp[-1:]
+        base = bp[:-1]
+        py_base = bopomofo_to_pinyin.get(base)
+        phoneme_labels.append(f"{py_base}{tone}" if py_base and tone in "12345" else "")
+
+    bias_row = np.asarray(descriptor_bias, dtype=np.float64).reshape(-1)
+    char_desc = np.asarray(char_descriptor, dtype=np.float64)
+    sec_desc = np.asarray(second_order_descriptor, dtype=np.float64)
+
+    char_offsets = [0]
+    pair_phoneme_ids = []
+    pair_rows = []
+    for c_idx, ch in enumerate(chars):
+        for p_idx in char2phonemes[ch]:
+            pair_phoneme_ids.append(p_idx)
+            sec_slice = sec_desc[c_idx * num_pos : (c_idx + 1) * num_pos, p_idx]
+            logits = bias_row[p_idx] + char_desc[c_idx, p_idx] + sec_slice
+            weights = 1.0 / (1.0 + np.exp(-logits))
+            pair_rows.append(weights.astype(np.float32))
+        char_offsets.append(len(pair_phoneme_ids))
+
+    return {
+        "polyphonic_chars": chars,
+        "phoneme_labels": phoneme_labels,
+        "char_offsets": np.asarray(char_offsets, dtype=np.uint32),
+        "pair_phoneme_ids": np.asarray(pair_phoneme_ids, dtype=np.uint32),
+        "descriptor_weights": np.vstack(pair_rows).astype(np.float32),
+    }
+
+
+def extract_g2pw_state_dict(onnx_path: str) -> Dict[str, np.ndarray]:
+    """Recover canonical PyTorch-layout BERT + classifier weights from G2PW ONNX."""
+    initializers, nodes = load_onnx_graph_tensors_and_nodes(onnx_path)
+    matmul_rhs_by_output: Dict[str, str] = {}
+    for op_type, inputs, outputs in nodes:
+        if op_type == "MatMul" and len(inputs) == 2 and outputs and inputs[1] in initializers:
+            matmul_rhs_by_output[outputs[0]] = inputs[1]
+
+    state: Dict[str, np.ndarray] = {}
+    for op_type, inputs, _ in nodes:
+        if op_type != "Add" or len(inputs) != 2:
+            continue
+        bias_name = None
+        matmul_out = None
+        for inp in inputs:
+            if inp.endswith(".bias") and inp.startswith("bert.encoder.layer."):
+                bias_name = inp
+            elif inp in matmul_rhs_by_output:
+                matmul_out = inp
+        if bias_name is not None and matmul_out is not None:
+            weight_key = bias_name[:-len(".bias")] + ".weight"
+            canonical_w = map_g2pw_bert_key(weight_key)
+            if canonical_w is not None:
+                # ONNX MatMul stores (in_features, out_features); transpose to PyTorch/GGML (out, in).
+                state[canonical_w] = np.ascontiguousarray(initializers[matmul_rhs_by_output[matmul_out]].T)
+
+    for key, arr in initializers.items():
+        if key in ("pos_classifier.weight", "pos_classifier.bias", "classifier.weight", "classifier.bias"):
+            state[key] = arr
+            continue
+        canonical = map_g2pw_bert_key(key)
+        if canonical is not None and canonical not in state:
+            state[canonical] = arr
+
+    for req in ("descriptor_bias.weight", "char_descriptor.weight", "second_order_descriptor.weight"):
+        if req not in initializers:
+            raise ValueError(f"G2PW ONNX is missing required initializer: {req}")
+        state[req] = initializers[req]
+    return state
+
+
 def map_bert_key(pt_key: str) -> Optional[str]:
     """Map Hugging Face BERT names to the inference Module tree."""
     embeddings = {
@@ -628,6 +921,9 @@ def canonicalize_vits_name(name: str, version: str) -> Optional[str]:
         "quantizer.vq.layers.0._codebook.embed_avg",
         "quantizer.vq.layers.0._codebook.inited",
     }:
+        return None
+
+    if name.startswith("cfm.estimator.d_embed.") and version in ("v5dev", "v5turbo"):
         return None
 
     fixed_prefixes = (
@@ -822,7 +1118,7 @@ def convert_t2s(src_path: str, dst_path: str, opt_version: Optional[str] = None,
             q_w, k_w, v_w = t[:hidden], t[hidden:2*hidden], t[2*hidden:3*hidden]
             for suffix, tw in [("q", q_w), ("k", k_w), ("v", v_w)]:
                 name = f"decoder.layers.{layer}.self_attn.{suffix}_proj.weight"
-                arr = tensor_to_fp16(tw)
+                arr = weight_array(tw, target_type)
                 writer.parameter(name, arr)
                 mapped_count += 1
             continue
@@ -852,7 +1148,7 @@ def convert_t2s(src_path: str, dst_path: str, opt_version: Optional[str] = None,
             arr = tensor_to_fp32(t)
             writer.parameter(gguf_name, arr)
         else:
-            arr = tensor_to_fp16(t)
+            arr = weight_array(t, target_type)
             writer.parameter(gguf_name, arr)
         mapped_count += 1
 
@@ -874,11 +1170,11 @@ def convert_vits(src_dir_or_files: str, dst_path: str, opt_version: Optional[str
     vocoder_path = None
     if len(parts) == 2 and version in ("v1", "v2", "v2Pro", "v2ProPlus"):
         s2d_path, s2g_path = parts[0].strip(), parts[1].strip()
-    elif len(parts) == 2 and version in ("v3", "v4"):
+    elif len(parts) == 2 and version in ("v3", "v4", "v5dev", "v5turbo"):
         s2d_path = None
         s2g_path, vocoder_path = parts[0].strip(), parts[1].strip()
     else:
-        raise ValueError("Pass 's2D.pth,s2G.pth' for classic VITS or 's2G.pth,vocoder' for V3/V4")
+        raise ValueError("Pass 's2D.pth,s2G.pth' for classic VITS or 's2G.pth,vocoder' for V3/V4/V5")
 
     sd_d = load_checkpoint(s2d_path) if s2d_path else {}
     sd_g, s2g_checkpoint = load_checkpoint_with_metadata(s2g_path)
@@ -919,7 +1215,7 @@ def convert_vits(src_dir_or_files: str, dst_path: str, opt_version: Optional[str
         "generator.pre.weight",
         "generator.post.weight",
     }
-    if version in ("v3", "v4"):
+    if version in ("v3", "v4", "v5dev", "v5turbo"):
         required_names.add("estimator.input_projection.weight")
     missing = sorted(required_names - mapped_names)
     for index in range(len(VITS_ARTIFACT_CONTRACTS[version]["upsample_rates"])):
@@ -953,7 +1249,7 @@ def convert_vits(src_dir_or_files: str, dst_path: str, opt_version: Optional[str
             arr = tensor_to_fp32(t)
             writer.parameter(gguf_name, arr)
         else:
-            arr = tensor_to_fp16(t)
+            arr = weight_array(t, target_type)
             writer.parameter(gguf_name, arr)
         mapped_count += 1
 
@@ -984,7 +1280,7 @@ def convert_speaker_encoder(
     mapped = 0
     for conv_name, batch_norm_name, canonical_name in speaker_encoder_convolutions(state_dict):
         weight, bias = fold_conv_batch_norm(state_dict, conv_name, batch_norm_name)
-        writer.parameter(canonical_name + ".weight", tensor_to_fp16(weight))
+        writer.parameter(canonical_name + ".weight", weight_array(weight, target_type))
         writer.parameter(canonical_name + ".bias", tensor_to_fp32(bias))
         mapped += 2
     writer.write()
@@ -1035,7 +1331,7 @@ def convert_bert(src_path: str, dst_path: str, opt_version: Optional[str] = None
             arr = tensor_to_fp32(t)
             writer.parameter(canonical_name, arr)
         else:
-            arr = tensor_to_fp16(t)
+            arr = weight_array(t, target_type)
             writer.parameter(canonical_name, arr)
         mapped_count += 1
 
@@ -1071,13 +1367,100 @@ def convert_hubert(src_path: str, dst_path: str, opt_version: Optional[str] = No
             arr = tensor_to_fp32(t)
             writer.parameter(canonical_name, arr)
         else:
-            arr = tensor_to_fp16(t)
+            arr = weight_array(t, target_type)
             writer.parameter(canonical_name, arr)
         mapped_count += 1
 
     print(f"  Writing GGUF output with {mapped_count} tensors...")
     writer.write()
     print(f"  ✓ Saved HuBERT GGUF to: {dst_path}")
+
+
+def convert_g2p_en(src_path: str, dst_path: str, target_type: str = "F16",
+                   policy: Optional[QuantizationPolicy] = None) -> None:
+    print(f"\nConverting g2p_en English G2P GRU...")
+    os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+    with np.load(src_path) as data:
+        hidden_dim = int(data["enc_emb"].shape[1])
+        writer = ModelArtifact(
+            dst_path, "gpt_sovits_g2p_en", load_cpp_schema("g2p_en"), target_type, policy)
+        writer.add_string("general.name", "GPT-SoVITS English G2P (g2p_en)")
+        writer.add_uint32("g2p_en.hidden_dim", hidden_dim)
+        writer.add_uint32("g2p_en.max_decode_steps", 20)
+
+        mapped_count = 0
+        for key in sorted(data.files):
+            canonical_name = map_g2p_en_key(key)
+            if canonical_name is None:
+                continue
+            arr = data[key]
+            if arr.ndim <= 1 or canonical_name.lower().endswith(".bias"):
+                writer.parameter(canonical_name, np.asarray(arr, dtype=np.float32))
+            else:
+                writer.parameter(canonical_name, np.asarray(arr, dtype=np.float16))
+            mapped_count += 1
+
+        print(f"  Writing GGUF output with {mapped_count} tensors (hidden_dim={hidden_dim})...")
+        writer.write()
+    print(f"  ✓ Saved g2p_en GGUF to: {dst_path}")
+
+
+def convert_g2pw(src_path: str, dst_path: str, target_type: str = "Q4_0",
+                 policy: Optional[QuantizationPolicy] = None) -> None:
+    print(f"\nConverting Chinese G2PW ONNX (with lossless sparse descriptor compression)...")
+    model_dir = Path(src_path).resolve().parent
+    poly_path = model_dir / "POLYPHONIC_CHARS.txt"
+    b2p_path = model_dir / "bopomofo_to_pinyin_wo_tune_dict.json"
+    if not poly_path.is_file() or not b2p_path.is_file():
+        raise FileNotFoundError(
+            f"G2PW conversion requires POLYPHONIC_CHARS.txt and bopomofo_to_pinyin_wo_tune_dict.json next to {src_path}")
+
+    poly_chars = [
+        (parts[0], parts[1])
+        for line in poly_path.read_text(encoding="utf-8").strip().splitlines()
+        if len(parts := line.split("\t")) >= 2
+    ]
+    b2p = json.loads(b2p_path.read_text(encoding="utf-8"))
+
+    state = extract_g2pw_state_dict(src_path)
+    num_pos = int(state["pos_classifier.bias"].shape[0])
+    sparse = build_g2pw_sparse_descriptors(
+        poly_chars,
+        b2p,
+        state.pop("descriptor_bias.weight"),
+        state.pop("char_descriptor.weight"),
+        state.pop("second_order_descriptor.weight"),
+        num_pos=num_pos,
+    )
+    state["descriptor_weights"] = sparse["descriptor_weights"]
+
+    os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+    writer = ModelArtifact(
+        dst_path, "gpt_sovits_g2pw", load_cpp_schema("g2pw"), target_type, policy)
+    writer.add_string("general.name", "GPT-SoVITS Chinese G2PW")
+    writer.add_uint32("attention.head_count", 12)
+    writer.add_uint32("g2pw.n_layers", 12)
+    writer.add_uint32("g2pw.hidden_dim", int(state["word_embeddings.weight"].shape[1]))
+    writer.add_uint32("g2pw.num_pos", num_pos)
+    writer.add_array("g2pw.polyphonic_chars", sparse["polyphonic_chars"])
+    writer.add_array("g2pw.phoneme_labels", sparse["phoneme_labels"])
+    writer.add_array("g2pw.char_offsets", sparse["char_offsets"].tolist())
+    writer.add_array("g2pw.pair_phoneme_ids", sparse["pair_phoneme_ids"].tolist())
+
+    mapped_count = 0
+    for canonical_name in sorted(state.keys()):
+        arr = state[canonical_name]
+        if canonical_name == "descriptor_weights" or arr.ndim <= 1 or canonical_name.lower().endswith(".bias"):
+            writer.parameter(canonical_name, np.asarray(arr, dtype=np.float32))
+        else:
+            writer.parameter(canonical_name, np.asarray(arr, dtype=np.float16))
+        mapped_count += 1
+
+    print(f"  Sparse descriptors: {len(sparse['polyphonic_chars'])} chars, "
+          f"{len(sparse['pair_phoneme_ids'])} pairs -> {sparse['descriptor_weights'].nbytes / 1024:.1f} KB FP32")
+    print(f"  Writing GGUF output with {mapped_count} tensors (target={target_type})...")
+    writer.write()
+    print(f"  ✓ Saved G2PW GGUF to: {dst_path}")
 
 
 # ============================================================================
@@ -1104,17 +1487,18 @@ Examples:
 """
     )
     
-    parser.add_argument("--model-type", required=True, choices=["t2s", "vits", "bert", "hubert", "speaker_encoder"],
+    parser.add_argument("--model-type", required=True,
+                        choices=["t2s", "vits", "bert", "hubert", "speaker_encoder", "g2p_en", "g2pw"],
                         help="The type of model to process.")
     parser.add_argument("--src", required=True,
-                        help="Explicit source artifacts: classic VITS uses 's2D.pth,s2G.pth'; V3/V4 use 's2G.pth,vocoder'.")
+                        help="Explicit source artifacts: classic VITS uses 's2D.pth,s2G.pth'; V3/V4/V5 use 's2G.pth,vocoder'.")
     parser.add_argument("--output", required=True,
                         help="Path to save the final GGUF file.")
     parser.add_argument("--quantize", choices=sorted(SUPPORTED_TARGETS), default="F16",
                         help="Target precision/quantization (default: F16).")
     parser.add_argument("--quant-policy", default=None,
                         help="Optional machine-independent JSON precision policy.")
-    parser.add_argument("--version", choices=["v1", "v2", "v2Pro", "v2ProPlus", "v3", "v4"], default=None,
+    parser.add_argument("--version", choices=["v1", "v2", "v2Pro", "v2ProPlus", "v3", "v4", "v5dev", "v5turbo"], default=None,
                         help="Exact model version. Required for T2S conversion.")
     parser.add_argument("--n-heads", type=int, default=None,
                         help="Attention head override; normally read from checkpoint config.")
@@ -1127,9 +1511,20 @@ Examples:
         parser.error("--version is required for T2S and VITS conversion")
 
     policy_path = args.quant_policy
-    if args.model_type == "speaker_encoder" and args.quantize == "Q4_0" and not policy_path:
-        policy_path = str(Path(__file__).with_name("speaker_encoder_q4.json"))
-        print(f"  Using bundled ERes2NetV2 Q4 quality policy: {policy_path}")
+    if args.quantize.upper() in ("Q4_K_M", "Q4_K", "Q4_0") and not policy_path:
+        bundled_policies = {
+            "speaker_encoder": "speaker_encoder_q4.json",
+            "t2s": "t2s_q4.json",
+            "hubert": "hubert_q4.json",
+            "bert": "bert_q4.json",
+            "vits": "vits_cfm_q4.json" if args.version in ("v3", "v4", "v5dev", "v5turbo") else "vits_classic_q4.json",
+        }
+        policy_filename = bundled_policies.get(args.model_type)
+        if policy_filename:
+            candidate = Path(__file__).with_name(policy_filename)
+            if candidate.is_file():
+                policy_path = str(candidate)
+                print(f"  Using bundled Q4 quality policy: {policy_path}")
     policy = QuantizationPolicy.from_file(policy_path, args.quantize) \
         if policy_path else None
 
@@ -1147,6 +1542,14 @@ Examples:
             args.quantize, policy)
     elif args.model_type == "speaker_encoder":
         convert_speaker_encoder(
+            args.src, args.output,
+            args.quantize, policy)
+    elif args.model_type == "g2p_en":
+        convert_g2p_en(
+            args.src, args.output,
+            args.quantize, policy)
+    elif args.model_type == "g2pw":
+        convert_g2pw(
             args.src, args.output,
             args.quantize, policy)
     else:

@@ -11,6 +11,7 @@ add_library(ggml_nn_ext STATIC
     io/gguf_source.cpp
     layers/embedding.cpp
     layers/linear.cpp
+    layers/rnn.cpp
     layers/activation.cpp
     functional/linear.cpp
     functional/normalization.cpp

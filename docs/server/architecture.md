@@ -11,7 +11,8 @@ embedding llama.cpp's server implementation:
 main.cpp                 thin process entry point
 server_config.*          command-line configuration
 server_context.*         HTTP lifetime, middleware, and route assembly
-model_registry.*         loaded category models and per-request sessions
+model_registry.*         loaded category models and bounded reference sessions
+speech_voices.*          existing character/emotion catalog, no provider logic
 protocols/               OpenAI/Anthropic request normalization
 routes/                   HTTP response and streaming adapters
 codecs.*                 base64, WAV, and PNG boundaries
@@ -29,8 +30,10 @@ compiled and registered only for enabled categories. cpp-httplib and nlohmann
 JSON are currently consumed from the llama.cpp vendor snapshot already synced
 by the project; no llama.cpp server source is enabled.
 
-Each request creates a category session. Access to a loaded model is currently
-serialized per category with a mutex, which is conservative and correct for
-the existing providers. A future scheduler can replace this with session lanes
-or a bounded job queue without changing protocol routes. Long-running visual
-requests are currently synchronous for the same reason.
+Registered TTS voices reuse sessions from a bounded LRU cache; reference
+preparation and persistence stay in the category/provider implementation via
+the public TTS API. Inline TTS references and other media requests still use
+per-request sessions. Access to a loaded model is serialized per category.
+TTS additionally bounds admitted running/waiting work and rejects excess
+requests with HTTP 429, instead of creating additional execution lanes and
+duplicating model memory. Long-running visual requests remain synchronous.

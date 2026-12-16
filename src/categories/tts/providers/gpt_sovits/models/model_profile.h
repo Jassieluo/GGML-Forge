@@ -24,6 +24,11 @@ struct ModelProfile {
     bool is_classic = false;
     bool uses_cfm = false;
     bool requires_sv_emb = false;
+    bool uses_step_embedding = true;
+    float default_cfg_rate = 0.0f;
+    float noise_temperature = 1.0f;
+
+    bool is_v5() const { return vits_version == 5; }
 
     int ge_dim = 512;
     int sv_emb_dim = 0;
@@ -72,7 +77,8 @@ struct ModelProfile {
 
 inline std::string canonical_model_version(const std::string& raw_version) {
     if (raw_version == "v1" || raw_version == "v2" || raw_version == "v2Pro" ||
-        raw_version == "v2ProPlus" || raw_version == "v3" || raw_version == "v4") {
+        raw_version == "v2ProPlus" || raw_version == "v3" || raw_version == "v4" ||
+        raw_version == "v5dev" || raw_version == "v5turbo") {
         return raw_version;
     }
     return {};
@@ -83,6 +89,7 @@ inline int coarse_version_from_string(const std::string& raw_version) {
     if (version == "v1") return 1;
     if (version == "v3") return 3;
     if (version == "v4") return 4;
+    if (version == "v5dev" || version == "v5turbo") return 5;
     if (version == "v2" || version == "v2Pro" || version == "v2ProPlus") return 2;
     return 0;
 }

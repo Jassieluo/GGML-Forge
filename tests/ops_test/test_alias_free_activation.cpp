@@ -81,28 +81,29 @@ reference(const std::vector<float> &input, const std::vector<float> &up,
         float value = 0.0f;
         for (int64_t kernel = 0; kernel < kFilterSize; ++kernel) {
           const int64_t numerator = position + kPadding - kernel;
-          if (numerator < 0 || (numerator & 1) != 0) {
+          if ((numerator & 1) != 0) {
             continue;
           }
-          const int64_t input_index = numerator / 2;
-          if (input_index >= length) {
-            continue;
-          }
+          const int64_t raw_input_index = numerator >> 1;
+          const int64_t input_index =
+              std::clamp<int64_t>(raw_input_index, 0, length - 1);
           value +=
               input[input_index + length * (channel + channels * batch_index)] *
               up[kernel + kFilterSize * channel];
         }
         value *= 2.0f;
         const float sine = std::sin(value * alpha[channel]);
-        upsampled[position] = value + sine * sine / beta[channel];
+        upsampled[position] =
+            std::fabs(beta[channel]) < 1e-9f
+                ? value
+                : value + sine * sine / (beta[channel] + 1e-9f);
       }
       for (int64_t position = 0; position < length; ++position) {
         float value = 0.0f;
         for (int64_t kernel = 0; kernel < kFilterSize; ++kernel) {
-          const int64_t source = 2 * position - kPadding + kernel;
-          if (source >= 0 && source < 2 * length) {
-            value += upsampled[source] * down[kernel + kFilterSize * channel];
-          }
+          const int64_t source = std::clamp<int64_t>(
+              2 * position - kPadding + kernel, 0, 2 * length - 1);
+          value += upsampled[source] * down[kernel + kFilterSize * channel];
         }
         output[position + length * (channel + channels * batch_index)] =
             round_to_type(value, output_type);
@@ -122,7 +123,7 @@ bool run_case(ggml_backend_dev_t device, ggml_type type) {
   std::vector<float> alpha(channels);
   std::vector<float> beta(channels);
   for (size_t index = 0; index < input.size(); ++index) {
-    input[index] = std::sin(static_cast<float>(index) * 0.037f) * 0.4f;
+    input[index] = std::sin(static_cast<float>(index) * 0.037f + 0.3f) * 0.4f;
   }
   for (size_t index = 0; index < up.size(); ++index) {
     up[index] = std::cos(static_cast<float>(index) * 0.19f) * 0.12f;
@@ -161,16 +162,43 @@ bool run_case(ggml_backend_dev_t device, ggml_type type) {
       context, x, up_tensor, down_tensor, alpha_tensor, beta_tensor, backend);
   ggml_tensor *fallback = nullptr;
   if (type == GGML_TYPE_F32) {
-    ggml_tensor *upsampled = ggml_ops_conv_transpose_1d(
-        context, up_tensor, x, 2, 5, 1, channels, backend);
-    fallback =
+    ggml_ops_ext::ops_pad_nd_config up_pad;
+    up_pad.spatial_dims = 1;
+    up_pad.input_size[0] = static_cast<int32_t>(length);
+    up_pad.padding_before[0] = 5;
+    up_pad.padding_after[0] = 5;
+    up_pad.mode = ggml_ops_ext::ops_pad_mode::replicate;
+    ggml_tensor *padded_x = ggml_ops_pad_1d(context, x, up_pad, backend);
+    ggml_tensor *upsampled_full =
+        padded_x ? ggml_ops_conv_transpose_1d(context, up_tensor, padded_x, 2, 0,
+                                              1, channels, backend)
+                 : nullptr;
+    ggml_tensor *upsampled =
+        upsampled_full
+            ? ggml_cont(context,
+                        ggml_view_3d(context, upsampled_full, 2 * length,
+                                     channels, batch, upsampled_full->nb[1],
+                                     upsampled_full->nb[2],
+                                     15 * upsampled_full->nb[0]))
+            : nullptr;
+    ggml_tensor *activated =
         upsampled
             ? ggml_ops_snake_beta(context, ggml_scale(context, upsampled, 2.0f),
                                   alpha_tensor, beta_tensor, backend)
             : nullptr;
-    fallback = fallback ? ggml_ops_conv_1d(context, down_tensor, fallback, 2, 5,
-                                           1, channels, backend)
-                        : nullptr;
+    ggml_ops_ext::ops_pad_nd_config down_pad;
+    down_pad.spatial_dims = 1;
+    down_pad.input_size[0] = static_cast<int32_t>(2 * length);
+    down_pad.padding_before[0] = 5;
+    down_pad.padding_after[0] = 6;
+    down_pad.mode = ggml_ops_ext::ops_pad_mode::replicate;
+    ggml_tensor *padded_act =
+        activated ? ggml_ops_pad_1d(context, activated, down_pad, backend)
+                  : nullptr;
+    fallback = padded_act
+                   ? ggml_ops_conv_1d(context, down_tensor, padded_act, 2, 0, 1,
+                                      channels, backend)
+                   : nullptr;
   }
   bool passed = require(output != nullptr,
                         std::string(ggml_backend_dev_name(device)) +

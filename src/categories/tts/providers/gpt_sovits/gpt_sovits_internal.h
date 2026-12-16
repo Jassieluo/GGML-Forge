@@ -48,6 +48,8 @@ public:
         std::string t2s_model_path;
         std::string vits_model_path;
         std::string speaker_encoder_model_path;
+        std::string g2p_en_model_path;
+        std::string g2pw_model_path;
         int n_threads = 1;
         bool use_gpu = true;
     } params;
@@ -97,8 +99,23 @@ public:
     // Engine-resident output buffer for stable C-pointer access
     std::vector<float> last_synthesized_audio;
 
-    // Persistent VITS graph allocator
-    ggml_gallocr_t vits_galloc = nullptr;
+    // Shared per-backend-buffer-type workspaces reused across models
+    std::unordered_map<ggml_backend_buffer_type_t, std::unique_ptr<nn::Workspace>> workspaces;
+
+    nn::Workspace* workspace_for(ggml_backend_t backend) {
+        if (!backend) return nullptr;
+        const char* bname = ggml_backend_name(backend);
+        if (bname && std::string(bname).find("SYCL") != std::string::npos) {
+            return nullptr;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+        if (!buft) return nullptr;
+        auto& slot = workspaces[buft];
+        if (!slot) {
+            slot = std::make_unique<nn::Workspace>(buft);
+        }
+        return slot.get();
+    }
 
     // Model Slots and Backend Registry
     struct ModelSlot {
@@ -111,6 +128,7 @@ public:
     std::unordered_map<std::string, ggml_backend_t> device_backends;
     struct ggml_threadpool* shared_cpu_threadpool = nullptr;
     bool bypass_offload = false;
+    int max_target_semantics = 1500;
     bool defer_model_compat_validation = false;
     bool initialized = false;
     std::mt19937 default_rng{42u};
@@ -134,7 +152,9 @@ public:
         int backend_mode,
         const char* device_name = nullptr,
         const tts::RuntimeContext* runtime_context = nullptr,
-        std::shared_ptr<SharedStaticArtifacts> shared_artifacts = nullptr
+        std::shared_ptr<SharedStaticArtifacts> shared_artifacts = nullptr,
+        const char* g2p_en_model_path = nullptr,
+        const char* g2pw_model_path = nullptr
     );
     ~Impl();
 

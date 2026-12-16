@@ -56,11 +56,16 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
 
     if (w->type != GGML_TYPE_F32) {
         const bool quantized = ggml_is_quantized(w->type);
+        const bool avx2_microtile =
+            w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q8_0;
         const int block_size = quantized ? (int)ggml_blck_size(w->type) : 1;
         const size_t type_size = quantized ? ggml_type_size(w->type) : sizeof(ggml_fp16_t);
         const size_t row_size = quantized ? ggml_row_size(w->type, C_out_group) : 0;
-        if (quantized &&
-            w->type != GGML_TYPE_Q4_0 && w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q8_0) {
+        const ggml_type_traits* traits = quantized ? ggml_get_type_traits(w->type) : nullptr;
+        if (!quantized && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) {
+            return false;
+        }
+        if (quantized && !avx2_microtile && (!traits || !traits->to_float)) {
             return false;
         }
         if (quantized &&
@@ -91,23 +96,39 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
                         output_row[lane] = bias_value;
                     }
                 }
-                alignas(32) float decoded[32];
+                std::vector<float> decoded_block(
+                    quantized && !avx2_microtile ? static_cast<size_t>(block_size) : 32u);
                 quantized_32_microtile quant_tile = {};
                 for (int local_ic = 0; local_ic < C_in_group; ++local_ic) {
                     const int ic = group * C_in_group + local_ic;
                     for (int kw = 0; kw < kW; ++kw) {
                         const int row = ic * kW + kw;
-                        if (quantized) {
+                        const float* decoded_ptr = decoded_block.data();
+                        if (avx2_microtile) {
                             const int quant_block = output_start / block_size;
                             const int block_offset = output_start % block_size;
                             const char* block_data = static_cast<const char*>(w->data) + row * row_size +
                                 quant_block * type_size;
                             decode_quantized_32_avx2(w->type, block_data, block_offset, quant_tile);
+                        } else if (quantized) {
+                            const int quant_block = output_start / block_size;
+                            const int block_offset = output_start % block_size;
+                            const char* block_data = static_cast<const char*>(w->data) + row * row_size +
+                                quant_block * type_size;
+                            traits->to_float(block_data, decoded_block.data(), block_size);
+                            decoded_ptr = decoded_block.data() + block_offset;
+                        } else if (w->type == GGML_TYPE_BF16) {
+                            for (int lane = 0; lane < output_count; ++lane) {
+                                const int local_oc = output_start + lane;
+                                const size_t offset = ic * w->nb[2] + local_oc * w->nb[1] + kw * w->nb[0];
+                                decoded_block[lane] = ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(
+                                    static_cast<const char*>(w->data) + offset));
+                            }
                         } else {
                             for (int lane = 0; lane < output_count; ++lane) {
                                 const int local_oc = output_start + lane;
                                 const size_t offset = ic * w->nb[2] + local_oc * w->nb[1] + kw * w->nb[0];
-                                decoded[lane] = ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(
+                                decoded_block[lane] = ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(
                                     static_cast<const char*>(w->data) + offset));
                             }
                         }
@@ -120,10 +141,10 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
                                 ? ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(input_ptr))
                                 : *reinterpret_cast<const float*>(input_ptr);
                             float* output_row = accum.data() + (size_t)ow * output_count;
-                            if (quantized) {
+                            if (avx2_microtile) {
                                 axpy_quantized_32_microtile_avx2(w->type, quant_tile, input, output_row);
                             } else {
-                                axpy_f32(output_count, input, decoded, output_row);
+                                axpy_f32(output_count, input, decoded_ptr, output_row);
                             }
                         }
                     }

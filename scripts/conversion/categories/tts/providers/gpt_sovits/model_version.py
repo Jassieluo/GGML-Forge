@@ -5,6 +5,8 @@ T2S_FAMILY_BY_VERSION = {
     "v2ProPlus": 3,
     "v3": 3,
     "v4": 3,
+    "v5dev": 3,
+    "v5turbo": 3,
 }
 
 def normalize_model_version(version: str) -> str:

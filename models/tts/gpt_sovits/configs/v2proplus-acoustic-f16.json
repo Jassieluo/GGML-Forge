@@ -1,0 +1,16 @@
+{
+  "format": "tts-model",
+  "name": "GPT-SoVITS V2ProPlus Acoustic FP16 (BERT T2S Q4)",
+  "provider": "gpt-sovits",
+  "models": {
+    "dict": "../resources/dictionaries",
+    "bert": "../weights/bert/bert_q4_k_m.gguf",
+    "hubert": "../weights/cnhubert/cnhubert_f16.gguf",
+    "t2s": "../weights/t2s/t2s_v3_q4_k_m.gguf",
+    "vits": "../weights/vits/vits_v2proplus_f16.gguf",
+    "speaker_encoder": "../weights/speaker_encoder/eres2net_v2_f16.gguf",
+    "g2p_en": "../weights/g2p_en/g2p_en_f16.gguf",
+    "g2pw": "../weights/g2pw/g2pw_q4_0.gguf"
+  },
+  "adapters": []
+}

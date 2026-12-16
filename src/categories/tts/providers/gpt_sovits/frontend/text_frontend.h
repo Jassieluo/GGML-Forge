@@ -6,7 +6,7 @@
 
 struct ggml_context;
 typedef struct ggml_backend* ggml_backend_t;
-typedef struct ggml_gallocr* ggml_gallocr_t;
+namespace nn { class Workspace; }
 
 namespace gpt_sovits {
 
@@ -32,7 +32,11 @@ public:
     virtual int32_t phone_to_id(const std::string& phone) const = 0;
 
     // Split text paragraph into synthesis segments
-    virtual std::vector<std::string> split_text(const std::string& text, const std::string& split_method) const = 0;
+    virtual std::vector<std::string> split_text(
+        const std::string& text,
+        const std::string& split_method,
+        const std::string& language = "zh"
+    ) const = 0;
 
     // Set model version (if supported, e.g. V1 or V2)
     virtual void set_symbol_version(int version) = 0;
@@ -45,7 +49,7 @@ public:
         struct ggml_context* ctx_graph,
         ggml_backend_t bert_backend,
         FrontendResult& out_result,
-        ggml_gallocr_t galloc = nullptr
+        nn::Workspace* workspace = nullptr
     ) = 0;
 };
 

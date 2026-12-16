@@ -1,36 +1,11 @@
 #include "nn/schema/model_schema.h"
 
 #include "nn/core/module.h"
+#include "ops/contracts/quantization.h"
 
 #include <sstream>
 
 namespace nn {
-
-namespace {
-
-const char* schema_storage_type_name(ggml_type type) noexcept {
-    switch (type) {
-        case GGML_TYPE_Q2_K: return "Q2_K";
-        case GGML_TYPE_Q3_K: return "Q3_K";
-        case GGML_TYPE_Q4_K: return "Q4_K";
-        case GGML_TYPE_Q5_K: return "Q5_K";
-        case GGML_TYPE_Q6_K: return "Q6_K";
-        case GGML_TYPE_Q4_0: return "Q4_0";
-        case GGML_TYPE_Q4_1: return "Q4_1";
-        case GGML_TYPE_Q5_0: return "Q5_0";
-        case GGML_TYPE_Q5_1: return "Q5_1";
-        case GGML_TYPE_Q8_0: return "Q8_0";
-        case GGML_TYPE_IQ4_NL: return "IQ4_NL";
-        case GGML_TYPE_IQ4_XS: return "IQ4_XS";
-        case GGML_TYPE_MXFP4: return "MXFP4";
-        case GGML_TYPE_BF16: return "BF16";
-        case GGML_TYPE_F16: return "F16";
-        case GGML_TYPE_F32: return "F32";
-        default: return "UNKNOWN";
-    }
-}
-
-} // namespace
 
 bool ParameterSchema::supports_direct_storage(ggml_type type) const noexcept {
     for (ggml_type candidate : direct_storage_types) {
@@ -77,7 +52,7 @@ std::string ModelSchema::to_json() const {
                << "\",\"direct_storage_types\":[";
         for (size_t type_index = 0; type_index < parameter.direct_storage_types.size(); ++type_index) {
             if (type_index != 0) output << ',';
-            output << '\"' << schema_storage_type_name(parameter.direct_storage_types[type_index]) << '\"';
+            output << '\"' << ggml_ops_ext::ops_storage_type_name(parameter.direct_storage_types[type_index]) << '\"';
         }
         output << "],\"quantized_layout\":\"" << weight_layout_name(parameter.quantized_layout) << '\"';
         if (parameter.logical_shape) {
@@ -111,6 +86,7 @@ const char* parameter_usage_name(Parameter::Usage usage) noexcept {
         case U::norm_affine: return "norm_affine";
         case U::scalar: return "scalar";
         case U::relative_position: return "relative_position";
+        case U::lookup_table: return "lookup_table";
     }
     return "unknown";
 }

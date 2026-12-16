@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include <mutex>
+#include <shared_mutex>
 #include <memory>
 #include <unordered_map>
 #include <atomic>
@@ -20,12 +21,12 @@ struct registered_backend {
 };
 
 static std::deque<registered_backend> g_registered_backends;
-static std::mutex g_registry_mutex;
-static std::atomic<bool> g_registry_frozen { false };
+static std::shared_mutex g_registry_mutex;
 static std::mutex g_hook_mutex;
 static size_t g_hook_users = 0;
 static std::mutex g_backend_lanes_mutex;
 static std::unordered_map<ggml_backend_t, std::weak_ptr<std::recursive_mutex>> g_backend_lanes;
+static thread_local bool tl_ops_vtable_failed = false;
 
 #include "ggml-ops-ext-bridge.h"
 
@@ -46,10 +47,8 @@ static std::shared_ptr<std::recursive_mutex> backend_lane(ggml_backend_t backend
     return lane;
 }
 
-static const registered_backend* find_ops_backend_by_name(const char* backend_name) {
+static const registered_backend* find_ops_backend_locked(const char* backend_name) {
     if (!backend_name) return nullptr;
-    std::unique_lock<std::mutex> lock(g_registry_mutex, std::defer_lock);
-    if (!g_registry_frozen.load(std::memory_order_acquire)) lock.lock();
     for (const auto& iface : g_registered_backends) {
         const size_t prefix_len = iface.name_prefix.size();
         if (std::strncmp(backend_name, iface.name_prefix.c_str(), prefix_len) == 0) {
@@ -105,8 +104,7 @@ static bool ops_ext_supports_impl(
 
 bool register_ops_backend(const ops_backend_registration& registration) {
     if (!registration.backend_name_prefix || !registration.kernels || registration.n_kernels <= 0) return false;
-    std::lock_guard<std::mutex> lock(g_registry_mutex);
-    if (g_registry_frozen.load(std::memory_order_relaxed)) return false;
+    std::unique_lock<std::shared_mutex> lock(g_registry_mutex);
     for (const auto& registered : g_registered_backends) {
         if (registered.name_prefix == registration.backend_name_prefix) {
             return false;
@@ -132,7 +130,8 @@ ops_probe_result probe_ops_kernel(
 
 ops_probe_result probe_ops_kernel(const ops_request& request) {
     if (!request.device) return { false, 0, "device is null" };
-    const registered_backend* backend = find_ops_backend_by_name(ggml_backend_dev_name(request.device));
+    std::shared_lock<std::shared_mutex> lock(g_registry_mutex);
+    const registered_backend* backend = find_ops_backend_locked(ggml_backend_dev_name(request.device));
     ops_probe_result probe;
     if (!select_kernel(backend, request, &probe)) {
         return { false, 0, "no compatible kernel" };
@@ -146,14 +145,19 @@ static ops_status execute_ops_kernel_impl(ggml_backend_t backend, struct ggml_te
         return ops_status::error(ops_status_code::invalid_request, "backend or node is null");
     }
     ggml_backend_dev_t device = ggml_backend_get_device(backend);
-    const registered_backend* registered = find_ops_backend_by_name(ggml_backend_name(backend));
     const ops_request request = {
         device, (int)node->op, node->src, GGML_MAX_SRC,
         node->op_params, sizeof(node->op_params), node
     };
-    const ops_kernel_entry* kernel = select_kernel(registered, request);
-    if (!kernel) {
-        return ops_status::error(ops_status_code::not_handled, "no compatible kernel");
+    ops_kernel_entry selected_kernel{};
+    {
+        std::shared_lock<std::shared_mutex> lock(g_registry_mutex);
+        const registered_backend* registered = find_ops_backend_locked(ggml_backend_name(backend));
+        const ops_kernel_entry* kernel = select_kernel(registered, request);
+        if (!kernel) {
+            return ops_status::error(ops_status_code::not_handled, "no compatible kernel");
+        }
+        selected_kernel = *kernel;
     }
     const ops_execution_context context = { backend, device, nullptr, nullptr, 0 };
     // Backend kernels may throw (e.g. sycl::exception at submit); letting that
@@ -161,14 +165,14 @@ static ops_status execute_ops_kernel_impl(ggml_backend_t backend, struct ggml_te
     try {
         if (take_lane) {
             ops_backend_lane_guard lane(backend);
-            return kernel->execute(context, node);
+            return selected_kernel.execute(context, node);
         }
-        return kernel->execute(context, node);
+        return selected_kernel.execute(context, node);
     } catch (const std::exception& e) {
-        std::cerr << "[ggml-ops-ext] kernel '" << kernel->name << "' threw: " << e.what() << std::endl;
+        std::cerr << "[ggml-ops-ext] kernel '" << selected_kernel.name << "' threw: " << e.what() << std::endl;
         return ops_status::error(ops_status_code::execution_failed, "kernel threw an exception");
     } catch (...) {
-        std::cerr << "[ggml-ops-ext] kernel '" << kernel->name << "' threw an unknown exception" << std::endl;
+        std::cerr << "[ggml-ops-ext] kernel '" << selected_kernel.name << "' threw an unknown exception" << std::endl;
         return ops_status::error(ops_status_code::execution_failed, "kernel threw an exception");
     }
 }
@@ -189,15 +193,51 @@ ops_backend_lane_guard::~ops_backend_lane_guard() {
     if (lane_) static_cast<std::recursive_mutex*>(lane_)->unlock();
 }
 
+static bool graph_has_virtual_ops(struct ggml_cgraph* graph) {
+    if (!graph) return false;
+    const int n_nodes = ggml_graph_n_nodes(graph);
+    struct ggml_tensor** nodes = ggml_graph_nodes(graph);
+    if (!nodes) return false;
+    for (int i = 0; i < n_nodes; ++i) {
+        if (ops_is_virt_op(nodes[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ops_hook_guard {
+    bool active = false;
+    explicit ops_hook_guard(struct ggml_cgraph* graph) {
+        if (graph_has_virtual_ops(graph)) {
+            acquire_ops_hook();
+            active = true;
+        }
+    }
+    ~ops_hook_guard() {
+        if (active) {
+            release_ops_hook();
+        }
+    }
+};
+
 enum ggml_status ops_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph* graph) {
     if (!backend || !graph) return GGML_STATUS_FAILED;
+    ops_hook_guard hook_guard(graph);
     ops_backend_lane_guard lane(backend);
-    return ggml_backend_graph_compute(backend, graph);
+    tl_ops_vtable_failed = false;
+    const enum ggml_status status = ggml_backend_graph_compute(backend, graph);
+    if (tl_ops_vtable_failed) {
+        tl_ops_vtable_failed = false;
+        return GGML_STATUS_FAILED;
+    }
+    return status;
 }
 
 enum ggml_status ops_backend_sched_graph_compute(ggml_backend_sched_t sched,
                                                  struct ggml_cgraph* graph) {
     if (!sched || !graph) return GGML_STATUS_FAILED;
+    ops_hook_guard hook_guard(graph);
     std::vector<ggml_backend_t> backends;
     const int count = ggml_backend_sched_get_n_backends(sched);
     for (int i = 0; i < count; ++i) {
@@ -214,15 +254,20 @@ enum ggml_status ops_backend_sched_graph_compute(ggml_backend_sched_t sched,
         lanes.push_back(backend_lane(backend));
         lanes.back()->lock();
     }
+    tl_ops_vtable_failed = false;
     const enum ggml_status status = ggml_backend_sched_graph_compute(sched, graph);
     for (auto it = lanes.rbegin(); it != lanes.rend(); ++it) (*it)->unlock();
+    if (tl_ops_vtable_failed) {
+        tl_ops_vtable_failed = false;
+        return GGML_STATUS_FAILED;
+    }
     return status;
 }
 
-// The vtable signature cannot propagate a status, but a failed kernel leaves
-// dst uninitialized while the graph keeps running — never let that pass
-// silently.
+// The vtable signature cannot propagate a status directly, so flag the thread
+// failure state in addition to logging so graph compute fails cleanly.
 static void ops_vtable_report_failure(struct ggml_tensor* node, const ops_status& status) {
+    tl_ops_vtable_failed = true;
     std::cerr << "[ggml-ops-ext] kernel failed for op " << (int)node->op
               << " (node '" << node->name << "'): "
               << (status.message ? status.message : "unknown error")
@@ -246,10 +291,6 @@ static void ops_vtable_backend_adapter(ggml_backend_t backend, struct ggml_tenso
 void acquire_ops_hook() {
     std::lock_guard<std::mutex> lock(g_hook_mutex);
     if (g_hook_users++ == 0) {
-        {
-            std::lock_guard<std::mutex> registry_lock(g_registry_mutex);
-            g_registry_frozen.store(true, std::memory_order_release);
-        }
         for (int op = GGML_OP_OPS_VIRT_BASE; op < GGML_OP_OPS_VIRT_COUNT; ++op) {
             g_ggml_cpu_op_vtable[op] = ops_vtable_cpu_adapter;
             g_ggml_cuda_op_vtable[op] = ops_vtable_backend_adapter;

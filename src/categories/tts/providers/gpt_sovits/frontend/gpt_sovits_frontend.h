@@ -14,7 +14,7 @@ struct PhonemizerResult;
 
 struct ggml_context;
 typedef struct ggml_backend* ggml_backend_t;
-typedef struct ggml_gallocr* ggml_gallocr_t;
+namespace nn { class Workspace; }
 
 namespace gpt_sovits {
 
@@ -22,7 +22,10 @@ struct BertModel; // Forward declaration
 
 class GPTSoVITSFrontend : public ITextFrontend {
 public:
-    GPTSoVITSFrontend(const std::string& dict_dir);
+    GPTSoVITSFrontend(
+        const std::string& dict_dir,
+        const std::string& g2p_en_model_path = "",
+        const std::string& g2pw_model_path = "");
     ~GPTSoVITSFrontend() override;
 
     // Initialize phonemizer and pre-populate phone symbol dictionary
@@ -41,7 +44,11 @@ public:
     std::vector<int32_t> bert_tokenize(const std::string& text) const;
 
     // Split text paragraph into synthesis segments using target split method
-    std::vector<std::string> split_text(const std::string& text, const std::string& split_method) const override;
+    std::vector<std::string> split_text(
+        const std::string& text,
+        const std::string& split_method,
+        const std::string& language = "zh"
+    ) const override;
 
     // Full text preprocessing pipeline (Mixed-mode phonemization + BERT features extraction & alignment)
     bool process(
@@ -51,11 +58,13 @@ public:
         struct ggml_context* ctx_graph,
         ggml_backend_t bert_backend,
         FrontendResult& out_result,
-        ggml_gallocr_t galloc = nullptr
+        nn::Workspace* workspace = nullptr
     ) override;
 
 private:
     std::string dict_dir_;
+    std::string g2p_en_model_path_;
+    std::string g2pw_model_path_;
     std::unique_ptr<phonemizer::Phonemizer> phonemizer_;
     std::unordered_map<std::string, int32_t> phone_to_id_map_;
     std::unordered_map<std::string, int32_t> bert_vocab_;

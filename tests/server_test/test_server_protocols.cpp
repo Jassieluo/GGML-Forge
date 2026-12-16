@@ -2,12 +2,16 @@
 #include "audio/audio_io.h"
 #include "protocols/chat.h"
 #include "server_config.h"
+#include "speech_voices.h"
 
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
+#include <filesystem>
+#include <fstream>
+#include <chrono>
 
 namespace {
 
@@ -126,5 +130,53 @@ int main() {
     require(parse_server_config(5, context_arguments, context_config, error) &&
             context_config.llm_context == 131072,
         "server context size parsing failed");
+
+    const auto fixture = std::filesystem::temp_directory_path() /
+        ("forge-voices-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(fixture / "test" / "audios");
+    std::ofstream(fixture / "test" / "audios" / "happy.wav", std::ios::binary).write(
+        reinterpret_cast<const char*>(wav.data()), wav.size());
+    const auto voice_config = fixture / "test" / "config.json";
+    std::ofstream(voice_config) << R"({"name":"test","lang":"zh","emotions":{"happy":{"audio":"happy.wav","text":"hello"}}})";
+    std::map<std::string, SpeechVoice> voices;
+    require(load_speech_voices(fixture, voices, error) && voices.size() == 1 &&
+        voices.at("test/happy").language == "zh" && voices.at("test/happy").text == "hello" &&
+        voices.at("test/happy").cache_directory == fixture / ".cache" / "reference_features",
+        "existing voice config was not loaded");
+    std::ofstream(fixture / "outside.wav", std::ios::binary).put('x');
+    std::ofstream(voice_config) << R"({"lang":"zh","emotions":{"happy":{"audio":"../../outside.wav","text":"hello"}}})";
+    require(!load_speech_voices(fixture, voices, error) && voices.empty(), "voice audio escaped catalog directory");
+    std::ofstream(voice_config) << R"({"lang":"zh","emotions":{"happy":{"audio":"happy.wav","text":123}}})";
+    require(!load_speech_voices(fixture, voices, error) && voices.empty(), "non-string reference text was accepted");
+    std::filesystem::remove_all(fixture);
+
+    char tts_option[] = "--tts-model";
+    char voices_option[] = "--tts-voices";
+    char voices_directory[] = "voices";
+    char cache_option[] = "--tts-voice-cache";
+    char cache_size[] = "2";
+    char pending_option[] = "--tts-max-pending";
+    char pending_size[] = "3";
+    char* speech_arguments[] = {executable, tts_option, model, voices_option, voices_directory,
+        cache_option, cache_size, pending_option, pending_size};
+    require(parse_server_config(9, speech_arguments, config, error) && config.tts_voice_cache == 2 &&
+        config.tts_max_pending == 3 && config.tts_voices == std::vector<std::string>{"voices"}, "speech resource limits were not parsed");
+    require(!config.tts_reference_on_demand, "reference residency default changed");
+    char on_demand_option[] = "--tts-reference-on-demand";
+    char* on_demand_arguments[] = {executable, tts_option, model, voices_option, voices_directory,
+        on_demand_option};
+    require(parse_server_config(6, on_demand_arguments, config, error) && config.tts_reference_on_demand,
+        "on-demand reference encoders option was not parsed");
+    char second_directory[] = "other-workspace";
+    char* multiple_arguments[] = {executable, tts_option, model, voices_option, voices_directory,
+        voices_option, second_directory};
+    require(parse_server_config(7, multiple_arguments, config, error) &&
+        config.tts_voices == std::vector<std::string>{"voices", "other-workspace"},
+        "multiple workspace catalogs were not retained");
+    char zero[] = "0";
+    speech_arguments[6] = zero;
+    require(!parse_server_config(9, speech_arguments, config, error), "zero voice cache limit was accepted");
+    char* no_tts_arguments[] = {executable, model_option, model, voices_option, voices_directory};
+    require(!parse_server_config(5, no_tts_arguments, config, error), "voice catalog without TTS model was accepted");
     return 0;
 }

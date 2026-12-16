@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "nn/core/types.h"
+#include "nn/core/workspace.h"
 
 #include <array>
 #include <cstddef>
@@ -90,6 +91,8 @@ public:
 
     ggml_context* native_handle() noexcept { return context_; }
     const ggml_context* native_handle() const noexcept { return context_; }
+    const ComputePolicy& compute_policy() const noexcept { return compute_policy_; }
+    void set_compute_policy(const ComputePolicy& policy) noexcept { compute_policy_ = policy; }
 
     ggml_tensor* empty(const std::string& name, const Shape& shape, ggml_type type) {
         return create_tensor(name, shape, type);
@@ -242,6 +245,7 @@ private:
 
     ggml_context* context_ = nullptr;
     bool owns_context_ = true;
+    ComputePolicy compute_policy_{};
     std::unordered_set<ggml_tensor*> tensors_;
     std::unordered_map<ggml_tensor*, Binding> bindings_;
 

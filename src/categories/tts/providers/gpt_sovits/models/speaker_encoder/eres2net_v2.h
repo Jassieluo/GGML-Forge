@@ -70,14 +70,15 @@ public:
 
 class ERes2NetV2Runner {
 public:
-    ERes2NetV2Runner(ERes2NetV2& model, ggml_backend_t backend)
-        : model_(model), backend_(backend) {}
+    ERes2NetV2Runner(ERes2NetV2& model, ggml_backend_t backend, nn::Workspace* workspace = nullptr)
+        : model_(model), backend_(backend), workspace_(workspace) {}
 
     bool encode(const std::vector<float>& fbank, int frame_count, std::vector<float>& embedding);
 
 private:
     ERes2NetV2& model_;
     ggml_backend_t backend_ = nullptr;
+    nn::Workspace* workspace_ = nullptr;
 };
 
 } // namespace gpt_sovits

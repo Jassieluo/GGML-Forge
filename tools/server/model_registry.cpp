@@ -1,10 +1,23 @@
 #include "model_registry.h"
 #include "protocols/chat.h"
+#include "audio/audio_io.h"
 
 #include <algorithm>
 #include <cstring>
 
 namespace forge::server {
+
+namespace {
+struct SpeechAdmission {
+    std::atomic<uint32_t>& pending;
+    bool admitted;
+    SpeechAdmission(std::atomic<uint32_t>& counter, uint32_t limit)
+        : pending(counter), admitted(counter.fetch_add(1) < limit) {
+        if (!admitted) pending.fetch_sub(1);
+    }
+    ~SpeechAdmission() { if (admitted) pending.fetch_sub(1); }
+};
+} // namespace
 
 ModelRegistry::~ModelRegistry() {
 #if FORGE_SERVER_HAS_VISUAL
@@ -12,6 +25,7 @@ ModelRegistry::~ModelRegistry() {
     visual_runtime_free(visual_runtime_);
 #endif
 #if FORGE_SERVER_HAS_TTS
+    cached_voices_.clear();
     tts_free_model(tts_model_);
     tts_runtime_free(tts_runtime_);
 #endif
@@ -82,11 +96,33 @@ bool ModelRegistry::initialize(const ServerConfig& config, std::string& error) {
 
 #if FORGE_SERVER_HAS_TTS
     if (!config.tts_model.empty()) {
+        if (config.tts_voice_cache == 0 || config.tts_max_pending == 0) {
+            error = "TTS cache and pending limits must be positive"; return false;
+        }
+        voice_cache_limit_ = config.tts_voice_cache;
+        speech_pending_limit_ = config.tts_max_pending;
+        for (const auto& directory : config.tts_voices) {
+            std::map<std::string, SpeechVoice> catalog;
+            if (!load_speech_voices(std::filesystem::u8path(directory), catalog, error)) return false;
+            for (auto& entry : catalog) {
+                if (!speech_voices_.emplace(entry.first, std::move(entry.second)).second) {
+                    error = "duplicate speech voice across catalogs: " + entry.first;
+                    return false;
+                }
+            }
+        }
         tts_runtime_params runtime = tts_runtime_default_params();
         runtime.device = config.device.c_str();
         runtime.n_threads = config.threads;
-        runtime.max_concurrency = config.max_concurrency;
+        // The HTTP service deliberately synthesizes one utterance at a time.
+        runtime.max_concurrency = 1;
         tts_runtime_ = tts_runtime_create(runtime);
+        if (tts_runtime_ && config.tts_reference_on_demand) {
+            if (!tts_runtime_set_component_policy(tts_runtime_, "hubert", nullptr, TTS_COMPONENT_ON_DEMAND) ||
+                !tts_runtime_set_component_policy(tts_runtime_, "speaker_encoder", nullptr, TTS_COMPONENT_ON_DEMAND)) {
+                error = "failed to configure on-demand reference encoders"; return false;
+            }
+        }
         tts_model_ = tts_runtime_ ? tts_load_model(tts_runtime_, config.tts_model.c_str()) : nullptr;
         if (!tts_model_) { error = "failed to load TTS model"; return false; }
         served_models_.push_back({tts_model_get_name(tts_model_), "tts", tts_model_get_provider(tts_model_)});
@@ -268,6 +304,58 @@ bool ModelRegistry::transcribe(
 #endif
 
 #if FORGE_SERVER_HAS_TTS
+std::vector<std::string> ModelRegistry::speech_voices() const {
+    std::vector<std::string> result;
+    for (const auto& entry : speech_voices_) result.push_back(entry.first);
+    return result;
+}
+
+std::shared_ptr<tts_session> ModelRegistry::get_speech_voice_locked(
+    const std::string& voice, std::string& error, int* status) {
+    const auto configured = speech_voices_.find(voice);
+    if (configured == speech_voices_.end()) {
+        error = "unknown speech voice";
+        if (status) *status = 400;
+        return {};
+    }
+    const auto cached = cached_voices_.find(voice);
+    if (cached != cached_voices_.end()) {
+        cached->second.used = ++voice_clock_;
+        return cached->second.session;
+    }
+    // Evict before preparing another voice: at most the configured number of
+    // reference sessions exists, including a newly prepared one.
+    if (cached_voices_.size() >= voice_cache_limit_) {
+        const auto oldest = std::min_element(cached_voices_.begin(), cached_voices_.end(),
+            [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+        cached_voices_.erase(oldest);
+    }
+    const auto& reference = configured->second;
+    std::vector<float> audio;
+    uint32_t sample_rate = 0;
+    if (!forge::media::load_wav_mono(reference.audio, audio, sample_rate, error)) return {};
+    std::shared_ptr<tts_session> session(tts_create_session(tts_model_), tts_free_session);
+    if (!session || !tts_session_set_reference(session.get(), audio.data(), audio.size(),
+            static_cast<int32_t>(sample_rate), reference.text.c_str(), reference.language.c_str()) ||
+        !tts_session_prepare_reference(session.get(), reference.cache_directory.u8string().c_str())) {
+        error = "failed to prepare speech voice reference"; return {};
+    }
+    cached_voices_.emplace(voice, CachedVoice{session, ++voice_clock_});
+    return session;
+}
+
+bool ModelRegistry::prepare_speech_voice(const std::string& voice, std::string& error, int& status) {
+    status = 500;
+    error.clear();
+    if (!tts_model_) { error = "no TTS model is loaded"; return false; }
+    SpeechAdmission admission(speech_pending_, speech_pending_limit_);
+    if (!admission.admitted) { status = 429; error = "TTS queue is full"; return false; }
+    std::lock_guard<std::mutex> lock(tts_mutex_);
+    const bool ok = static_cast<bool>(get_speech_voice_locked(voice, error, &status));
+    if (ok) status = 200;
+    return ok;
+}
+
 bool ModelRegistry::synthesize(
     const std::string& text,
     const std::string& language,
@@ -275,29 +363,46 @@ bool ModelRegistry::synthesize(
     const SpeechReference* reference,
     std::vector<float>& audio,
     int32_t& sample_rate,
-    std::string& error
+    std::string& error,
+    const std::string& voice,
+    int* status,
+    float max_output_seconds
 ) {
     audio.clear();
     sample_rate = 0;
     error.clear();
+    if (status) *status = 500;
     if (!tts_model_) { error = "no TTS model is loaded"; return false; }
+    if (!voice.empty() && reference) {
+        error = "voice and reference_audio cannot be combined";
+        if (status) *status = 400;
+        return false;
+    }
+    SpeechAdmission admission(speech_pending_, speech_pending_limit_);
+    if (!admission.admitted) {
+        error = "TTS queue is full";
+        if (status) *status = 429;
+        return false;
+    }
     std::lock_guard<std::mutex> lock(tts_mutex_);
-    tts_session_ptr session = tts_create_session(tts_model_);
-    if (!session) { error = "failed to create TTS session"; return false; }
+    std::shared_ptr<tts_session> session = voice.empty()
+        ? std::shared_ptr<tts_session>(tts_create_session(tts_model_), tts_free_session)
+        : get_speech_voice_locked(voice, error, status);
+    if (!session) { if (error.empty()) error = "failed to create TTS session"; return false; }
     if (reference && !tts_session_set_reference(
-            session, reference->audio.data(), reference->audio.size(), reference->sample_rate,
+            session.get(), reference->audio.data(), reference->audio.size(), reference->sample_rate,
             reference->text.c_str(), reference->language.c_str())) {
-        tts_free_session(session);
         error = "failed to attach TTS voice reference";
         return false;
     }
+    tts_session_set_float_option(session.get(), "max_output_seconds", max_output_seconds);
     int32_t count = 0;
     const float* samples = tts_synthesize(
-        session, text.c_str(), language.c_str(), speed, &count);
-    sample_rate = tts_session_get_output_sample_rate(session);
+        session.get(), text.c_str(), language.c_str(), speed, &count);
+    sample_rate = tts_session_get_output_sample_rate(session.get());
     if (samples && count > 0 && sample_rate > 0) audio.assign(samples, samples + count);
-    tts_free_session(session);
     if (audio.empty()) error = "TTS synthesis failed";
+    else if (status) *status = 200;
     return !audio.empty();
 }
 #endif

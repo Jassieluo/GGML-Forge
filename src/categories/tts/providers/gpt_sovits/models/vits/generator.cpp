@@ -105,10 +105,11 @@ ggml_tensor* Generator::forward(
         x = ggml_scale(ctx, sum, 1.0f / 3.0f);
     }
     x = alias_free ? post_activation_->forward(context, x, backend)
-                   : ggml_leaky_relu(ctx, x, classic ? 0.01f : 0.1f, false);
+                   : ggml_leaky_relu(ctx, x, 0.01f, false);
     x = nn::F::conv1d_no_transpose(
         ctx, x, post.weight.tensor(), post.bias.local_tensor(), 1, 3, 1, 1, backend);
-    return ggml_tanh(ctx, ggml_cont(ctx, ggml_transpose(ctx, x)));
+    ggml_tensor* y = ggml_cont(ctx, ggml_transpose(ctx, x));
+    return alias_free ? ggml_clamp(ctx, y, -1.0f, 1.0f) : ggml_tanh(ctx, y);
 }
 
 } // namespace gpt_sovits::vits

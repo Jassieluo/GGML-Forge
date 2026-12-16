@@ -7,26 +7,29 @@
 
 namespace nn {
 
-Executor::Executor(ggml_backend_t backend)
-    : backend_(backend) {
+Executor::Executor(ggml_backend_t backend, Workspace* workspace, ComputePolicy policy)
+    : backend_(backend), policy_(policy) {
     if (backend_ == nullptr) {
         throw std::invalid_argument("nn::Executor backend cannot be null");
     }
-    allocator_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-    if (allocator_ == nullptr) {
-        throw std::runtime_error("failed to create graph allocator for nn::Executor");
+    if (workspace != nullptr) {
+        if (!*workspace) {
+            throw std::invalid_argument("nn::Executor workspace cannot be empty");
+        }
+        active_workspace_ = workspace;
+    } else {
+        owned_workspace_ = std::make_unique<Workspace>(backend_);
+        active_workspace_ = owned_workspace_.get();
     }
 }
 
-Executor::~Executor() {
-    if (allocator_ != nullptr) {
-        ggml_gallocr_free(allocator_);
-    }
-}
+Executor::~Executor() = default;
 
 Executor::Executor(Executor&& other) noexcept
     : backend_(std::exchange(other.backend_, nullptr)),
-      allocator_(std::exchange(other.allocator_, nullptr)),
+      owned_workspace_(std::move(other.owned_workspace_)),
+      active_workspace_(std::exchange(other.active_workspace_, nullptr)),
+      policy_(other.policy_),
       prepared_context_(std::exchange(other.prepared_context_, nullptr)),
       prepared_graph_(std::exchange(other.prepared_graph_, nullptr)) {}
 
@@ -34,11 +37,10 @@ Executor& Executor::operator=(Executor&& other) noexcept {
     if (this == &other) {
         return *this;
     }
-    if (allocator_ != nullptr) {
-        ggml_gallocr_free(allocator_);
-    }
     backend_ = std::exchange(other.backend_, nullptr);
-    allocator_ = std::exchange(other.allocator_, nullptr);
+    owned_workspace_ = std::move(other.owned_workspace_);
+    active_workspace_ = std::exchange(other.active_workspace_, nullptr);
+    policy_ = other.policy_;
     prepared_context_ = std::exchange(other.prepared_context_, nullptr);
     prepared_graph_ = std::exchange(other.prepared_graph_, nullptr);
     return *this;
@@ -49,13 +51,13 @@ const char* Executor::name() const noexcept {
 }
 
 void Executor::prepare(Context& context, ggml_cgraph* graph) {
-    if (backend_ == nullptr || allocator_ == nullptr) {
+    if (backend_ == nullptr || active_workspace_ == nullptr) {
         throw std::logic_error("cannot use a moved-from nn::Executor");
     }
     if (graph == nullptr) {
         throw std::invalid_argument("graph cannot be null");
     }
-    if (!ggml_gallocr_alloc_graph(allocator_, graph)) {
+    if (!active_workspace_->alloc(graph)) {
         throw std::runtime_error(std::string("failed to allocate graph on backend ") + name());
     }
     prepared_context_ = context.native_handle();
@@ -63,7 +65,7 @@ void Executor::prepare(Context& context, ggml_cgraph* graph) {
 }
 
 void Executor::check_prepared(const Context& context, const ggml_cgraph* graph) const {
-    if (backend_ == nullptr || allocator_ == nullptr) {
+    if (backend_ == nullptr || active_workspace_ == nullptr) {
         throw std::logic_error("cannot use a moved-from nn::Executor");
     }
     if (graph == nullptr) {
@@ -99,7 +101,7 @@ void Executor::reset() noexcept {
 }
 
 size_t Executor::buffer_size() const noexcept {
-    return allocator_ != nullptr ? ggml_gallocr_get_buffer_size(allocator_, 0) : 0;
+    return active_workspace_ != nullptr ? active_workspace_->buffer_size(0) : 0;
 }
 
 } // namespace nn

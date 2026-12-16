@@ -45,6 +45,8 @@ void print_usage(const char* executable) {
         << "  --device <name>      auto, cpu, or an exact backend device name\n"
         << "  --threads <count>    CPU workers per execution lane\n"
         << "  --cfm-steps <count>  Provider option for CFM-based models\n"
+        << "  --cfg-rate <rate>    Classifier-free guidance rate for V5 CFM\n"
+        << "  --cache-dit <mode>   DBCache mode for CFM (off, auto, f4, f8, f16)\n"
         << "  --speed <factor>     Speech speed (default: 1.0)\n"
         << "  --out <wav>          Output path (default: scratch/output.wav)\n";
 }
@@ -75,6 +77,8 @@ int main(int argc, char** argv) {
     uint32_t threads = 4;
     float speed = 1.0f;
     int cfm_steps = 0;
+    float cfg_rate = -1.0f;
+    std::string cache_dit;
 
     for (size_t i = 1; i < args.size(); ++i) {
         const auto take = [&](std::string& output) -> bool {
@@ -92,6 +96,8 @@ int main(int argc, char** argv) {
         else if (args[i] == "--out") { if (!take(output_path)) return 2; }
         else if (args[i] == "--threads" && i + 1 < args.size()) threads = static_cast<uint32_t>(std::stoul(args[++i]));
         else if (args[i] == "--cfm-steps" && i + 1 < args.size()) cfm_steps = std::stoi(args[++i]);
+        else if (args[i] == "--cfg-rate" && i + 1 < args.size()) cfg_rate = std::stof(args[++i]);
+        else if (args[i] == "--cache-dit") { if (!take(cache_dit)) return 2; }
         else if (args[i] == "--speed" && i + 1 < args.size()) speed = std::stof(args[++i]);
         else if (args[i] == "--cpu") device = "cpu";
         else if (args[i] == "--help" || args[i] == "-h") { print_usage(args[0].c_str()); return 0; }
@@ -131,6 +137,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (cfm_steps > 0) tts_session_set_float_option(session.get(), "cfm_steps", static_cast<float>(cfm_steps));
+    if (cfg_rate >= 0.0f) tts_session_set_float_option(session.get(), "cfg_rate", cfg_rate);
+    if (!cache_dit.empty()) tts_session_set_string_option(session.get(), "cache_dit", cache_dit.c_str());
 
     int32_t sample_count = 0;
     const auto start = std::chrono::steady_clock::now();

@@ -235,6 +235,16 @@ bool tts_session_set_reference(
     return session->session->set_reference(reference);
 }
 
+bool tts_session_prepare_reference(tts_session_ptr session, const char* cache_directory) {
+    if (!session || !session->session) return false;
+    try {
+        return session->session->prepare_reference(cache_directory ? cache_directory : "");
+    } catch (const std::exception& error) {
+        std::cerr << "[TTS Core] Reference preparation failed: " << error.what() << '\n';
+        return false;
+    }
+}
+
 bool tts_session_set_float_option(tts_session_ptr session, const char* name, float value) {
     if (!session || !name || name[0] == '\0' || !std::isfinite(value)) return false;
     session->float_params[name] = value;

@@ -51,7 +51,20 @@ The returned audio is mono float32 data owned by the session. It remains valid
 until the next synthesis on that session. Obtain its sample rate with
 `tts_session_get_output_sample_rate`.
 
-## Streaming
+## Preparing reusable reference features
+
+After `tts_session_set_reference`, call
+`tts_session_prepare_reference(session, cache_directory)` to encode the
+reference without synthesizing a target sentence. A null/empty directory keeps
+features in memory only. A local, application-controlled directory enables
+provider-owned persistence. GPT-SoVITS uses the existing `.features.bin` format
+and rejects stale/incompatible entries. Unsupported providers return false.
+Keep the session for subsequent utterances; setting a reference again clears
+its prepared state. A fresh session can set the same reference and prepare
+against the same directory to reuse disk features. Do not expose arbitrary
+server filesystem paths as HTTP parameters.
+
+## Streaming audio
 
 Use `tts_synthesize_streaming` only when
 `tts_model_get_capabilities(model).streaming` is true. The chunk callback must

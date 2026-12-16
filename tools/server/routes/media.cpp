@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cmath>
 
 namespace forge::server {
 namespace {
@@ -65,15 +66,58 @@ void register_media_routes(httplib::Server& server, ModelRegistry& registry) {
 
 #if FORGE_SERVER_HAS_TTS
     if (registry.has_category("tts")) {
+        server.Get("/forge/v1/audio/voices", [&](const httplib::Request&, httplib::Response& response) {
+            json_response(response, {{"voices", registry.speech_voices()}});
+        });
+        server.Post("/forge/v1/audio/voices/prepare", [&](const httplib::Request& http, httplib::Response& response) {
+            Json body;
+            if (!parse_json_body(http, body, response)) return;
+            if (!body.contains("voice") || !body["voice"].is_string() || body["voice"].get<std::string>().empty()) {
+                error_response(response, 400, "voice must name a configured speech voice"); return;
+            }
+            std::string error;
+            int status = 500;
+            if (!registry.prepare_speech_voice(body["voice"].get<std::string>(), error, status)) {
+                error_response(response, status, error, status == 400 ? "invalid_request_error" : "server_error"); return;
+            }
+            json_response(response, {{"voice", body["voice"]}, {"ready", true}});
+        });
         server.Post("/v1/audio/speech", [&](const httplib::Request& http, httplib::Response& response) {
+            if (http.body.size() > 20ull * 1024 * 1024) {
+                error_response(response, 413, "speech request is too large"); return;
+            }
             Json body;
             if (!parse_json_body(http, body, response)) return;
             if (!body.contains("input") || !body["input"].is_string()) {
                 error_response(response, 400, "input must be a string"); return;
             }
             const std::string text = body["input"].get<std::string>();
+            if (text.empty() || text.size() > 8000) {
+                error_response(response, 400, "input must contain 1 to 8000 UTF-8 bytes"); return;
+            }
+            for (const char* field : {"language", "voice", "reference_text", "reference_language"}) {
+                if (body.contains(field) && !body[field].is_string()) {
+                    error_response(response, 400, std::string(field) + " must be a string"); return;
+                }
+            }
+            if (body.contains("speed") && !body["speed"].is_number()) {
+                error_response(response, 400, "speed must be a number"); return;
+            }
             const std::string language = body.value("language", "auto");
             const float speed = body.value("speed", 1.0f);
+            if (body.contains("max_output_seconds") && (!body["max_output_seconds"].is_number() ||
+                !std::isfinite(body["max_output_seconds"].get<float>()) || body["max_output_seconds"].get<float>() < 1 ||
+                body["max_output_seconds"].get<float>() > 20)) {
+                error_response(response, 400, "max_output_seconds must be between 1 and 20"); return;
+            }
+            const float max_output_seconds = body.value("max_output_seconds", 0.f);
+            if (!std::isfinite(speed) || speed <= 0.0f) {
+                error_response(response, 400, "speed must be positive and finite"); return;
+            }
+            const std::string voice = body.value("voice", "");
+            if (!voice.empty() && body.contains("reference_audio")) {
+                error_response(response, 400, "voice and reference_audio cannot be combined"); return;
+            }
             SpeechReference reference;
             const SpeechReference* reference_ptr = nullptr;
             if (body.contains("reference_audio")) {
@@ -88,8 +132,9 @@ void register_media_routes(httplib::Server& server, ModelRegistry& registry) {
             std::vector<float> audio;
             int32_t sample_rate = 0;
             std::string error;
-            if (!registry.synthesize(text, language, speed, reference_ptr, audio, sample_rate, error)) {
-                error_response(response, 500, error, "server_error"); return;
+            int status = 500;
+            if (!registry.synthesize(text, language, speed, reference_ptr, audio, sample_rate, error, voice, &status, max_output_seconds)) {
+                error_response(response, status, error, status == 400 ? "invalid_request_error" : "server_error"); return;
             }
             std::vector<uint8_t> wav;
             if (sample_rate <= 0 || !forge::media::encode_wav_pcm16_mono(

@@ -470,5 +470,43 @@ __global__ void quantized_conv_transpose_1d_scalar_kernel(
         n * output_nb2 + oc * output_nb1 + ow * output_nb0) = static_cast<T>(sum);
 }
 
+template <ggml_type WeightType, typename DstT>
+__global__ void dequantize_conv1d_weight_kernel(
+    const void* weight,
+    DstT* dst,
+    int64_t input_channels_per_group,
+    int64_t kernel,
+    int64_t output_channels
+) {
+    const int64_t total = output_channels * input_channels_per_group * kernel;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t kw = idx % kernel;
+    const int64_t tmp = idx / kernel;
+    const int64_t ic = tmp % input_channels_per_group;
+    const int64_t oc = tmp / input_channels_per_group;
+    dst[idx] = static_cast<DstT>(
+        load_quantized_row_value<WeightType>(weight, oc * kernel + kw, ic, input_channels_per_group));
+}
+
+template <ggml_type WeightType, typename DstT>
+__global__ void dequantize_conv_transpose1d_weight_kernel(
+    const void* weight,
+    DstT* dst,
+    int64_t output_channels_per_group,
+    int64_t kernel,
+    int64_t input_channels
+) {
+    const int64_t total = input_channels * output_channels_per_group * kernel;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t kw = idx % kernel;
+    const int64_t tmp = idx / kernel;
+    const int64_t oc = tmp % output_channels_per_group;
+    const int64_t ic = tmp / output_channels_per_group;
+    dst[idx] = static_cast<DstT>(
+        load_quantized_row_value<WeightType>(weight, ic * kernel + kw, oc, output_channels_per_group));
+}
+
 } // namespace cuda
 } // namespace ggml_ops_ext

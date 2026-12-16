@@ -102,6 +102,78 @@ __global__ void kv_cache_update_result(int32_t *result, const int32_t *position,
   *result = *position + count;
 }
 
+template <typename Source, typename Destination>
+__global__ void kv_cache_copy_kv_and_result_kernel(
+    void *cache_k, const void *values_k, void *cache_v, const void *values_v,
+    const int32_t *position, int32_t *result, int64_t width,
+    int64_t value_length, int64_t heads, int64_t rows, int64_t capacity,
+    size_t k_cache_nb1, size_t k_cache_nb2, size_t k_cache_nb3,
+    size_t v_cache_nb1, size_t v_cache_nb2, size_t v_cache_nb3,
+    size_t k_val_nb0, size_t k_val_nb1, size_t k_val_nb2, size_t k_val_nb3,
+    size_t v_val_nb0, size_t v_val_nb1, size_t v_val_nb2, size_t v_val_nb3) {
+  const int64_t index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int32_t pos = *position;
+  if (index == 0) {
+    *result = pos + static_cast<int32_t>(value_length);
+  }
+  const int64_t per_tensor = rows * width;
+  if (index >= 2 * per_tensor) {
+    return;
+  }
+  const bool is_v = index >= per_tensor;
+  const int64_t local_index = is_v ? (index - per_tensor) : index;
+  const int64_t channel = local_index % width;
+  int64_t row = local_index / width;
+  const int64_t token = row % value_length;
+  row /= value_length;
+  const int64_t head = row % heads;
+  const int64_t batch = row / heads;
+  const int32_t target = pos + static_cast<int32_t>(token);
+  if (target < 0 || target >= capacity) {
+    return;
+  }
+  if (!is_v) {
+    const char *src = static_cast<const char *>(values_k) + batch * k_val_nb3 +
+                      head * k_val_nb2 + token * k_val_nb1 + channel * k_val_nb0;
+    char *dst = static_cast<char *>(cache_k) + batch * k_cache_nb3 +
+                head * k_cache_nb2 + target * k_cache_nb1;
+    reinterpret_cast<Destination *>(dst)[channel] =
+        static_cast<Destination>(*reinterpret_cast<const Source *>(src));
+  } else {
+    const char *src = static_cast<const char *>(values_v) + batch * v_val_nb3 +
+                      head * v_val_nb2 + token * v_val_nb1 + channel * v_val_nb0;
+    char *dst = static_cast<char *>(cache_v) + batch * v_cache_nb3 +
+                head * v_cache_nb2 + target * v_cache_nb1;
+    reinterpret_cast<Destination *>(dst)[channel] =
+        static_cast<Destination>(*reinterpret_cast<const Source *>(src));
+  }
+}
+
+template <typename Source, typename Destination>
+static bool launch_fused_kv_copy(cudaStream_t stream,
+                                 const ops_kv_cache_update_params &params,
+                                 ggml_tensor *node) {
+  const ggml_tensor *nk = params.new_k;
+  const ggml_tensor *nv = params.new_v;
+  const ggml_tensor *ck = params.cache_k;
+  const ggml_tensor *cv = params.cache_v;
+  const int64_t rows = nk->ne[3] * nk->ne[2] * nk->ne[1];
+  const int64_t total = 2 * rows * nk->ne[0];
+  constexpr int threads = 256;
+  const unsigned blocks =
+      total > 0 ? static_cast<unsigned>((total + threads - 1) / threads) : 1u;
+  kv_cache_copy_kv_and_result_kernel<Source, Destination>
+      <<<blocks, threads, 0, stream>>>(
+          ck->data, nk->data, cv->data, nv->data,
+          static_cast<const int32_t *>(params.position->data),
+          static_cast<int32_t *>(node->data), nk->ne[0], nk->ne[1],
+          nk->ne[2], rows, ck->ne[1], ck->nb[1], ck->nb[2], ck->nb[3],
+          cv->nb[1], cv->nb[2], cv->nb[3], nk->nb[0], nk->nb[1], nk->nb[2],
+          nk->nb[3], nv->nb[0], nv->nb[1], nv->nb[2], nv->nb[3]);
+  return cudaGetLastError() == cudaSuccess;
+}
+
 template <typename Source>
 static bool launch_cache_update(cudaStream_t stream, ggml_tensor *cache,
                                 const ggml_tensor *values,
@@ -159,6 +231,27 @@ bool ggml_cuda_op_kv_cache_update_entry(ggml_backend_t backend,
   cudaStream_t stream =
       static_cast<cudaStream_t>(ggml_ops_ext_bridge_cuda_get_stream(backend));
   CUDA_CHECK(cudaSetDevice(device));
+  if (params.cache_k->type == params.cache_v->type &&
+      (params.cache_k->type == GGML_TYPE_F16 ||
+       params.cache_k->type == GGML_TYPE_F32) &&
+      params.new_k->type == params.new_v->type &&
+      (params.new_k->type == GGML_TYPE_F16 ||
+       params.new_k->type == GGML_TYPE_F32) &&
+      params.cache_k->ne[1] == params.cache_v->ne[1] &&
+      params.new_k->ne[0] == params.new_v->ne[0] &&
+      params.new_k->ne[1] == params.new_v->ne[1] &&
+      params.new_k->ne[2] == params.new_v->ne[2] &&
+      params.new_k->ne[3] == params.new_v->ne[3]) {
+    const bool ok =
+        params.new_k->type == GGML_TYPE_F32
+            ? (params.cache_k->type == GGML_TYPE_F16
+                   ? launch_fused_kv_copy<float, half>(stream, params, node)
+                   : launch_fused_kv_copy<float, float>(stream, params, node))
+            : (params.cache_k->type == GGML_TYPE_F16
+                   ? launch_fused_kv_copy<half, half>(stream, params, node)
+                   : launch_fused_kv_copy<half, float>(stream, params, node));
+    return ok;
+  }
   const bool k_ok =
       params.new_k->type == GGML_TYPE_F32
           ? launch_cache_update<float>(stream, params.cache_k, params.new_k,

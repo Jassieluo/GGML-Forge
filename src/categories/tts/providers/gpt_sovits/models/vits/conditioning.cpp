@@ -17,9 +17,10 @@ ggml_tensor* TemporalGLU::forward(
         ctx, transposed, w, nullptr, 1, padding, 1, 1, backend);
     conv = ggml_cont(ctx, ggml_transpose(ctx, conv));
     conv = ggml_add(ctx, conv, ggml_reshape_2d(ctx, bias.tensor(), bias.tensor()->ne[0], 1));
-    ggml_tensor* lhs = ggml_view_2d(ctx, conv, channels, conv->ne[1], conv->nb[1], 0);
-    ggml_tensor* rhs = ggml_view_2d(
-        ctx, conv, channels, conv->ne[1], conv->nb[1], channels * sizeof(float));
+    ggml_tensor* lhs = ggml_cont(
+        ctx, ggml_view_2d(ctx, conv, channels, conv->ne[1], conv->nb[1], 0));
+    ggml_tensor* rhs = ggml_cont(ctx, ggml_view_2d(
+        ctx, conv, channels, conv->ne[1], conv->nb[1], channels * sizeof(float)));
     return ggml_add(ctx, x, ggml_mul(ctx, lhs, ggml_sigmoid(ctx, rhs)));
 }
 

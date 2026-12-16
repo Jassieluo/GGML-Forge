@@ -58,13 +58,14 @@ struct HubertModel : public nn::Module<HubertModel> {
 
 class HubertRunner {
 public:
-    HubertRunner(HubertModel& model, ggml_backend_t backend)
-        : model_(model), backend_(backend) {}
+    HubertRunner(HubertModel& model, ggml_backend_t backend, nn::Workspace* workspace = nullptr)
+        : model_(model), backend_(backend), workspace_(workspace) {}
     ggml_tensor* forward(ggml_context* output_context, const float* audio, int audio_length);
 
 private:
     HubertModel& model_;
     ggml_backend_t backend_ = nullptr;
+    nn::Workspace* workspace_ = nullptr;
 };
 
 } // namespace gpt_sovits

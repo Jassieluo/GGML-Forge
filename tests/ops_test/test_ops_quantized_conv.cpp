@@ -52,8 +52,9 @@ static bool run_case(
     ggml_type activation_type = GGML_TYPE_F32
 ) {
     constexpr int64_t kW = 3;
-    const int64_t c_in = qtype == GGML_TYPE_Q4_K ? 256 : 32;
-    const int64_t c_out = qtype == GGML_TYPE_Q4_K ? 256 : 32;
+    const int64_t ch = std::max<int64_t>(32, ggml_blck_size(qtype));
+    const int64_t c_in = ch;
+    const int64_t c_out = ch;
     constexpr int64_t batch = 1;
     const int64_t l_in = 8;
     const int stride = 1;
@@ -153,7 +154,7 @@ static bool run_case(
 
     float max_diff = 0.0f;
     for (size_t i = 0; i < actual.size(); ++i) max_diff = std::max(max_diff, std::abs(actual[i] - reference[i]));
-    const float tolerance = activation_type == GGML_TYPE_F16 && qtype == GGML_TYPE_Q4_K
+    const float tolerance = activation_type == GGML_TYPE_F16 && ggml_blck_size(qtype) >= 256
         ? 1.5e-2f
         : (activation_type == GGML_TYPE_F16 ? 4e-3f : 2e-3f);
     const bool passed = status == GGML_STATUS_SUCCESS && max_diff < tolerance;
@@ -177,7 +178,7 @@ static bool run_small_group_convt_case(
     constexpr int64_t groups = 4;
     constexpr int64_t input_channels_per_group = 2;
     constexpr int64_t input_channels = groups * input_channels_per_group;
-    const int64_t output_channels_per_group = qtype == GGML_TYPE_Q4_K ? 256 : 32;
+    const int64_t output_channels_per_group = std::max<int64_t>(32, ggml_blck_size(qtype));
     const int64_t output_channels = groups * output_channels_per_group;
     constexpr int64_t input_length = 32;
     constexpr int stride = 2;
@@ -392,7 +393,12 @@ int main(int argc, char** argv) {
             ggml_backend_free(backend);
             continue;
         }
-        for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        for (ggml_type type : {
+                GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
+                GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
+                GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
+                GGML_TYPE_MXFP4
+             }) {
             passed &= run_case(backend, name, type, false);
             passed &= run_case(backend, name, type, true);
             passed &= run_case(backend, name, type, false, GGML_TYPE_F16);

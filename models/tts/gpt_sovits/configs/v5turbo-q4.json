@@ -1,0 +1,15 @@
+{
+  "format": "tts-model",
+  "name": "GPT-SoVITS V5turbo Q4",
+  "provider": "gpt-sovits",
+  "models": {
+    "dict": "../resources/dictionaries",
+    "bert": "../weights/bert/bert_q4_k_m.gguf",
+    "hubert": "../weights/cnhubert/cnhubert_q4_k_m.gguf",
+    "t2s": "../weights/t2s/t2s_v3_q4_k_m.gguf",
+    "vits": "../weights/vits/vits_v5turbo_q4_k_m.gguf",
+    "g2p_en": "../weights/g2p_en/g2p_en_f16.gguf",
+    "g2pw": "../weights/g2pw/g2pw_q4_0.gguf"
+  },
+  "adapters": []
+}

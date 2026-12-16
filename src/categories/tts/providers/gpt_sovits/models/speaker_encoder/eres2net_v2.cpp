@@ -160,23 +160,23 @@ bool ERes2NetV2Runner::encode(
 ) {
     if (!backend_ || frame_count <= 0 ||
         fbank.size() != static_cast<size_t>(frame_count) * 80) return false;
-    nn::Context context(1024ull * 1024 * 1024, true);
+    nn::Context context(16 * 1024 * 1024, true);
+    context.set_compute_policy(nn::ComputePolicy::for_backend(backend_));
     ggml_tensor* input = context.input<float>(
         "speaker_encoder.fbank", {frame_count, 80, 1, 1}, nn::data::borrow(fbank));
     ggml_tensor* output = model_.forward(context, input);
     if (!output || ggml_nelements(output) != 20480) return false;
-    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(
-        context.native_handle(), backend_);
-    if (!buffer) return false;
-    context.materialize();
-    ggml_cgraph* graph = context.build(output, 65536);
-    const ggml_status status = ggml_ops_ext::ops_backend_graph_compute(backend_, graph);
-    if (status == GGML_STATUS_SUCCESS) {
+    ggml_cgraph* graph = context.build(output, 16384);
+    try {
+        nn::Executor executor(backend_, workspace_);
+        executor.prepare(context, graph);
+        executor.compute(context, graph);
         embedding.resize(20480);
         ggml_backend_tensor_get(output, embedding.data(), 0, embedding.size() * sizeof(float));
+        return true;
+    } catch (const std::exception&) {
+        return false;
     }
-    ggml_backend_buffer_free(buffer);
-    return status == GGML_STATUS_SUCCESS;
 }
 
 } // namespace gpt_sovits

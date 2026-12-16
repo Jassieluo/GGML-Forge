@@ -48,6 +48,7 @@ public:
     virtual ~ITTSSession() = default;
 
     virtual bool set_reference(const VoiceReference&) { return false; }
+    virtual bool prepare_reference(const std::string&) { return false; }
     virtual std::vector<float> synthesize(const SynthesisRequest& request) = 0;
     virtual bool synthesize_streaming(
         const SynthesisRequest& request,

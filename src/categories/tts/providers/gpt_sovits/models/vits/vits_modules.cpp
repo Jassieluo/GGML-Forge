@@ -88,7 +88,8 @@ ggml_tensor* ResidualCouplingLayer::forward(
     ggml_backend_t selected_backend = backend ? backend : this->backend;
     const int half_channels = static_cast<int>(x->ne[0] / 2);
     const size_t stride = x->ne[0] * sizeof(float);
-    ggml_tensor* x0 = ggml_view_2d(ctx, x, half_channels, x->ne[1], stride, 0);
+    ggml_tensor* x0 = ggml_cont(
+        ctx, ggml_view_2d(ctx, x, half_channels, x->ne[1], stride, 0));
     ggml_tensor* x1 = ggml_view_2d(
         ctx, x, half_channels, x->ne[1], stride, half_channels * sizeof(float));
 

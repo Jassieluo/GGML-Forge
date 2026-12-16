@@ -86,6 +86,11 @@ TTS_API bool tts_session_set_reference(
     const char* text,
     const char* language
 );
+// Pre-encode the current reference without generating speech. An optional local
+// directory enables provider-owned, model-specific persistent feature caching.
+// Repeated calls reuse prepared features. Unsupported providers return false.
+// The directory is application-controlled; never accept it from remote clients.
+TTS_API bool tts_session_prepare_reference(tts_session_ptr session, const char* cache_directory);
 // Provider-defined options are attached to subsequent requests. Stable generic
 // options include "speed" (float); providers may document additional names.
 TTS_API bool tts_session_set_float_option(tts_session_ptr session, const char* name, float value);

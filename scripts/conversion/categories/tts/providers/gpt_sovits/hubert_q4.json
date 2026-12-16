@@ -1,0 +1,17 @@
+{
+  "name": "GPT-SoVITS CNHuBERT Q4 quality policy",
+  "rules": [
+    {
+      "name": "^(feature_extractor|feature_projection|position_encoder|encoder\\.layers\\.(0|1|10|11))\\.",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "name": "\\.(self_attn\\.(v_proj|out_proj)|ffn\\.w2)\\.weight$",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "role": ["conv1d_weight", "linear_weight"],
+      "types": ["Q4_K", "IQ4_NL", "Q8_0", "F16"]
+    }
+  ]
+}

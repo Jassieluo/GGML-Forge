@@ -110,4 +110,26 @@ inline ops_status ops_validate_conv_contract(
     return ops_status::ok();
 }
 
+inline bool ops_conv_quantized_row_aligned(
+    int op_id,
+    int conv_op_id,
+    int conv_transpose_op_id,
+    const ggml_tensor* w,
+    const ggml_tensor* x,
+    int groups
+) {
+    if (!w || !ggml_is_quantized(w->type)) {
+        return true;
+    }
+    ops_conv_weight_desc desc;
+    if (!ops_describe_conv_weight(op_id, conv_op_id, conv_transpose_op_id, w, x, groups, desc)) {
+        return false;
+    }
+    const int64_t block_size = ggml_blck_size(w->type);
+    const int64_t row_length = op_id == conv_op_id
+                                   ? desc.input_channels_per_group
+                                   : desc.output_channels_per_group;
+    return block_size > 0 && row_length % block_size == 0;
+}
+
 } // namespace ggml_ops_ext

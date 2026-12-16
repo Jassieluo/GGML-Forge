@@ -3,6 +3,7 @@
 #endif
 #include "gpt_sovits_internal.h"
 #include "provider.h"
+#include "voice_manager.h"
 #include "../tts_provider.h"
 #include "dsp.h"
 #include "audio/resample.h"
@@ -138,38 +139,8 @@ static std::vector<float> get_tensor_as_float(struct ggml_tensor* tensor) {
 
     if (tensor->type == GGML_TYPE_F32) {
         std::memcpy(data.data(), raw_bytes.data(), nelements * sizeof(float));
-    } else if (tensor->type == GGML_TYPE_F16) {
-        const ggml_fp16_t* fp16_ptr = (const ggml_fp16_t*)raw_bytes.data();
-        for (int64_t i = 0; i < nelements; ++i) {
-            data[i] = ggml_fp16_to_fp32(fp16_ptr[i]);
-        }
-    } else if (tensor->type == GGML_TYPE_Q8_0) {
-        typedef struct {
-            ggml_half d;
-            int8_t qs[32];
-        } block_q8_0_local;
-        const block_q8_0_local* blocks = (const block_q8_0_local*)raw_bytes.data();
-        int64_t nblocks = nelements / 32;
-        for (int64_t b = 0; b < nblocks; ++b) {
-            float d = ggml_fp16_to_fp32(blocks[b].d);
-            for (int i = 0; i < 32; ++i) {
-                data[b * 32 + i] = d * blocks[b].qs[i];
-            }
-        }
-    } else if (tensor->type == GGML_TYPE_Q4_0) {
-        typedef struct {
-            ggml_half d;
-            uint8_t qs[16];
-        } block_q4_0_local;
-        const block_q4_0_local* blocks = (const block_q4_0_local*)raw_bytes.data();
-        int64_t nblocks = nelements / 32;
-        for (int64_t b = 0; b < nblocks; ++b) {
-            float d = ggml_fp16_to_fp32(blocks[b].d);
-            for (int i = 0; i < 16; ++i) {
-                data[b * 32 + i] = d * ((blocks[b].qs[i] & 0x0F) - 8.0f);
-                data[b * 32 + i + 16] = d * ((blocks[b].qs[i] >> 4) - 8.0f);
-            }
-        }
+    } else if (const ggml_type_traits* traits = ggml_get_type_traits(tensor->type); traits && traits->to_float) {
+        traits->to_float(raw_bytes.data(), data.data(), nelements);
     } else {
         std::cerr << "[get_tensor_as_float] Error: Unsupported tensor type " << tensor->type << std::endl;
     }
@@ -438,6 +409,10 @@ bool Impl::load_model(int model_type) {
 
     if (ok) {
         slot.is_loaded = true;
+        if (g_log_enabled && (model_type == 0 || model_type == 4)) {
+            std::cout << "[GPT-SoVITS Reference Encoder] Loaded "
+                      << (model_type == 0 ? "hubert" : "speaker_encoder") << '\n';
+        }
     } else {
         std::cerr << "[GPT-SoVITS load_model] Failed to load model slot " << model_type << "." << std::endl;
     }
@@ -525,7 +500,9 @@ Impl::Impl(
     int backend_mode,
     const char* device_name,
     const tts::RuntimeContext* runtime_context,
-    std::shared_ptr<SharedStaticArtifacts> shared_artifacts
+    std::shared_ptr<SharedStaticArtifacts> shared_artifacts,
+    const char* g2p_en_model_path,
+    const char* g2pw_model_path
 ) {
     ggml_ops_ext::acquire_ops_hook();
     configure_sycl_cache_impl();
@@ -536,6 +513,8 @@ Impl::Impl(
     if (t2s_model_path) params.t2s_model_path = t2s_model_path;
     if (vits_model_path) params.vits_model_path = vits_model_path;
     if (speaker_encoder_model_path) params.speaker_encoder_model_path = speaker_encoder_model_path;
+    if (g2p_en_model_path) params.g2p_en_model_path = g2p_en_model_path;
+    if (g2pw_model_path) params.g2pw_model_path = g2pw_model_path;
     params.n_threads = std::max(1, n_threads);
     params.use_gpu = (backend_mode > 0);
     shared_static_artifacts = std::move(shared_artifacts);
@@ -543,7 +522,7 @@ Impl::Impl(
         default_rng.seed(static_cast<uint32_t>(std::strtoul(seed, nullptr, 10)));
     }
 
-    frontend = std::make_unique<GPTSoVITSFrontend>(params.dict_dir);
+    frontend = std::make_unique<GPTSoVITSFrontend>(params.dict_dir, params.g2p_en_model_path, params.g2pw_model_path);
     if (!frontend->initialize()) {
         std::cerr << "[GPT-SoVITS] Failed to initialize text frontend." << std::endl;
         return;
@@ -616,11 +595,11 @@ Impl::Impl(
     slots[2].device = static_dev;
     slots[3].device = vits_target_dev;
     slots[4].device = vits_target_dev;
-    slots[0].is_resident = true;
+    slots[0].is_resident = false;
     slots[1].is_resident = true;
     slots[2].is_resident = true;
     slots[3].is_resident = true;
-    slots[4].is_resident = true;
+    slots[4].is_resident = false;
 
     if (runtime_context) {
         static constexpr const char* component_names[5] = {"hubert", "bert", "t2s", "vits", "speaker_encoder"};
@@ -644,9 +623,7 @@ Impl::Impl(
 }
 
 Impl::~Impl() {
-    if (vits_galloc) {
-        ggml_gallocr_free(vits_galloc);
-    }
+    workspaces.clear();
     hubert.reset();
     bert.reset();
     t2s.reset();
@@ -720,6 +697,9 @@ void gpt_sovits_get_or_create_prompt_cache(
 
     Impl* impl = (Impl*)engine;
 
+    const std::string cid(cache_id);
+    if (impl->prompt_caches.find(cid) != impl->prompt_caches.end()) return;
+
     const float* source_ref_audio_data = ref_audio_data;
     const size_t source_ref_audio_len = ref_audio_len;
     const int source_ref_audio_sample_rate = ref_audio_sample_rate;
@@ -733,14 +713,6 @@ void gpt_sovits_get_or_create_prompt_cache(
     ref_audio_data = ref_audio_16k.data();
     ref_audio_len = ref_audio_16k.size();
 
-    std::string cid(cache_id);
-
-    auto it = impl->prompt_caches.find(cid);
-
-    if (it != impl->prompt_caches.end()) {
-        return;
-    }
-
     if (!impl->load_model(0) || !impl->load_model(1) || !impl->load_model(3)) {
         std::cerr << "[GPT-SoVITS] Error: Failed to load models required for prompt extraction.\n";
         return;
@@ -753,18 +725,6 @@ void gpt_sovits_get_or_create_prompt_cache(
         ref_audio_model = forge::media::resample_mono(
             source_ref_audio_data, source_ref_audio_len, source_ref_audio_sample_rate, model_ref_rate);
     }
-    if (impl->vits && !impl->vits_galloc) {
-        impl->vits_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl->vits_target_backend));
-    }
-
-    bool is_sycl = false;
-    if (impl->vits_target_backend) {
-        const char* bname = ggml_backend_name(impl->vits_target_backend);
-        if (bname && std::string(bname).find("SYCL") != std::string::npos) {
-            is_sycl = true;
-        }
-    }
-    ggml_gallocr_t active_galloc = is_sycl ? nullptr : impl->vits_galloc;
 
     {
         PromptCache cache;
@@ -789,30 +749,47 @@ void gpt_sovits_get_or_create_prompt_cache(
                           << cache.sv_emb.size() << " floats. Output will not match Python V2Pro conditioning." << std::endl;
             }
         }
-        // Initialize graph context early so it can be shared by mixed-mode processing
+        // Initialize compact host context for small output tensors extracted during prompt preparation
+        const size_t prompt_host_bytes = std::max<size_t>(
+            16 * 1024 * 1024,
+            static_cast<size_t>(ref_audio_len / 160 + 256) * 768 * sizeof(float) * 2);
         struct ggml_init_params init_params = {
-            /* .mem_size   = */ 512 * 1024 * 1024,
+            /* .mem_size   = */ prompt_host_bytes,
             /* .mem_buffer = */ nullptr,
             /* .no_alloc   = */ false
         };
         struct ggml_context* ctx_graph = ggml_init(init_params);
         // 1. Phonemes
-        if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 1: Processing phonemes..." << std::endl;
-        FrontendResult front_res;
-        impl->frontend->process(cache.prompt_text, cache.prompt_lang, impl->bert.get(), ctx_graph, impl->bert_backend, front_res, active_galloc);
-        cache.prompt_phones = front_res.phones;
-        cache.prompt_word2ph = front_res.word2ph;
-        cache.bert_features = front_res.bert_features;
+        const std::string normalized_prompt =
+            gpt_sovits::text::normalize_prompt_text(cache.prompt_text, cache.prompt_lang);
+        const bool has_prompt_text = !normalized_prompt.empty();
+        if (has_prompt_text) {
+            if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 1: Processing phonemes..." << std::endl;
+            FrontendResult front_res;
+            impl->frontend->process(
+                normalized_prompt, cache.prompt_lang, impl->bert.get(),
+                ctx_graph, impl->bert_backend, front_res,
+                impl->workspace_for(impl->bert_backend));
+            cache.prompt_phones = front_res.phones;
+            cache.prompt_word2ph = front_res.word2ph;
+            cache.bert_features = front_res.bert_features;
 
-        if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 1 finished. Phonemes count: " << front_res.phones.size() << std::endl;
+            if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 1 finished. Phonemes count: " << front_res.phones.size() << std::endl;
 
-        if (g_log_enabled) {
-            std::cout << "[GPT-SoVITS] Prompt Phones: ";
-            for (const auto& ph : front_res.phones) std::cout << "'" << ph << "' ";
-            std::cout << "\n";
+            if (g_log_enabled) {
+                std::cout << "[GPT-SoVITS] Prompt Phones: ";
+                for (const auto& ph : front_res.phones) std::cout << "'" << ph << "' ";
+                std::cout << "\n";
+            }
+        } else if (g_log_enabled) {
+            std::cout << "[GPT-SoVITS] Step 1 skipped (reference-text-free mode)." << std::endl;
         }
 
-        // 2. CNHuBERT codes
+        // 2. CNHuBERT codes (not needed for classic reference-text-free mode)
+        const bool extract_prompt_semantics = has_prompt_text || (impl->vits && impl->vits->profile.uses_cfm);
+        if (!extract_prompt_semantics) {
+            if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 2 skipped (reference-text-free mode)." << std::endl;
+        } else {
         if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 2: Running CNHuBERT..." << std::endl;
 
         // Convert ref_audio to ggml_tensor with zero padding at the end matching PyTorch's padding (4800 samples)
@@ -826,7 +803,8 @@ void gpt_sovits_get_or_create_prompt_cache(
 
         // Python calls cnhuhbert_model.model(...) directly here, bypassing the
         // Wav2Vec2FeatureExtractor normalization performed by CNHubert.forward().
-        HubertRunner hubert_runner(*impl->hubert, impl->vits_backend);
+        HubertRunner hubert_runner(
+            *impl->hubert, impl->vits_backend, impl->workspace_for(impl->vits_backend));
         struct ggml_tensor* ssl_content = hubert_runner.forward(
             ctx_graph, padded_audio.data(), static_cast<int>(total_samples));
         if (!ssl_content) {
@@ -941,6 +919,7 @@ void gpt_sovits_get_or_create_prompt_cache(
                 std::cout << "\n";
             }
         }
+        }
         // 3. BERT Features already computed in Step 1
 
         // 4. Compute speaker embedding (ge) via ref_enc from reference audio STFT spectrogram
@@ -951,14 +930,8 @@ void gpt_sovits_get_or_create_prompt_cache(
             std::vector<float> ref_enc_input = dsp::compute_stft_spectrogram(
                 ref_audio_model.data(), ref_audio_model.size(), n_ref_enc, n_frames);
             if (n_frames > 0) {
-                struct ggml_init_params ge_init_params = {
-                    /* .mem_size   = */ 128 * 1024 * 1024,
-                    /* .mem_buffer = */ nullptr,
-                    /* .no_alloc   = */ true
-                };
-
-                struct ggml_context* ctx_ge = ggml_init(ge_init_params);
-                nn::Context ge_context = nn::Context::borrow(ctx_ge);
+                nn::Context ge_context(16 * 1024 * 1024, true);
+                ge_context.set_compute_policy(nn::ComputePolicy::for_backend(impl->vits_target_backend));
                 struct ggml_tensor* mel_spec_tensor = ge_context.input<float>(
                     "vits.reference_spectrogram", {n_ref_enc, n_frames}, nn::data::borrow(ref_enc_input));
                 struct ggml_tensor* sv_emb_tensor = nullptr;
@@ -968,35 +941,18 @@ void gpt_sovits_get_or_create_prompt_cache(
                         nn::data::borrow(sv_emb_data, sv_emb_len));
                 }
 
-                ggml_backend_buffer_t ge_input_buf = ggml_backend_alloc_ctx_tensors(ctx_ge, impl->vits_target_backend);
-
-                if (ge_input_buf) {
-                    ge_context.materialize();
-                }
-                // Create graph context for ref_enc compute
-
-                struct ggml_init_params ge_graph_params = {
-                    /* .mem_size   = */ 256 * 1024 * 1024,
-                    /* .mem_buffer = */ nullptr,
-                    /* .no_alloc   = */ true
-                };
-
-                struct ggml_context* ctx_ge_graph = ggml_init(ge_graph_params);
-                nn::Context ge_graph_context = nn::Context::borrow(ctx_ge_graph);
-
                 struct ggml_tensor* ge_tensor = impl->vits->compute_speaker_embedding(
-                    ge_graph_context, mel_spec_tensor, sv_emb_tensor, impl->vits_target_backend);
+                    ge_context, mel_spec_tensor, sv_emb_tensor, impl->vits_target_backend);
 
                 if (ge_tensor) {
-                    struct ggml_cgraph* ge_graph = ggml_new_graph_custom(ctx_ge_graph, 65536, false);
+                    struct ggml_cgraph* ge_graph = ge_context.build(ge_tensor, 8192);
+                    try {
+                        nn::Executor ge_executor(
+                            impl->vits_target_backend,
+                            impl->workspace_for(impl->vits_target_backend));
+                        ge_executor.prepare(ge_context, ge_graph);
+                        ge_executor.compute(ge_context, ge_graph);
 
-                    ggml_build_forward_expand(ge_graph, ge_tensor);
-
-                    ggml_backend_buffer_t ge_buf = ggml_backend_alloc_ctx_tensors(ctx_ge_graph, impl->vits_target_backend);
-
-                    if (ge_buf) {
-                        ggml_ops_ext::ops_backend_graph_compute(impl->vits_target_backend, ge_graph);
-                        // Extract ge (speaker embedding) [512] from ge_tensor [1, 512] or [512]
                         int64_t ge_nelems = ggml_nelements(ge_tensor);
                         cache.speaker_embedding.resize(ge_nelems);
                         ggml_backend_tensor_get(ge_tensor, cache.speaker_embedding.data(), 0, ge_nelems * sizeof(float));
@@ -1004,12 +960,10 @@ void gpt_sovits_get_or_create_prompt_cache(
                         float ge_sum = 0.0f;
                         for (float v : cache.speaker_embedding) ge_sum += std::abs(v);
                         if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 4: ge L1 norm=" << ge_sum << std::endl;
-                        ggml_backend_buffer_free(ge_buf);
+                    } catch (const std::exception& error) {
+                        std::cerr << "[GPT-SoVITS] Step 4 ref_enc failed: " << error.what() << std::endl;
                     }
                 }
-                ggml_free(ctx_ge_graph);
-                if (ge_input_buf) ggml_backend_buffer_free(ge_input_buf);
-                ggml_free(ctx_ge);
             } else {
                 if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 4: Warning: ref audio too short for STFT (" << ref_audio_model.size() << " samples). Using zero ge." << std::endl;
                 int current_ge_dim = impl->vits->profile.ge_dim;
@@ -1069,7 +1023,9 @@ void gpt_sovits_get_or_create_prompt_cache(
                         std::min(cache.speaker_embedding.size(), prompt_ge.size()), prompt_ge.data());
             
             // 5.2 Build graph
-            nn::Context prompt_vits_context(256 * 1024 * 1024);
+            nn::Context prompt_vits_context(24 * 1024 * 1024);
+            prompt_vits_context.set_compute_policy(
+                nn::ComputePolicy::for_backend(impl->vits_target_backend));
             struct ggml_context* ctx_prompt_vits = prompt_vits_context.native_handle();
             struct ggml_tensor* prompt_phone_tensor = prompt_vits_context.input<int32_t>(
                 "prompt_phone_ids", {static_cast<int64_t>(prompt_phone_ids.size())}, nn::data::borrow(prompt_phone_ids));
@@ -1097,22 +1053,23 @@ void gpt_sovits_get_or_create_prompt_cache(
                         return;
                     }
                     
-                    struct ggml_cgraph* prompt_graph = ggml_new_graph_custom(ctx_prompt_vits, 65536, false);
+                    struct ggml_cgraph* prompt_graph = ggml_new_graph_custom(ctx_prompt_vits, 16384, false);
                     ggml_build_forward_expand(prompt_graph, cond_text);
-                    
-                    ggml_gallocr_t prompt_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl->vits_target_backend));
-                    if (prompt_galloc) {
-                        ggml_gallocr_alloc_graph(prompt_galloc, prompt_graph);
-                        prompt_vits_context.materialize();
-                        ggml_ops_ext::ops_backend_graph_compute(impl->vits_target_backend, prompt_graph);
-                        
+
+                    try {
+                        nn::Executor prompt_executor(
+                            impl->vits_target_backend,
+                            impl->workspace_for(impl->vits_target_backend));
+                        prompt_executor.prepare(prompt_vits_context, prompt_graph);
+                        prompt_executor.compute(prompt_vits_context, prompt_graph);
+
                         int64_t prompt_fea_nelems = ggml_nelements(cond_text);
                         cache.prompt_fea_ref.resize(prompt_fea_nelems);
                         ggml_backend_tensor_get(cond_text, cache.prompt_fea_ref.data(), 0, prompt_fea_nelems * sizeof(float));
-                        
+
                         if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 5: Prompt encoder features computed! size=" << cache.prompt_fea_ref.size() << std::endl;
-                        
-                        ggml_gallocr_free(prompt_galloc);
+                    } catch (const std::exception& error) {
+                        std::cerr << "[GPT-SoVITS] Error computing prompt encoder features: " << error.what() << std::endl;
                     }
                 }
             }
@@ -1153,18 +1110,6 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
         std::cerr << "[GPT-SoVITS] Error: Failed to load models required for synthesis.\n";
         return nullptr;
     }
-    if (impl->vits && !impl->vits_galloc) {
-        impl->vits_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl->vits_target_backend));
-    }
-
-    bool is_sycl = false;
-    if (impl->vits_target_backend) {
-        const char* bname = ggml_backend_name(impl->vits_target_backend);
-        if (bname && std::string(bname).find("SYCL") != std::string::npos) {
-            is_sycl = true;
-        }
-    }
-    ggml_gallocr_t active_galloc = is_sycl ? nullptr : impl->vits_galloc;
     phonemizer::PhonemizerResult target_res;
     struct ggml_tensor* target_bert_out = nullptr;
     std::string cid(cache_id);
@@ -1227,8 +1172,10 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
 
     if (is_overridden) {
         // Create a minimal graph context for bert_features_tensor
+        const size_t bert_host_bytes = std::max<size_t>(
+            16 * 1024 * 1024, static_cast<size_t>(text_len) * 1024 * sizeof(float) * 2);
         struct ggml_init_params init_params = {
-            /* .mem_size   = */ 64 * 1024 * 1024,
+            /* .mem_size   = */ bert_host_bytes,
             /* .mem_buffer = */ nullptr,
             /* .no_alloc   = */ false
         };
@@ -1239,7 +1186,7 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
     } else {
         std::string lang_str(language);
         struct ggml_init_params init_params = {
-            /* .mem_size   = */ 256 * 1024 * 1024,
+            /* .mem_size   = */ 4 * 1024 * 1024,
             /* .mem_buffer = */ nullptr,
             /* .no_alloc   = */ false
         };
@@ -1248,7 +1195,9 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
         std::vector<float> target_bert_aligned;
         FrontendResult front_res;
         int64_t t_front_start = ggml_time_us();
-        impl->frontend->process(std::string(text), lang_str, impl->bert.get(), ctx_graph, impl->bert_backend, front_res, active_galloc);
+        impl->frontend->process(
+            std::string(text), lang_str, impl->bert.get(), ctx_graph, impl->bert_backend,
+            front_res, impl->workspace_for(impl->bert_backend));
         int64_t t_front_end = ggml_time_us();
         if (g_log_enabled) {
             std::cout << "[GPT-SoVITS] Frontend process (phonemes + BERT) took: " << (t_front_end - t_front_start) / 1000.0 << " ms" << std::endl;
@@ -1303,7 +1252,7 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
         nn::Context graph_context = nn::Context::borrow(ctx_graph);
         bert_features_tensor = graph_context.empty<float>("bert.features", {1024, text_len});
         graph_context.write(bert_features_tensor, fused_bert_aligned.data(), fused_bert_aligned.size());
-        if (lang_str == "zh" || lang_str == "zh_en") {
+        if (lang_str == "zh" || lang_str == "zh_en" || lang_str == "all_zh" || lang_str == "auto" || lang_str.empty()) {
             target_bert_out = bert_features_tensor; // set to non-null
         }
     }
@@ -1350,6 +1299,8 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
             } else {
                 std::cerr << "[GPT-SoVITS] Error: Failed to open override prompt semantic file: " << override_prompt_semantic << std::endl;
             }
+        } else if (cached_prompt.prompt_phones.empty() && !(impl->vits && impl->vits->profile.uses_cfm)) {
+            hubert_codes.clear();
         }
         int64_t t_t2s_start = ggml_time_us();
 
@@ -1372,10 +1323,10 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
             hubert_codes,
             bert_features_tensor,
             target_res.word2ph,
-            512, // max_len
+            impl->max_target_semantics,
             impl->t2s_backend, // Run T2S on CPU/GPU depending on backend configuration
             impl->active_rng ? *impl->active_rng : impl->default_rng,
-            active_galloc,
+            impl->workspace_for(impl->t2s_backend),
             impl->progress_fn ? t2s_progress : std::function<void(int)>{}
         );
 
@@ -1406,8 +1357,9 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
 
     // We use a single context for both inputs and model graph to ensure broad backend compatibility (including SYCL/CUDA/CPU).
 
-    nn::Context vits_context((size_t)1544 * 1024 * 1024);
-    struct ggml_context* ctx_vits = vits_context.native_handle();
+    const bool uses_cfm = impl->vits && impl->vits->profile.uses_cfm;
+    const char* cfm_monolithic_env = std::getenv("GPT_SOVITS_CFM_MONOLITHIC");
+    const bool use_staged_cfm = uses_cfm && (!cfm_monolithic_env || std::string(cfm_monolithic_env) != "1");
     int word2ph_size = is_overridden ? 1 : (int)target_res.word2ph.size();
     int bert_out_len = is_overridden ? target_len : (int)target_res.phones.size();
     
@@ -1445,76 +1397,107 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
         vits_run.prompt_features = cached_prompt.prompt_fea_ref;
     }
 
-    struct ggml_tensor* target_phone_tensor = vits_context.input<int32_t>(
-        "target_phone_ids", {static_cast<int64_t>(target_phone_ids.size())}, nn::data::borrow(target_phone_ids));
-    struct ggml_tensor* target_word2ph_tensor = vits_context.input<int32_t>(
-        "target_word2ph", {word2ph_size}, nn::data::borrow(word2ph_ptr, word2ph_size));
-    struct ggml_tensor* pred_semantics_tensor = vits_context.input<int32_t>(
-        "pred_semantics", {static_cast<int64_t>(pred_semantics.size())}, nn::data::borrow(pred_semantics));
-    struct ggml_tensor* target_bert_out_gpu = vits_context.input<float>(
-        "target_bert", {1024, bert_out_len}, nn::data::borrow(bert_data, 1024 * bert_out_len));
-    struct ggml_tensor* ge_tensor = vits_context.input<float>(
-        "speaker_embedding", {current_ge_dim, 1}, nn::data::borrow(ge_input));
-
     if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 4: ge_size=" << ge_size << ", calling VITS forward with cached speaker embedding..." << std::endl;
 
     int64_t t_vits_start = ggml_time_us();
+    int out_samples = 0;
 
-    struct ggml_tensor* synth_audio = impl->vits->forward(
-        vits_context,
-        target_phone_tensor,
-        nullptr, // phone_lengths
-        target_word2ph_tensor,
-        target_bert_out_gpu,
-        pred_semantics_tensor,
-        ge_tensor, // pass speaker embedding (ge) as refer_audio
-        vits_run,
-        speed,
-        impl->vits_target_backend
-    );
-    if (!synth_audio) {
-        std::cerr << "[GPT-SoVITS] Error: VITS failed to build the synthesis graph.\n";
-        ggml_free(ctx_graph);
-        impl->offload_model(1);
-        impl->offload_model(2);
-        impl->offload_model(3);
-        return nullptr;
-    }
-    // 5. Build and evaluate the graph using backend
-
-    struct ggml_cgraph* gf = ggml_new_graph_custom(ctx_vits, 262144, false);
-
-    ggml_build_forward_expand(gf, synth_audio);
-    // Use persistent or newly created graph allocator for memory planning and overlaying intermediate activations
-
-    if (!impl->vits_galloc) {
-        impl->vits_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl->vits_target_backend));
-    }
-
-    if (!impl->vits_galloc) {
-        std::cerr << "[GPT-SoVITS] Error: Failed to create graph allocator (gallocr)!\n";
-    } else {
-        if (!ggml_gallocr_alloc_graph(impl->vits_galloc, gf)) {
-            std::cerr << "[GPT-SoVITS] Error: Failed to allocate VITS graph using gallocr!\n";
+    if (use_staged_cfm) {
+        auto* vits_cfm = dynamic_cast<gpt_sovits::VITSModelCFM*>(impl->vits.get());
+        if (!vits_cfm || !vits_cfm->synthesize_staged(
+                target_phone_ids,
+                pred_semantics,
+                ge_input,
+                vits_run,
+                speed,
+                impl->vits_target_backend,
+                impl->workspace_for(impl->vits_target_backend),
+                impl->last_synthesized_audio)) {
+            std::cerr << "[GPT-SoVITS] Error: VITS CFM staged execution failed.\n";
+            ggml_free(ctx_graph);
+            impl->offload_model(1);
+            impl->offload_model(2);
+            impl->offload_model(3);
+            return nullptr;
         }
+        out_samples = static_cast<int>(impl->last_synthesized_audio.size());
+    } else {
+        nn::Context vits_context(uses_cfm ? 256 * 1024 * 1024 : 32 * 1024 * 1024);
+        vits_context.set_compute_policy(nn::ComputePolicy::for_backend(impl->vits_target_backend));
+        struct ggml_context* ctx_vits = vits_context.native_handle();
+
+        struct ggml_tensor* target_phone_tensor = vits_context.input<int32_t>(
+            "target_phone_ids", {static_cast<int64_t>(target_phone_ids.size())}, nn::data::borrow(target_phone_ids));
+        struct ggml_tensor* target_word2ph_tensor = vits_context.input<int32_t>(
+            "target_word2ph", {word2ph_size}, nn::data::borrow(word2ph_ptr, word2ph_size));
+        struct ggml_tensor* pred_semantics_tensor = vits_context.input<int32_t>(
+            "pred_semantics", {static_cast<int64_t>(pred_semantics.size())}, nn::data::borrow(pred_semantics));
+        struct ggml_tensor* target_bert_out_gpu = vits_context.input<float>(
+            "target_bert", {1024, bert_out_len}, nn::data::borrow(bert_data, 1024 * bert_out_len));
+        struct ggml_tensor* ge_tensor = vits_context.input<float>(
+            "speaker_embedding", {current_ge_dim, 1}, nn::data::borrow(ge_input));
+
+        struct ggml_tensor* synth_audio = impl->vits->forward(
+            vits_context,
+            target_phone_tensor,
+            nullptr, // phone_lengths
+            target_word2ph_tensor,
+            target_bert_out_gpu,
+            pred_semantics_tensor,
+            ge_tensor, // pass speaker embedding (ge) as refer_audio
+            vits_run,
+            speed,
+            impl->vits_target_backend
+        );
+        if (!synth_audio) {
+            std::cerr << "[GPT-SoVITS] Error: VITS failed to build the synthesis graph.\n";
+            ggml_free(ctx_graph);
+            impl->offload_model(1);
+            impl->offload_model(2);
+            impl->offload_model(3);
+            return nullptr;
+        }
+        // 5. Build and evaluate the graph using backend
+
+        struct ggml_cgraph* gf = ggml_new_graph_custom(ctx_vits, uses_cfm ? 524288 : 65536, false);
+
+        ggml_build_forward_expand(gf, synth_audio);
+        try {
+            nn::Executor vits_executor(
+                impl->vits_target_backend,
+                impl->workspace_for(impl->vits_target_backend));
+            vits_executor.prepare(vits_context, gf);
+            vits_executor.compute(vits_context, gf);
+        } catch (const std::exception& error) {
+            std::cerr << "[GPT-SoVITS] VITS execution failed: " << error.what() << std::endl;
+        }
+
+        // Convert synthesized tensor to final PCM float array in the resident memory
+        out_samples = (int)ggml_nelements(synth_audio);
+        impl->last_synthesized_audio.resize(out_samples);
+        ggml_backend_tensor_get(synth_audio, impl->last_synthesized_audio.data(), 0, out_samples * sizeof(float));
     }
-
-    // Upload pending tensor data (flip matrices, interp indices, etc.)
-
-    vits_context.materialize();
-    ggml_ops_ext::ops_backend_graph_compute(impl->vits_target_backend, gf);
     int64_t t_vits_end = ggml_time_us();
     if (g_log_enabled) {
         std::cout << "[GPT-SoVITS] VITS forward took: " << (t_vits_end - t_vits_start) / 1000.0 << " ms" << std::endl;
     }
-
-    // Convert synthesized tensor to final PCM float array in the resident memory
-    int out_samples = (int)ggml_nelements(synth_audio);
-    impl->last_synthesized_audio.resize(out_samples);
-    ggml_backend_tensor_get(synth_audio, impl->last_synthesized_audio.data(), 0, out_samples * sizeof(float));
+    float max_abs = 0.0f;
+    for (float& sample : impl->last_synthesized_audio) {
+        if (!std::isfinite(sample)) {
+            sample = 0.0f;
+        } else {
+            max_abs = std::max(max_abs, std::abs(sample));
+        }
+    }
+    if (max_abs > 1.0f) {
+        const float inv_max = 1.0f / max_abs;
+        for (float& sample : impl->last_synthesized_audio) {
+            sample *= inv_max;
+        }
+    }
     gpt_sovits_report_progress(impl, 0.97f);
 
-    // Cleanup VITS contexts and buffers (impl->vits_galloc is persistent, so DO NOT free it here)
+    // Cleanup VITS contexts (shared workspaces in Impl persist across synthesis calls)
 
     ggml_free(ctx_graph);
     if (out_num_samples) *out_num_samples = out_samples;
@@ -1525,14 +1508,15 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
     return impl->last_synthesized_audio.data();
 }
 
-const float* gpt_sovits_synthesize_with_cache(
+static const float* gpt_sovits_synthesize_with_cache_and_split(
     gpt_sovits_engine_t engine,
     const char* text,
     const char* language,
     const char* cache_id,
     float speed,
-    int* out_num_samples
-
+    const std::string& split_method,
+    int* out_num_samples,
+    float fragment_interval = 0.3f
 ) {
     gpt_sovits::CoutSilencer silencer(!gpt_sovits::g_log_enabled);
     if (out_num_samples) *out_num_samples = 0;
@@ -1542,9 +1526,8 @@ const float* gpt_sovits_synthesize_with_cache(
     impl->load_model(2); // T2S
     impl->load_model(3); // VITS
     impl->bypass_offload = true;
-    const std::string split_method = select_split_method();
 
-    std::vector<std::string> segments = impl->frontend->split_text(text, split_method);
+    std::vector<std::string> segments = impl->frontend->split_text(text, split_method, language);
 
     if (segments.empty()) {
         std::cerr << "[GPT-SoVITS] Warning: No segments parsed for synthesis.\n";
@@ -1576,7 +1559,12 @@ const float* gpt_sovits_synthesize_with_cache(
     if (g_log_enabled) std::cout << "[GPT-SoVITS Split] Splitting paragraph into " << segments.size()
               << " segments using method '" << split_method << "'...\n";
     std::vector<float> combined_audio;
-    const size_t pause_samples = 9600;
+    const int out_sr = (impl->vits && impl->vits->profile.output_sampling_rate > 0)
+        ? impl->vits->profile.output_sampling_rate
+        : 32000;
+    const size_t pause_samples = (fragment_interval > 0.0f && std::isfinite(fragment_interval))
+        ? static_cast<size_t>(std::lround(fragment_interval * static_cast<float>(out_sr)))
+        : 0;
 
     for (size_t idx = 0; idx < segments.size(); ++idx) {
         const auto& seg_utf8 = segments[idx];
@@ -1604,6 +1592,10 @@ const float* gpt_sovits_synthesize_with_cache(
             }
         } else {
             std::cerr << "[GPT-SoVITS Split] Warning: Segment [" << (idx + 1) << "] synthesized empty or failed.\n";
+            impl->last_synthesized_audio.clear();
+            impl->bypass_offload = false;
+            impl->offload_model(1); impl->offload_model(2); impl->offload_model(3);
+            return nullptr;
         }
     }
     impl->last_synthesized_audio = combined_audio;
@@ -1615,6 +1607,18 @@ const float* gpt_sovits_synthesize_with_cache(
     impl->offload_model(3);
 
     return impl->last_synthesized_audio.data();
+}
+
+const float* gpt_sovits_synthesize_with_cache(
+    gpt_sovits_engine_t engine,
+    const char* text,
+    const char* language,
+    const char* cache_id,
+    float speed,
+    int* out_num_samples
+) {
+    return gpt_sovits_synthesize_with_cache_and_split(
+        engine, text, language, cache_id, speed, select_split_method(), out_num_samples);
 }
 
 const float* gpt_sovits_synthesize(
@@ -1700,7 +1704,9 @@ namespace sycl { void register_backend(); }
 static void register_all_backends_once() {
     static std::once_flag flag;
     std::call_once(flag, []() {
-        ggml_backend_load_all();
+        if (ggml_backend_reg_count() == 0) {
+            ggml_backend_load_all();
+        }
         ggml_ops_ext::cpu::register_backend();
 #ifdef GGML_USE_CUDA
         ggml_ops_ext::cuda::register_backend();
@@ -1908,6 +1914,7 @@ public:
     std::vector<float> synthesize(const SynthesisRequest& request) override;
     bool synthesize_streaming(const SynthesisRequest& request, AudioChunkCallback callback) override;
     bool set_reference(const VoiceReference& reference) override;
+    bool prepare_reference(const std::string& cache_directory) override;
     int32_t output_sample_rate() const override { return output_sample_rate_; }
 
 private:
@@ -1964,9 +1971,13 @@ private:
     std::string t2s_path_;
     std::string vits_path_;
     std::string speaker_encoder_path_;
+    std::string g2p_en_path_;
+    std::string g2pw_path_;
     std::filesystem::path speaker_cache_root_;
     uint64_t speaker_encoder_identity_ = 0;
     mutable std::mutex speaker_cache_mutex_;
+    std::mutex reference_identity_mutex_;
+    std::string reference_model_identity_;
     std::atomic<uint64_t> next_session_id_{1};
 
     std::unique_ptr<gpt_sovits::Impl> create_impl() const {
@@ -1975,7 +1986,8 @@ private:
             t2s_path_.c_str(), vits_path_.c_str(),
             speaker_encoder_path_.empty() ? nullptr : speaker_encoder_path_.c_str(),
             static_cast<int>(runtime_.n_threads), 0, runtime_.device_name.c_str(), &runtime_,
-            shared_static_artifacts_);
+            shared_static_artifacts_, g2p_en_path_.empty() ? nullptr : g2p_en_path_.c_str(),
+            g2pw_path_.empty() ? nullptr : g2pw_path_.c_str());
         if (!result->initialized) return nullptr;
         return result;
     }
@@ -2094,6 +2106,14 @@ private:
 
         explicit operator bool() const { return ready_; }
 
+        // Add extraction-only components only after a reference cache miss.
+        bool require(int model_type) {
+            if (std::find(model_types_.begin(), model_types_.end(), model_type) == model_types_.end())
+                model_types_.push_back(model_type);
+            if (!impl_.load_model(model_type)) ready_ = false;
+            return ready_;
+        }
+
     private:
         gpt_sovits::Impl& impl_;
         bool previous_bypass_;
@@ -2103,24 +2123,154 @@ private:
 
     class CFMStepsScope {
     public:
-        CFMStepsScope(gpt_sovits::Impl& impl, const std::unordered_map<std::string, float>& options)
-            : impl_(impl) {
+        CFMStepsScope(
+            gpt_sovits::Impl& impl,
+            const std::unordered_map<std::string, float>& float_options,
+            const std::unordered_map<std::string, std::string>& string_options
+        ) : impl_(impl) {
             if (!impl_.vits) return;
-            previous_ = impl_.vits->cfm_steps;
-            const auto steps = options.find("cfm_steps");
-            if (steps != options.end() && steps->second > 0.0f) {
+            previous_steps_ = impl_.vits->cfm_steps;
+            previous_cfg_rate_ = impl_.vits->cfm_cfg_rate;
+            previous_dbcache_ = impl_.vits->dbcache;
+            previous_has_dbcache_override_ = impl_.vits->has_dbcache_override;
+
+            const auto steps = float_options.find("cfm_steps");
+            if (steps != float_options.end() && std::isfinite(steps->second) && steps->second > 0.0f) {
                 impl_.vits->cfm_steps = static_cast<int>(steps->second);
-                active_ = true;
+                steps_active_ = true;
+            }
+            const auto cfg = float_options.find("cfg_rate");
+            if (cfg != float_options.end() && std::isfinite(cfg->second) && cfg->second >= 0.0f) {
+                impl_.vits->cfm_cfg_rate = cfg->second;
+                cfg_active_ = true;
+            }
+
+            const auto has_f = [&](const char* key) {
+                const auto it = float_options.find(key);
+                return it != float_options.end() && std::isfinite(it->second);
+            };
+            const auto has_s = [&](const char* key) {
+                const auto it = string_options.find(key);
+                return it != string_options.end() && !it->second.empty();
+            };
+
+            const bool any_dbcache =
+                has_s("cache_dit") || has_s("dbcache") ||
+                has_f("dbcache_fn") || has_f("dbcache_threshold") || has_f("dbcache_warmup") ||
+                has_f("dbcache_downsample") || has_f("dbcache_warmup_interval") ||
+                has_f("dbcache_max_cached") || has_f("dbcache_max_cont") ||
+                has_f("dbcache_max_accum") || has_f("dbcache_fd_ignore_prompt") ||
+                has_f("dbcache_trace") || has_f("dbcache_force");
+            if (any_dbcache) {
+                gpt_sovits::DBCacheConfig next = previous_has_dbcache_override_
+                    ? previous_dbcache_
+                    : gpt_sovits::DBCacheConfig::from_env();
+                if (has_s("cache_dit")) next.mode = string_options.at("cache_dit");
+                else if (has_s("dbcache")) next.mode = string_options.at("dbcache");
+                if (has_f("dbcache_fn")) next.fn_override = static_cast<int>(float_options.at("dbcache_fn"));
+                if (has_f("dbcache_threshold")) next.threshold = float_options.at("dbcache_threshold");
+                if (has_f("dbcache_warmup")) next.warmup = std::max(0, static_cast<int>(float_options.at("dbcache_warmup")));
+                if (has_f("dbcache_downsample")) next.downsample = std::max(1, static_cast<int>(float_options.at("dbcache_downsample")));
+                if (has_f("dbcache_warmup_interval")) next.warmup_interval = std::max(1, static_cast<int>(float_options.at("dbcache_warmup_interval")));
+                if (has_f("dbcache_max_cached")) next.max_cached = static_cast<int>(float_options.at("dbcache_max_cached"));
+                if (has_f("dbcache_max_cont")) next.max_cont = static_cast<int>(float_options.at("dbcache_max_cont"));
+                if (has_f("dbcache_max_accum")) next.max_accum = float_options.at("dbcache_max_accum");
+                if (has_f("dbcache_fd_ignore_prompt")) next.fd_ignore_prompt = float_options.at("dbcache_fd_ignore_prompt") != 0.0f;
+                if (has_f("dbcache_trace")) next.trace = float_options.at("dbcache_trace") != 0.0f;
+                if (has_f("dbcache_force")) next.force = float_options.at("dbcache_force") != 0.0f;
+                impl_.vits->dbcache = std::move(next);
+                impl_.vits->has_dbcache_override = true;
+                dbcache_active_ = true;
             }
         }
 
         ~CFMStepsScope() {
-            if (active_ && impl_.vits) impl_.vits->cfm_steps = previous_;
+            if (!impl_.vits) return;
+            if (steps_active_) impl_.vits->cfm_steps = previous_steps_;
+            if (cfg_active_) impl_.vits->cfm_cfg_rate = previous_cfg_rate_;
+            if (dbcache_active_) {
+                impl_.vits->dbcache = previous_dbcache_;
+                impl_.vits->has_dbcache_override = previous_has_dbcache_override_;
+            }
         }
 
     private:
         gpt_sovits::Impl& impl_;
-        int previous_ = 0;
+        int previous_steps_ = 0;
+        float previous_cfg_rate_ = -1.0f;
+        gpt_sovits::DBCacheConfig previous_dbcache_;
+        bool previous_has_dbcache_override_ = false;
+        bool steps_active_ = false;
+        bool cfg_active_ = false;
+        bool dbcache_active_ = false;
+    };
+
+    class SemanticLimitScope {
+    public:
+        SemanticLimitScope(gpt_sovits::Impl& impl, const std::unordered_map<std::string, float>& options)
+            : impl_(impl), previous_(impl.max_target_semantics) {
+            const float hz = (impl.vits && impl.vits->profile.semantic_frame_stride == 1) ? 50.f : 25.f;
+            const auto limit = options.find("max_output_seconds");
+            if (limit != options.end() && std::isfinite(limit->second) && limit->second > 0)
+                impl_.max_target_semantics = std::max(1, std::min(1500, static_cast<int>(std::floor(limit->second * hz))));
+        }
+        ~SemanticLimitScope() { impl_.max_target_semantics = previous_; }
+    private:
+        gpt_sovits::Impl& impl_;
+        int previous_;
+    };
+
+    class T2SSamplingScope {
+    public:
+        T2SSamplingScope(gpt_sovits::Impl& impl, const std::unordered_map<std::string, float>& options)
+            : impl_(impl) {
+            if (!impl_.t2s) return;
+            previous_ = impl_.t2s->sampling;
+            active_ = true;
+            if (const auto it = options.find("temperature");
+                it != options.end() && std::isfinite(it->second) && it->second >= 0.0f) {
+                impl_.t2s->sampling.temperature = it->second;
+            }
+            if (const auto it = options.find("top_k");
+                it != options.end() && std::isfinite(it->second) && it->second >= 1.0f) {
+                impl_.t2s->sampling.top_k = static_cast<int>(it->second);
+            }
+            if (const auto it = options.find("top_p");
+                it != options.end() && std::isfinite(it->second) && it->second > 0.0f && it->second <= 1.0f) {
+                impl_.t2s->sampling.top_p = it->second;
+            }
+            if (const auto it = options.find("repetition_penalty");
+                it != options.end() && std::isfinite(it->second) && it->second > 0.0f) {
+                impl_.t2s->sampling.repetition_penalty = it->second;
+            }
+        }
+        ~T2SSamplingScope() {
+            if (active_ && impl_.t2s) impl_.t2s->sampling = previous_;
+        }
+    private:
+        gpt_sovits::Impl& impl_;
+        gpt_sovits::T2SSamplingConfig previous_;
+        bool active_ = false;
+    };
+
+    class VITSNoiseScaleScope {
+    public:
+        VITSNoiseScaleScope(gpt_sovits::Impl& impl, const std::unordered_map<std::string, float>& options)
+            : impl_(impl) {
+            if (!impl_.vits) return;
+            previous_ = impl_.vits->noise_scale;
+            if (const auto it = options.find("noise_scale");
+                it != options.end() && std::isfinite(it->second) && it->second >= 0.0f) {
+                impl_.vits->noise_scale = it->second;
+                active_ = true;
+            }
+        }
+        ~VITSNoiseScaleScope() {
+            if (active_ && impl_.vits) impl_.vits->noise_scale = previous_;
+        }
+    private:
+        gpt_sovits::Impl& impl_;
+        float previous_ = 0.5f;
         bool active_ = false;
     };
 
@@ -2275,7 +2425,7 @@ private:
     ) const {
         if (!impl.vits || !impl.vits->profile.requires_sv_emb ||
             impl.prompt_caches.find(cache_id) != impl.prompt_caches.end()) return true;
-        if (!impl.speaker_encoder || !impl.speaker_encoder_backend) {
+        if (speaker_encoder_path_.empty()) {
             std::cerr << "[GPT-SoVITS Provider] V2Pro requires the speaker_encoder component.\n";
             return false;
         }
@@ -2291,14 +2441,41 @@ private:
             }
             return true;
         }
+        struct TransientSpeakerScope {
+            gpt_sovits::Impl& impl;
+            const bool already_loaded;
+            const bool prev_bypass;
+            explicit TransientSpeakerScope(gpt_sovits::Impl& target)
+                : impl(target),
+                  already_loaded(target.slots[4].is_loaded),
+                  prev_bypass(target.bypass_offload) {}
+            ~TransientSpeakerScope() {
+                if (!already_loaded && !impl.slots[4].is_resident) {
+                    impl.bypass_offload = false;
+                    impl.offload_model(4);
+                    impl.bypass_offload = prev_bypass;
+                }
+            }
+        } speaker_scope(impl);
+        if (!impl.load_model(4) || !impl.speaker_encoder || !impl.speaker_encoder_backend) {
+            std::cerr << "[GPT-SoVITS Provider] V2Pro requires the speaker_encoder component.\n";
+            return false;
+        }
         std::vector<float> audio_16k = sample_rate == 16000
             ? std::vector<float>(audio, audio + sample_count)
             : forge::media::resample_mono(audio, sample_count, sample_rate, 16000);
+        float max_val = 0.0f;
+        for (float v : audio_16k) max_val = std::max(max_val, std::abs(v));
+        if (max_val > 1.0f) {
+            const float denom = std::min(2.0f, max_val);
+            for (float& v : audio_16k) v /= denom;
+        }
         int frame_count = 0;
         const std::vector<float> fbank = gpt_sovits::dsp::compute_kaldi_fbank_80(
             audio_16k.data(), audio_16k.size(), frame_count);
         gpt_sovits::ERes2NetV2Runner runner(
-            *impl.speaker_encoder, impl.speaker_encoder_backend);
+            *impl.speaker_encoder, impl.speaker_encoder_backend,
+            impl.workspace_for(impl.speaker_encoder_backend));
         if (fbank.empty() || !runner.encode(fbank, frame_count, embedding) ||
             embedding.size() != static_cast<size_t>(impl.vits->profile.sv_emb_dim)) {
             std::cerr << "[GPT-SoVITS Provider] ERes2NetV2 speaker encoding failed.\n";
@@ -2334,6 +2511,95 @@ private:
         session.reference_ = reference;
         session.prompt_cache_.reset();
         session.has_voice_signature_ = false;
+        return true;
+    }
+
+    // Hash the actual artifacts once, so replacing weights or dictionaries at
+    // the same path cannot silently reuse features from a different model.
+    std::string reference_model_identity() {
+        std::lock_guard<std::mutex> lock(reference_identity_mutex_);
+        if (!reference_model_identity_.empty()) return reference_model_identity_;
+        uint64_t hash = 1469598103934665603ull;
+        for (const auto& path : {hubert_path_, bert_path_, t2s_path_, vits_path_, speaker_encoder_path_}) {
+            const uint64_t value = path.empty() ? 0 : hash_file(std::filesystem::u8path(path));
+            if (!path.empty() && value == 0) return {};
+            hash = append_hash(hash, &value, sizeof(value));
+        }
+        const auto root = std::filesystem::u8path(dict_dir_);
+        std::vector<std::filesystem::path> files;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+            if (entry.is_regular_file()) files.push_back(entry.path());
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto& path : files) {
+            const std::string name = path.lexically_relative(root).generic_u8string();
+            const uint64_t length = name.size();
+            const uint64_t value = hash_file(path);
+            if (value == 0) return {};
+            hash = append_hash(hash, &length, sizeof(length));
+            hash = append_hash(hash, name.data(), name.size());
+            hash = append_hash(hash, &value, sizeof(value));
+        }
+        reference_model_identity_ = hex_hash(hash);
+        return reference_model_identity_;
+    }
+
+    bool prepare_reference_session(GPTSoVITSSession& session, const std::string& directory) {
+        if (session.reference_.audio.empty()) return false;
+        LaneLease lane = acquire_lane();
+        if (!lane) return false;
+        auto& impl = lane.impl();
+        std::vector<int> components{1, 2, 3};
+        ModelResidencyScope residency(impl, std::move(components));
+        if (!residency || !impl.vits) return false;
+        std::filesystem::path path;
+        bool disk_hit = false;
+        if (!directory.empty()) {
+            const std::string model_identity = reference_model_identity();
+            if (model_identity.empty()) return false;
+            const auto& reference = session.reference_;
+            uint64_t hash = speaker_audio_signature(reference.audio.data(), reference.audio.size(), reference.sample_rate);
+            for (const auto* value : {&reference.text, &reference.language}) {
+                const uint64_t length = value->size();
+                hash = append_hash(hash, &length, sizeof(length));
+                hash = append_hash(hash, value->data(), value->size());
+            }
+            const int device = get_backend_device_type(impl.vits_target_backend);
+            path = std::filesystem::u8path(directory) / "gpt-sovits-reference-v1" /
+                model_identity / std::to_string(device) / (hex_hash(hash) + ".features.bin");
+            if (!session.prompt_cache_ && std::filesystem::is_regular_file(path)) {
+                gpt_sovits::PromptCache cache;
+                std::string reason;
+                if (gpt_sovits::deserialize_features(path, cache) &&
+                    gpt_sovits::cache_matches_current_profile(cache, &impl, device, reason) &&
+                    cache.prompt_text == reference.text && cache.prompt_lang == reference.language) {
+                    session.prompt_cache_ = std::move(cache);
+                    disk_hit = true;
+                    if (gpt_sovits::g_log_enabled) std::cout << "[TTS Reference Cache] Disk hit\n";
+                }
+            }
+        }
+        {
+            PromptCacheAttachment attachment(impl, session);
+            if (impl.prompt_caches.find(session.cache_id_) == impl.prompt_caches.end()) {
+                if (!residency.require(0)) return false;
+                const auto& reference = session.reference_;
+                std::vector<float> speaker_vector;
+                if (!prepare_speaker_vector(impl, session.cache_id_, reference.audio.data(),
+                        reference.audio.size(), reference.sample_rate, speaker_vector)) return false;
+                gpt_sovits_get_or_create_prompt_cache(&impl, session.cache_id_.c_str(),
+                    reference.audio.data(), reference.audio.size(), reference.sample_rate,
+                    reference.text.c_str(), reference.language.c_str(),
+                    speaker_vector.empty() ? nullptr : speaker_vector.data(), speaker_vector.size());
+            }
+        }
+        if (!session.prompt_cache_) return false;
+        if (!path.empty() && !disk_hit) {
+            // One shared server owns this cache directory. A partial/corrupt
+            // file is rejected on the next load and recomputed from the WAV.
+            std::filesystem::create_directories(path.parent_path());
+            if (!gpt_sovits::serialize_features(path, *session.prompt_cache_)) return false;
+        }
         return true;
     }
 
@@ -2398,7 +2664,31 @@ public:
         bert_path_ = std::move(bert);
         t2s_path_ = std::move(t2s);
         vits_path_ = std::move(vits);
+        std::string g2p_en;
+        const auto g2p_en_entry = config.models.find("g2p_en");
+        if (g2p_en_entry != config.models.end()) {
+            const std::filesystem::path resolved = config.resolve_path(g2p_en_entry->second);
+            if (!std::filesystem::exists(resolved)) {
+                std::cerr << "[GPT-SoVITS Provider] Model entry 'g2p_en' does not exist: "
+                          << resolved.string() << std::endl;
+                return false;
+            }
+            g2p_en = resolved.u8string();
+        }
         speaker_encoder_path_ = std::move(speaker_encoder);
+        std::string g2pw;
+        const auto g2pw_entry = config.models.find("g2pw");
+        if (g2pw_entry != config.models.end()) {
+            const std::filesystem::path resolved = config.resolve_path(g2pw_entry->second);
+            if (!std::filesystem::exists(resolved)) {
+                std::cerr << "[GPT-SoVITS Provider] Model entry 'g2pw' does not exist: "
+                          << resolved.string() << std::endl;
+                return false;
+            }
+            g2pw = resolved.u8string();
+        }
+        g2p_en_path_ = std::move(g2p_en);
+        g2pw_path_ = std::move(g2pw);
         speaker_encoder_identity_ = speaker_encoder_path_.empty()
             ? 0 : hash_file(std::filesystem::u8path(speaker_encoder_path_));
         speaker_cache_root_ = config.base_directory.parent_path() /
@@ -2468,26 +2758,54 @@ public:
         }
 
         int out_samples = 0;
-        std::vector<int> components{0, 1, 2, 3};
-        if (!speaker_encoder_path_.empty()) components.push_back(4);
-        ModelResidencyScope residency(impl, std::move(components));
+        const bool need_prompt_cache =
+            impl.prompt_caches.find(session.cache_id_) == impl.prompt_caches.end();
+        ModelResidencyScope residency(impl, {1, 2, 3});
         if (!residency) return {};
 
         if (impl.vits) {
             session.output_sample_rate_ = impl.vits->profile.output_sampling_rate;
         }
-        CFMStepsScope cfm_steps(impl, request.float_params);
+        CFMStepsScope cfm_steps(impl, request.float_params, request.string_params);
+        SemanticLimitScope semantic_limit(impl, request.float_params);
+        T2SSamplingScope t2s_sampling(impl, request.float_params);
+        VITSNoiseScaleScope vits_noise(impl, request.float_params);
+        float fragment_interval = 0.3f;
+        if (const auto it_frag = request.float_params.find("fragment_interval");
+            it_frag != request.float_params.end() && std::isfinite(it_frag->second) && it_frag->second >= 0.0f) {
+            fragment_interval = it_frag->second;
+        }
 
-        std::vector<float> speaker_vector;
-        if (!prepare_speaker_vector(
-                impl, session.cache_id_, ref_audio_data, ref_audio_len,
-                ref_audio_sample_rate, speaker_vector)) return {};
-        gpt_sovits_get_or_create_prompt_cache(
-            &impl, session.cache_id_.c_str(), ref_audio_data, ref_audio_len,
-            ref_audio_sample_rate, ref_text.c_str(), ref_lang.c_str(),
-            speaker_vector.empty() ? nullptr : speaker_vector.data(), speaker_vector.size());
+        if (need_prompt_cache) {
+            std::vector<float> speaker_vector;
+            if (!prepare_speaker_vector(
+                    impl, session.cache_id_, ref_audio_data, ref_audio_len,
+                    ref_audio_sample_rate, speaker_vector)) return {};
+            const bool hubert_was_loaded = impl.slots[0].is_loaded;
+            if (!impl.load_model(0)) return {};
+            gpt_sovits_get_or_create_prompt_cache(
+                &impl, session.cache_id_.c_str(), ref_audio_data, ref_audio_len,
+                ref_audio_sample_rate, ref_text.c_str(), ref_lang.c_str(),
+                speaker_vector.empty() ? nullptr : speaker_vector.data(), speaker_vector.size());
+            if (!hubert_was_loaded && !impl.slots[0].is_resident) {
+                impl.bypass_offload = false;
+                impl.offload_model(0);
+                impl.bypass_offload = true;
+            }
+        }
 
-        const float* res = gpt_sovits_synthesize_with_cache(&impl, request.text.c_str(), request.language.c_str(), session.cache_id_.c_str(), speed, &out_samples);
+        std::string split_method = select_split_method();
+        if (const auto it_split = request.string_params.find("split_method");
+            it_split != request.string_params.end() && !it_split->second.empty()) {
+            split_method = it_split->second;
+        } else if (const auto it_text_split = request.string_params.find("text_split_method");
+                   it_text_split != request.string_params.end() && !it_text_split->second.empty()) {
+            split_method = it_text_split->second;
+        }
+
+        const float* res = gpt_sovits_synthesize_with_cache_and_split(
+            &impl, request.text.c_str(), request.language.c_str(),
+            session.cache_id_.c_str(), speed, split_method, &out_samples, fragment_interval);
 
         if (res && out_samples > 0) {
             return std::vector<float>(res, res + out_samples);
@@ -2536,38 +2854,64 @@ public:
             speed = it_speed->second;
         }
 
-        std::vector<int> components{0, 1, 2, 3};
-        if (!speaker_encoder_path_.empty()) components.push_back(4);
-        ModelResidencyScope residency(impl, std::move(components));
+        const bool need_prompt_cache =
+            impl.prompt_caches.find(session.cache_id_) == impl.prompt_caches.end();
+        ModelResidencyScope residency(impl, {1, 2, 3});
         if (!residency) return false;
 
         if (impl.vits) {
             session.output_sample_rate_ = impl.vits->profile.output_sampling_rate;
         }
-        CFMStepsScope cfm_steps(impl, request.float_params);
-
-        std::string split_method = select_split_method();
-        const auto it_split = request.string_params.find("split_method");
-        if (it_split != request.string_params.end()) {
-            split_method = it_split->second;
+        CFMStepsScope cfm_steps(impl, request.float_params, request.string_params);
+        SemanticLimitScope semantic_limit(impl, request.float_params);
+        T2SSamplingScope t2s_sampling(impl, request.float_params);
+        VITSNoiseScaleScope vits_noise(impl, request.float_params);
+        float fragment_interval = 0.3f;
+        if (const auto it_frag = request.float_params.find("fragment_interval");
+            it_frag != request.float_params.end() && std::isfinite(it_frag->second) && it_frag->second >= 0.0f) {
+            fragment_interval = it_frag->second;
         }
 
-        std::vector<std::string> segments = impl.frontend->split_text(request.text, split_method);
+        std::string split_method = select_split_method();
+        if (const auto it_split = request.string_params.find("split_method");
+            it_split != request.string_params.end() && !it_split->second.empty()) {
+            split_method = it_split->second;
+        } else if (const auto it_text_split = request.string_params.find("text_split_method");
+                   it_text_split != request.string_params.end() && !it_text_split->second.empty()) {
+            split_method = it_text_split->second;
+        }
+
+        std::vector<std::string> segments = impl.frontend->split_text(
+            request.text, split_method, request.language);
         if (segments.empty()) {
             return false;
         }
 
         // Process prompt cache once, including V2Pro speaker verification features.
-        std::vector<float> speaker_vector;
-        if (!prepare_speaker_vector(
-                impl, session.cache_id_, ref_audio_data, ref_audio_len,
-                ref_audio_sample_rate, speaker_vector)) return false;
-        gpt_sovits_get_or_create_prompt_cache(
-            &impl, session.cache_id_.c_str(), ref_audio_data, ref_audio_len,
-            ref_audio_sample_rate, ref_text.c_str(), ref_lang.c_str(),
-            speaker_vector.empty() ? nullptr : speaker_vector.data(), speaker_vector.size());
+        if (need_prompt_cache) {
+            std::vector<float> speaker_vector;
+            if (!prepare_speaker_vector(
+                    impl, session.cache_id_, ref_audio_data, ref_audio_len,
+                    ref_audio_sample_rate, speaker_vector)) return false;
+            const bool hubert_was_loaded = impl.slots[0].is_loaded;
+            if (!impl.load_model(0)) return false;
+            gpt_sovits_get_or_create_prompt_cache(
+                &impl, session.cache_id_.c_str(), ref_audio_data, ref_audio_len,
+                ref_audio_sample_rate, ref_text.c_str(), ref_lang.c_str(),
+                speaker_vector.empty() ? nullptr : speaker_vector.data(), speaker_vector.size());
+            if (!hubert_was_loaded && !impl.slots[0].is_resident) {
+                impl.bypass_offload = false;
+                impl.offload_model(0);
+                impl.bypass_offload = true;
+            }
+        }
 
-        const size_t pause_samples = 9600;
+        const int out_sr = (impl.vits && impl.vits->profile.output_sampling_rate > 0)
+            ? impl.vits->profile.output_sampling_rate
+            : 32000;
+        const size_t pause_samples = (fragment_interval > 0.0f && std::isfinite(fragment_interval))
+            ? static_cast<size_t>(std::lround(fragment_interval * static_cast<float>(out_sr)))
+            : 0;
         std::vector<float> silence(pause_samples, 0.0f);
 
         for (size_t idx = 0; idx < segments.size(); ++idx) {
@@ -2606,6 +2950,10 @@ std::vector<float> GPTSoVITSSession::synthesize(const SynthesisRequest& request)
 
 bool GPTSoVITSSession::set_reference(const VoiceReference& reference) {
     return model_.set_reference_session(*this, reference);
+}
+
+bool GPTSoVITSSession::prepare_reference(const std::string& cache_directory) {
+    return model_.prepare_reference_session(*this, cache_directory);
 }
 
 bool GPTSoVITSSession::synthesize_streaming(

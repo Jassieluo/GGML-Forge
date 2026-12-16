@@ -46,7 +46,7 @@ int main() {
     init_params.mem_size = 1024 * 1024;
     ggml_context* ctx = ggml_init(init_params);
     ggml_tensor* weight = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, 32, 3, 32);
-    ggml_tensor* unsupported_weight = ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_0, 32, 3, 32);
+    ggml_tensor* unsupported_weight = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ2_XXS, 256, 3, 32);
     ggml_tensor* input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 32, 1);
     ggml_tensor* srcs[] = { weight, input };
     int32_t params[] = { 1, 0, 1, 1 };

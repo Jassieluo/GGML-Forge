@@ -73,40 +73,45 @@ launch_alias_free_activation(::sycl::queue *q, const ggml_tensor *x,
 
           for (int64_t local_u = lane; local_u < local_samples;
                local_u += tile) {
-            const int64_t u = upsample_start + local_u;
+            const int64_t upsample_index = upsample_start + local_u;
+            const int64_t u =
+                upsample_index < 0
+                    ? 0
+                    : (upsample_index >= 2 * length ? 2 * length - 1
+                                                    : upsample_index);
             float value = 0.0f;
-            if (u >= 0 && u < 2 * length)
-              for (int64_t ku = 0; ku < kernel; ++ku) {
-                const int64_t numerator = u + padding - ku;
-                if (numerator < 0 || (numerator & 1) != 0)
-                  continue;
-                const int64_t input_index = numerator / 2;
-                if (input_index >= length)
-                  continue;
-                const T input_value = *reinterpret_cast<const T *>(
-                    reinterpret_cast<const char *>(x_data) + i3 * x_nb3 +
-                    i2 * x_nb2 + channel * x_nb1 + input_index * x_nb0);
-                const int64_t filter_offset = channel * up_nb2 + ku * up_nb0;
-                const float filter_value =
-                    up_type == GGML_TYPE_F32
-                        ? *reinterpret_cast<const float *>(
-                              reinterpret_cast<const char *>(up_data) +
-                              filter_offset)
-                        : static_cast<float>(
-                              *reinterpret_cast<const ::sycl::half *>(
-                                  reinterpret_cast<const char *>(up_data) +
-                                  filter_offset));
-                value += static_cast<float>(input_value) * filter_value;
-              }
-            if (u >= 0 && u < 2 * length) {
-              value *= 2.0f;
-              const float a = load_float<T>(alpha_data, alpha_type, channel);
-              const float b = load_float<T>(beta_data, beta_type, channel);
-              const float sine = ::sycl::sin(value * a);
-              // Same near-zero beta convention as the snake kernels: identity.
-              if (::sycl::fabs(b) >= 1e-6f) {
-                value += sine * sine / b;
-              }
+            for (int64_t ku = 0; ku < kernel; ++ku) {
+              const int64_t numerator = u + padding - ku;
+              if ((numerator & 1) != 0)
+                continue;
+              const int64_t raw_input_index = numerator >> 1;
+              const int64_t input_index =
+                  raw_input_index < 0
+                      ? 0
+                      : (raw_input_index >= length ? length - 1
+                                                   : raw_input_index);
+              const T input_value = *reinterpret_cast<const T *>(
+                  reinterpret_cast<const char *>(x_data) + i3 * x_nb3 +
+                  i2 * x_nb2 + channel * x_nb1 + input_index * x_nb0);
+              const int64_t filter_offset = channel * up_nb2 + ku * up_nb0;
+              const float filter_value =
+                  up_type == GGML_TYPE_F32
+                      ? *reinterpret_cast<const float *>(
+                            reinterpret_cast<const char *>(up_data) +
+                            filter_offset)
+                      : static_cast<float>(
+                            *reinterpret_cast<const ::sycl::half *>(
+                                reinterpret_cast<const char *>(up_data) +
+                                filter_offset));
+              value += static_cast<float>(input_value) * filter_value;
+            }
+            value *= 2.0f;
+            const float a = load_float<T>(alpha_data, alpha_type, channel);
+            const float b = load_float<T>(beta_data, beta_type, channel);
+            const float sine = ::sycl::sin(value * a);
+            // Same near-zero beta convention as the snake kernels: identity.
+            if (::sycl::fabs(b) >= 1e-9f) {
+              value += sine * sine / (b + 1e-9f);
             }
             activated[local_u] = value;
           }

@@ -25,6 +25,7 @@ endif()
 add_library(forge-server-core STATIC
     server_config.cpp
     model_registry.cpp
+    speech_voices.cpp
     codecs.cpp
     protocols/chat.cpp
     routes/common.cpp

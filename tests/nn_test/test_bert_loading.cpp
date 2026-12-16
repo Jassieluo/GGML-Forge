@@ -2,11 +2,13 @@
 
 #include "ggml-backend.h"
 #include "gguf.h"
+#include "ops/ops.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -84,10 +86,88 @@ TemporaryFile write_bert_fixture() {
     return file;
 }
 
+#ifdef _WIN32
+#define BERT_OPS_IMPORT extern "C" __declspec(dllimport)
+#else
+#define BERT_OPS_IMPORT extern "C"
+#endif
+BERT_OPS_IMPORT void ggml_ops_ext_cpu_init();
+#ifdef BERT_TEST_CUDA
+BERT_OPS_IMPORT void ggml_ops_ext_cuda_init();
+#endif
+#ifdef BERT_TEST_SYCL
+BERT_OPS_IMPORT void ggml_ops_ext_sycl_init();
+#endif
+
+template<class T>
+std::vector<T> read_binary_vec(const std::string& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() <= 0 || static_cast<size_t>(file.tellg()) % sizeof(T)) {
+        throw std::runtime_error("invalid fixture: " + path);
+    }
+    std::vector<T> value(static_cast<size_t>(file.tellg()) / sizeof(T));
+    file.seekg(0);
+    file.read(reinterpret_cast<char*>(value.data()), value.size() * sizeof(T));
+    return value;
+}
+
+int eval_bert_parity(const std::string& model_path,
+                     const std::string& ids_path,
+                     const std::string& expected_path,
+                     const std::string& device) {
+    ggml_ops_ext_cpu_init();
+#ifdef BERT_TEST_CUDA
+    ggml_ops_ext_cuda_init();
+#endif
+#ifdef BERT_TEST_SYCL
+    ggml_ops_ext_sycl_init();
+#endif
+    ggml_ops_ext::acquire_ops_hook();
+    ggml_backend_t eval_backend = ggml_backend_init_by_name(device.c_str(), nullptr);
+    require(eval_backend != nullptr, "failed to initialize eval backend");
+    int rc = 0;
+    try {
+        gpt_sovits::BertModel model;
+        require(model.load(model_path, eval_backend), "BERT failed to load");
+        auto ids = read_binary_vec<int32_t>(ids_path);
+        auto expected = read_binary_vec<float>(expected_path);
+        require(expected.size() == ids.size() * 1024, "BERT expected tensor size mismatch");
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx_out(
+            ggml_init({16 * 1024 * 1024, nullptr, false}), ggml_free);
+        nn::Workspace ws(eval_backend);
+        gpt_sovits::BertRunner runner(model, eval_backend, &ws);
+        ggml_tensor* out = runner.forward(ctx_out.get(), ids);
+        require(out != nullptr && out->data != nullptr, "BERT forward failed");
+        const float* actual = reinterpret_cast<const float*>(out->data);
+        double dot = 0.0, act_norm = 0.0, exp_norm = 0.0, sq_err = 0.0;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            dot += actual[i] * expected[i];
+            act_norm += actual[i] * actual[i];
+            exp_norm += expected[i] * expected[i];
+            const double d = actual[i] - expected[i];
+            sq_err += d * d;
+        }
+        const double cosine = dot / std::sqrt(act_norm * exp_norm);
+        const double rmse = std::sqrt(sq_err / expected.size());
+        std::cout << "BERT parity (" << model_path << " on " << device << "): cosine="
+                  << cosine << " rmse=" << rmse << '\n';
+        if (cosine < 0.98) rc = 1;
+    } catch (const std::exception& e) {
+        std::cerr << "BERT eval failed: " << e.what() << '\n';
+        rc = 1;
+    }
+    ggml_backend_free(eval_backend);
+    ggml_ops_ext::release_ops_hook();
+    return rc;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     ggml_backend_load_all();
+    if (argc == 6 && std::string(argv[1]) == "--eval") {
+        return eval_bert_parity(argv[2], argv[3], argv[4], argv[5]);
+    }
     ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     require(backend != nullptr, "failed to initialize CPU backend");
 
@@ -103,6 +183,8 @@ int main(int argc, char** argv) {
             require(model.encoder.layers[0].self_attn.q_proj.weight.storage_type() == GGML_TYPE_F32,
                     "BERT linear weight did not preserve native storage");
             require(model.encoder.layers[0].self_attn.head_dim == 8, "BERT head dimension mismatch");
+            require(model.encoder.layers[0].ffn.act_type == nn::ActivationType::GELU_ERF,
+                    "BERT FFN activation must match PyTorch exact GELU_ERF");
         } else {
             for (int index = 1; index < argc; ++index) {
                 gpt_sovits::BertModel model;

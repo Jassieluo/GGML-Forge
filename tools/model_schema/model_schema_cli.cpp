@@ -1,5 +1,7 @@
 #ifdef FORGE_SCHEMA_HAS_TTS
 #include "providers/gpt_sovits/models/bert/bert.h"
+#include "providers/gpt_sovits/models/g2p_en/g2p_en.h"
+#include "providers/gpt_sovits/models/g2pw/g2pw.h"
 #include "providers/gpt_sovits/models/hubert/hubert.h"
 #include "providers/gpt_sovits/models/speaker_encoder/eres2net_v2.h"
 #include "providers/gpt_sovits/models/t2s/gpt_t2s.h"
@@ -66,6 +68,16 @@ int main(int argc, char** argv) {
         if (architecture == "bert") {
             if (argc != 2) throw std::invalid_argument("bert schema takes no topology arguments");
             gpt_sovits::BertModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "g2p_en") {
+            if (argc != 2) throw std::invalid_argument("g2p_en schema takes no topology arguments");
+            gpt_sovits::G2pEnModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "g2pw") {
+            if (argc != 2) throw std::invalid_argument("g2pw schema takes no topology arguments");
+            gpt_sovits::G2pWModel model;
             std::cout << model.schema().to_json() << '\n'; return 0;
         }
         if (architecture == "hubert") {

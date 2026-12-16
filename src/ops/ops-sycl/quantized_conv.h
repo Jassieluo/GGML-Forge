@@ -517,5 +517,74 @@ void launch_quantized_conv_transpose_1d_direct_sycl(
     });
 }
 
+template <int WeightType, typename DstT>
+class DequantizeConv1dTransposedKernel;
+
+template <int WeightType, typename DstT>
+inline void launch_dequantize_conv1d_transposed_sycl(
+    ::sycl::queue* queue,
+    const void* weight,
+    DstT* dst,
+    int64_t input_channels_per_group,
+    int64_t kernel,
+    int64_t output_channels,
+    int groups
+) {
+    const int64_t k_dim = input_channels_per_group * kernel;
+    const int64_t total = k_dim * output_channels;
+    const int64_t channels_per_group = output_channels / groups;
+    constexpr int64_t local_size = 256;
+    const int64_t global_size = ((total + local_size - 1) / local_size) * local_size;
+    queue->submit([&](::sycl::handler& cgh) {
+        cgh.parallel_for<DequantizeConv1dTransposedKernel<WeightType, DstT>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t idx = item.get_global_id(0);
+                if (idx >= total) return;
+                const int64_t local_col = idx % channels_per_group;
+                const int64_t k = (idx / channels_per_group) % k_dim;
+                const int64_t group = idx / (channels_per_group * k_dim);
+                const int64_t oc = group * channels_per_group + local_col;
+                const int64_t kw = k % kernel;
+                const int64_t ic = k / kernel;
+                dst[idx] = static_cast<DstT>(
+                    load_quantized_row_value_sycl<WeightType>(
+                        weight, oc * kernel + kw, ic, input_channels_per_group));
+            });
+    });
+}
+
+template <int WeightType, typename DstT>
+class DequantizeConvTranspose1dKernel;
+
+template <int WeightType, typename DstT>
+inline void launch_dequantize_conv_transpose1d_sycl(
+    ::sycl::queue* queue,
+    const void* weight,
+    DstT* dst,
+    int64_t output_channels_per_group,
+    int64_t kernel,
+    int64_t input_channels
+) {
+    const int64_t total = input_channels * output_channels_per_group * kernel;
+    constexpr int64_t local_size = 256;
+    const int64_t global_size = ((total + local_size - 1) / local_size) * local_size;
+    queue->submit([&](::sycl::handler& cgh) {
+        cgh.parallel_for<DequantizeConvTranspose1dKernel<WeightType, DstT>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t idx = item.get_global_id(0);
+                if (idx >= total) return;
+                const int64_t kw = idx % kernel;
+                const int64_t tmp = idx / kernel;
+                const int64_t oc = tmp % output_channels_per_group;
+                const int64_t ic = tmp / output_channels_per_group;
+                dst[idx] = static_cast<DstT>(
+                    load_quantized_row_value_sycl<WeightType>(
+                        weight, ic * kernel + kw, oc, output_channels_per_group));
+            });
+    });
+}
+
 } // namespace sycl
 } // namespace ggml_ops_ext

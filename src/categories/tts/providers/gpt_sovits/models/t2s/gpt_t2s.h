@@ -4,6 +4,7 @@
 #include "providers/gpt_sovits/models/model_profile.h"
 #include "nn/nn.h"
 #include <functional>
+#include <memory>
 #include <random>
 #include <string>
 
@@ -13,7 +14,7 @@ namespace gpt_sovits {
 
 class T2SInputs {
 public:
-    explicit T2SInputs(ggml_backend_t backend);
+    explicit T2SInputs(ggml_backend_t backend, int max_text_len = 512, int max_audio_len = 512);
     ~T2SInputs();
     T2SInputs(const T2SInputs&) = delete;
     T2SInputs& operator=(const T2SInputs&) = delete;
@@ -26,6 +27,13 @@ public:
 
 private:
     ggml_backend_buffer_t buffer_ = nullptr;
+};
+
+struct T2SSamplingConfig {
+    float temperature = 1.0f;
+    int top_k = 15;
+    float top_p = 1.0f;
+    float repetition_penalty = 1.35f;
 };
 
 // T2S Autoregressive GPT Graph Builder
@@ -56,8 +64,15 @@ struct T2SModel : public nn::Module<T2SModel> {
     std::vector<float> text_position_cache;
     std::vector<float> audio_position_cache;
     nn::KVCacheConfig attention_cache_config;
+    T2SSamplingConfig sampling;
+
+    struct DecodeScratch;
+    std::unique_ptr<DecodeScratch> decode_scratch;
 
     T2SModel();
+    ~T2SModel();
+
+    void ensure_position_cache(int text_needed, int audio_needed);
 
     bool read_metadata(const struct gguf_context* ctx_gguf);
     bool load(const std::string& path, ggml_backend_t backend);
@@ -74,7 +89,7 @@ struct T2SModel : public nn::Module<T2SModel> {
         int max_len,
         ggml_backend_t backend,
         std::mt19937& rng,
-        ggml_gallocr_t galloc = nullptr,
+        nn::Workspace* workspace = nullptr,
         const std::function<void(int)>& on_step = {}
     );
 

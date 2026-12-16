@@ -67,6 +67,7 @@ Context::~Context() {
 Context::Context(Context&& other) noexcept
     : context_(std::exchange(other.context_, nullptr)),
       owns_context_(std::exchange(other.owns_context_, false)),
+      compute_policy_(other.compute_policy_),
       tensors_(std::move(other.tensors_)),
       bindings_(std::move(other.bindings_)) {}
 
@@ -79,6 +80,7 @@ Context& Context::operator=(Context&& other) noexcept {
     }
     context_ = std::exchange(other.context_, nullptr);
     owns_context_ = std::exchange(other.owns_context_, false);
+    compute_policy_ = other.compute_policy_;
     tensors_ = std::move(other.tensors_);
     bindings_ = std::move(other.bindings_);
     return *this;

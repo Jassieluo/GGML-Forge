@@ -198,13 +198,22 @@ bool ggml_cuda_op_conv_transpose_1d(
     const int N = (int)x->ne[2];
     const int OW = (int)dst->ne[0];
 
-    if (ggml_is_quantized(w->type)) {
+    const bool quantized_weight = ggml_is_quantized(w->type);
+    const int64_t K_in_group = K / groups;
+    const int64_t w_len = ggml_nelements(w);
+    const bool is_depthwise_shape = (groups > 1 && C == 1 && K == groups);
+    const bool use_quant_gemm =
+        quantized_weight && !is_depthwise_shape &&
+        K_in_group >= 16 && C >= 16 && W >= 16 &&
+        w_len <= 16LL * 1024LL * 1024LL;
+
+    if (quantized_weight && !use_quant_gemm) {
         const int bias_type = bias && bias->type == GGML_TYPE_F16 ? 1 : 0;
         const int64_t total = static_cast<int64_t>(N) * C * groups * OW;
         constexpr int block_size = 256;
-        const bool use_scalar = K / groups <= 8;
         constexpr int time_tile = 8;
         constexpr int warps_per_block = block_size / 32;
+        const bool use_scalar = K / groups <= 8;
         const int64_t time_tiles = (OW + time_tile - 1) / time_tile;
         const int64_t channel_tiles = (C * groups + warps_per_block - 1) / warps_per_block;
         const int64_t max_phase_length = (OW + stride - 1) / stride;
@@ -243,21 +252,29 @@ bool ggml_cuda_op_conv_transpose_1d(
                     x->nb[0], x->nb[1], x->nb[2], dst->nb[0], dst->nb[1], dst->nb[2]); \
             } \
         } while (false)
-        if (x->type == GGML_TYPE_F16) {
-            switch (w->type) {
-                case GGML_TYPE_Q4_0: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q4_0, half); break;
-                case GGML_TYPE_Q4_K: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q4_K, half); break;
-                case GGML_TYPE_Q8_0: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q8_0, half); break;
-                default: return false;
-            }
-        } else {
-            switch (w->type) {
-                case GGML_TYPE_Q4_0: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q4_0, float); break;
-                case GGML_TYPE_Q4_K: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q4_K, float); break;
-                case GGML_TYPE_Q8_0: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q8_0, float); break;
-                default: return false;
-            }
+#define DISPATCH_DIRECT_QUANT_CONVT(value_type) \
+        switch (w->type) { \
+            case GGML_TYPE_Q4_0: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q4_0, value_type); break; \
+            case GGML_TYPE_Q4_1: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q4_1, value_type); break; \
+            case GGML_TYPE_Q5_0: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q5_0, value_type); break; \
+            case GGML_TYPE_Q5_1: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q5_1, value_type); break; \
+            case GGML_TYPE_Q8_0: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q8_0, value_type); break; \
+            case GGML_TYPE_Q2_K: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q2_K, value_type); break; \
+            case GGML_TYPE_Q3_K: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q3_K, value_type); break; \
+            case GGML_TYPE_Q4_K: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q4_K, value_type); break; \
+            case GGML_TYPE_Q5_K: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q5_K, value_type); break; \
+            case GGML_TYPE_Q6_K: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_Q6_K, value_type); break; \
+            case GGML_TYPE_IQ4_NL: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_IQ4_NL, value_type); break; \
+            case GGML_TYPE_IQ4_XS: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_IQ4_XS, value_type); break; \
+            case GGML_TYPE_MXFP4: LAUNCH_DIRECT_QUANT_CONVT(GGML_TYPE_MXFP4, value_type); break; \
+            default: return false; \
         }
+        if (x->type == GGML_TYPE_F16) {
+            DISPATCH_DIRECT_QUANT_CONVT(half);
+        } else {
+            DISPATCH_DIRECT_QUANT_CONVT(float);
+        }
+#undef DISPATCH_DIRECT_QUANT_CONVT
 #undef LAUNCH_DIRECT_QUANT_CONVT
         return cudaGetLastError() == cudaSuccess;
     }
@@ -266,12 +283,14 @@ bool ggml_cuda_op_conv_transpose_1d(
     const void* w_d = w->data;
 
     cudaDataType_t w_type = CUDA_R_32F;
-    if (w_storage_type == GGML_TYPE_F16) {
-        w_type = CUDA_R_16F;
-    } else if (w_storage_type == GGML_TYPE_BF16) {
-        w_type = CUDA_R_16BF;
-    } else if (w_storage_type != GGML_TYPE_F32) {
-        return false;
+    if (!quantized_weight) {
+        if (w_storage_type == GGML_TYPE_F16) {
+            w_type = CUDA_R_16F;
+        } else if (w_storage_type == GGML_TYPE_BF16) {
+            w_type = CUDA_R_16BF;
+        } else if (w_storage_type != GGML_TYPE_F32) {
+            return false;
+        }
     }
 
     const void* x_d = x->data;
@@ -288,8 +307,46 @@ bool ggml_cuda_op_conv_transpose_1d(
     ops_cuda_alloc<float> w_f32_alloc(stream);
     ops_cuda_alloc<half> w_f16_alloc(stream);
 
-    if (w_storage_type != x->type) {
-        int64_t w_len = ggml_nelements(w);
+    if (use_quant_gemm) {
+        constexpr int dq_block = 256;
+        const int dq_grid = static_cast<int>((w_len + dq_block - 1) / dq_block);
+#define LAUNCH_DEQUANT_CONVT1D(weight_type, dst_t) \
+        dequantize_conv_transpose1d_weight_kernel<weight_type, dst_t><<<dq_grid, dq_block, 0, stream>>>( \
+            w->data, static_cast<dst_t*>(dq_dst), C, kW, K)
+#define DISPATCH_DEQUANT_CONVT1D(dst_t) \
+        switch (w->type) { \
+            case GGML_TYPE_Q4_0: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q4_0, dst_t); break; \
+            case GGML_TYPE_Q4_1: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q4_1, dst_t); break; \
+            case GGML_TYPE_Q5_0: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q5_0, dst_t); break; \
+            case GGML_TYPE_Q5_1: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q5_1, dst_t); break; \
+            case GGML_TYPE_Q8_0: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q8_0, dst_t); break; \
+            case GGML_TYPE_Q2_K: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q2_K, dst_t); break; \
+            case GGML_TYPE_Q3_K: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q3_K, dst_t); break; \
+            case GGML_TYPE_Q4_K: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q4_K, dst_t); break; \
+            case GGML_TYPE_Q5_K: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q5_K, dst_t); break; \
+            case GGML_TYPE_Q6_K: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_Q6_K, dst_t); break; \
+            case GGML_TYPE_IQ4_NL: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_IQ4_NL, dst_t); break; \
+            case GGML_TYPE_IQ4_XS: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_IQ4_XS, dst_t); break; \
+            case GGML_TYPE_MXFP4: LAUNCH_DEQUANT_CONVT1D(GGML_TYPE_MXFP4, dst_t); break; \
+            default: return false; \
+        }
+        if (x->type == GGML_TYPE_F16) {
+            if (!w_f16_alloc.alloc(w_len)) return false;
+            void* dq_dst = w_f16_alloc.get();
+            DISPATCH_DEQUANT_CONVT1D(half);
+            w_d_actual = dq_dst;
+            w_type_actual = CUDA_R_16F;
+        } else {
+            if (!w_f32_alloc.alloc(w_len)) return false;
+            void* dq_dst = w_f32_alloc.get();
+            DISPATCH_DEQUANT_CONVT1D(float);
+            w_d_actual = dq_dst;
+            w_type_actual = CUDA_R_32F;
+        }
+#undef DISPATCH_DEQUANT_CONVT1D
+#undef LAUNCH_DEQUANT_CONVT1D
+        if (cudaGetLastError() != cudaSuccess) return false;
+    } else if (w_storage_type != x->type) {
         if (x->type == GGML_TYPE_F32) {
             if (!w_f32_alloc.alloc(w_len)) return false;
             if (!cast_tensor_cuda(w_d, w_f32_alloc.get(), w_storage_type, GGML_TYPE_F32, w_len, stream)) return false;
@@ -347,6 +404,11 @@ bool ggml_cuda_op_conv_transpose_1d(
         // is only valid for contiguous tensors.
         bool is_1x1 = (kW == 1 && stride == 1 && padding == 0 && dilation == 1 && groups == 1 &&
                        ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+        const cublasComputeType_t gemm_compute =
+            (quantized_weight || w_storage_type == GGML_TYPE_F16 ||
+             w_storage_type == GGML_TYPE_BF16 || x->type == GGML_TYPE_F16)
+                ? CUBLAS_COMPUTE_32F_FAST_TF32
+                : CUBLAS_COMPUTE_32F;
         float alpha = 1.0f;
         float beta = 0.0f;
 
@@ -364,7 +426,7 @@ bool ggml_cuda_op_conv_transpose_1d(
                     w_d_actual, w_type_actual, C,
                     &beta,
                     (char*)dst_d + n * (C * W * dst_elem_size), dst_type, W,
-                    CUBLAS_COMPUTE_32F,
+                    gemm_compute,
                     CUBLAS_GEMM_DEFAULT
                 ));
             }
@@ -374,6 +436,7 @@ bool ggml_cuda_op_conv_transpose_1d(
             CUDA_CHECK(cudaMemsetAsync(dst_d, 0, N * C * groups * OW * dst_elem_size, stream));
 
             const int64_t CHUNK_SIZE = 2048;
+            const int64_t alloc_chunk = min(CHUNK_SIZE, static_cast<int64_t>(W));
             cudaDataType_t data_col_type = (x->type == GGML_TYPE_F16) ? CUDA_R_16F : CUDA_R_32F;
             size_t data_col_elem_size = (x->type == GGML_TYPE_F16) ? sizeof(half) : sizeof(float);
             
@@ -381,7 +444,7 @@ bool ggml_cuda_op_conv_transpose_1d(
             int64_t C_in_group = K / groups;
 
             ops_cuda_alloc<uint8_t> data_col_alloc(stream);
-            data_col_alloc.alloc(N * C_out_group * kW * CHUNK_SIZE * data_col_elem_size);
+            if (!data_col_alloc.alloc(N * C_out_group * kW * alloc_chunk * data_col_elem_size)) return false;
             void* data_col = data_col_alloc.get();
             size_t w_actual_elem_size = (w_type_actual == CUDA_R_16F) ? sizeof(half) : sizeof(float);
             size_t w_channel_stride_bytes = C_out_group * kW * w_actual_elem_size;
@@ -409,7 +472,7 @@ bool ggml_cuda_op_conv_transpose_1d(
                         &beta,
                         data_col, data_col_type, C_out_group * kW, strideC,
                         N,
-                        CUBLAS_COMPUTE_32F,
+                        gemm_compute,
                         CUBLAS_GEMM_DEFAULT
                     ));
 

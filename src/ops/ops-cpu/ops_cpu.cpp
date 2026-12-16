@@ -86,8 +86,8 @@ static ops_probe_result supports_conv(const ops_request& request) {
     const ops_quantization_desc weight = ops_describe_quantization(request.srcs[0], ops_weight_layout::channel_rows);
     const ggml_type x_type = request.srcs[1]->type;
     const bool weight_ok = weight.storage_type == GGML_TYPE_F32 || weight.storage_type == GGML_TYPE_F16 ||
-                           weight.scheme == ops_quant_scheme::q4_0 || weight.scheme == ops_quant_scheme::q8_0 ||
-                           weight.scheme == ops_quant_scheme::q4_k;
+                           weight.storage_type == GGML_TYPE_BF16 ||
+                           ops_is_supported_quant_weight(weight.storage_type);
     const bool activation_ok = x_type == GGML_TYPE_F32 || x_type == GGML_TYPE_F16;
     const bool bias_ok = request.n_srcs < 3 || !request.srcs[2] || request.srcs[2]->type == GGML_TYPE_F32 ||
                          request.srcs[2]->type == GGML_TYPE_F16;
@@ -95,28 +95,11 @@ static ops_probe_result supports_conv(const ops_request& request) {
         return false;
     }
 
-    // Quantized rows must be whole blocks: conv_1d reduces over C_in/groups,
-    // conv_transpose_1d over C_out/groups. Misalignment would trip
-    // ggml_row_size's GGML_ASSERT (process abort) or over-read the 32-wide
-    // microtiles, so reject it here instead.
-    if (ggml_is_quantized(request.srcs[0]->type)) {
-        ops_conv_1d_contract_params params;
-        std::memcpy(&params, request.params, sizeof(params));
-        ops_conv_weight_desc desc;
-        if (!ops_describe_conv_weight(request.op_id, request.srcs[0], request.srcs[1],
-                                      params.groups, desc)) {
-            return false;
-        }
-        const int64_t block_size = ggml_blck_size(request.srcs[0]->type);
-        const int64_t row_length = request.op_id == GGML_OP_OPS_VIRT_CONV_1D
-                                       ? desc.input_channels_per_group
-                                       : desc.output_channels_per_group;
-        if (block_size <= 0 || row_length % block_size != 0) {
-            return false;
-        }
-    }
-
-    return true;
+    ops_conv_1d_contract_params params;
+    std::memcpy(&params, request.params, sizeof(params));
+    return ops_conv_quantized_row_aligned(
+        request.op_id, GGML_OP_OPS_VIRT_CONV_1D, GGML_OP_OPS_VIRT_CONV_TRANSPOSE_1D,
+        request.srcs[0], request.srcs[1], params.groups);
 }
 
 static ops_probe_result supports_standard(const ops_request& request) {

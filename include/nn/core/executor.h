@@ -3,14 +3,19 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "nn/core/context.h"
+#include "nn/core/workspace.h"
 
 #include <cstddef>
+#include <memory>
 
 namespace nn {
 
 class Executor {
 public:
-    explicit Executor(ggml_backend_t backend);
+    explicit Executor(
+        ggml_backend_t backend,
+        Workspace* workspace = nullptr,
+        ComputePolicy policy = ComputePolicy::default_policy());
     ~Executor();
 
     Executor(const Executor&) = delete;
@@ -20,6 +25,10 @@ public:
 
     ggml_backend_t backend() const noexcept { return backend_; }
     const char* name() const noexcept;
+    Workspace* workspace() noexcept { return active_workspace_; }
+    const Workspace* workspace() const noexcept { return active_workspace_; }
+    const ComputePolicy& compute_policy() const noexcept { return policy_; }
+    void set_compute_policy(const ComputePolicy& policy) noexcept { policy_ = policy; }
 
     void prepare(Context& context, ggml_cgraph* graph);
     void compute(Context& context, ggml_cgraph* graph);
@@ -31,7 +40,9 @@ public:
 
 private:
     ggml_backend_t backend_ = nullptr;
-    ggml_gallocr_t allocator_ = nullptr;
+    std::unique_ptr<Workspace> owned_workspace_;
+    Workspace* active_workspace_ = nullptr;
+    ComputePolicy policy_{};
     ggml_context* prepared_context_ = nullptr;
     ggml_cgraph* prepared_graph_ = nullptr;
 

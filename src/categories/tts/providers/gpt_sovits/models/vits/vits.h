@@ -10,6 +10,7 @@
 #include "gguf.h"
 #include <cmath>
 #include <memory>
+#include <random>
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -17,6 +18,37 @@
 namespace gpt_sovits {
 
 struct VITSModel;
+
+struct DBCacheConfig {
+    std::string mode = "off"; // "off", "auto", "f4", "f8", "f16"
+    int fn_override = -1;     // >= 0 overrides mode
+    float threshold = 0.02f;
+    int warmup = 8;
+    int downsample = 4;
+    int warmup_interval = 1;
+    int max_cached = -1;
+    int max_cont = -1;
+    float max_accum = 0.0f;
+    bool fd_ignore_prompt = false;
+    bool trace = false;
+    bool force = false;
+
+    int resolve_fn(int depth, int steps) const;
+    static DBCacheConfig from_env();
+};
+
+struct DBCacheBranchState {
+    bool valid = false;
+    int hits = 0;
+    int misses = 0;
+    int cached_steps = 0;
+    int cont = 0;
+    float acc = 0.0f;
+    float last_fd = 0.0f;
+
+    bool can_cache(int step, float fd, const DBCacheConfig& cfg);
+    void record_miss();
+};
 
 struct VITSRunState {
     std::vector<float> prompt_mel;
@@ -118,6 +150,10 @@ struct VITSModel : public nn::Module<VITSModel> {
     SpeakerStack* speaker = nullptr;
 
     int cfm_steps = 0;
+    float cfm_cfg_rate = -1.0f; // < 0 uses profile.default_cfg_rate
+    float noise_scale = 0.5f;
+    DBCacheConfig dbcache;
+    bool has_dbcache_override = false;
 
     ModelProfile profile;
     std::string model_fingerprint;
@@ -222,12 +258,14 @@ struct FlowMatchingInputs {
     struct ggml_tensor* pos_tensor = nullptr;
 };
 
-// VITS Flow Matching / DiT Generator (V3 / V4)
+// VITS Flow Matching / DiT Generator (V3 / V4 / V5)
 struct VITSModelCFM : public VITSModel {
     nn::Conv1d& bridge_projection = submodule<nn::Conv1d>("bridge_projection");
     WNEncoder& wns1 = submodule<WNEncoder>("wns1", 512, 512, 512, 5, 1, 8);
-    vits::FlowMatchingEstimator& estimator =
-        submodule<vits::FlowMatchingEstimator>("estimator");
+    vits::FlowMatchingEstimator& estimator;
+
+    explicit VITSModelCFM(bool use_step_embedding = true)
+        : estimator(submodule<vits::FlowMatchingEstimator>("estimator", use_step_embedding)) {}
 
     struct ggml_tensor* forward_from_latent(
         nn::Context& context,
@@ -256,8 +294,19 @@ struct VITSModelCFM : public VITSModel {
         ggml_backend_t backend
     ) override;
 
+    bool synthesize_staged(
+        const std::vector<int32_t>& target_phone_ids,
+        const std::vector<int32_t>& pred_semantics,
+        const std::vector<float>& speaker_embedding,
+        VITSRunState& state,
+        float speed,
+        ggml_backend_t backend,
+        nn::Workspace* workspace,
+        std::vector<float>& out_audio
+    );
+
 private:
-    FlowMatchingInputs prepare_inputs(nn::Context& context, int T_mel, int prompt_len, int prompt_start, VITSRunState& state);
+    FlowMatchingInputs prepare_inputs(nn::Context& context, int T_mel, int cur_len, int prompt_len, struct ggml_tensor* prompt_mel_tensor, std::mt19937& gen);
     struct ggml_tensor* integrate(nn::Context& context, const FlowMatchingInputs& inputs, struct ggml_tensor* text_embed, ggml_backend_t backend);
 };
 

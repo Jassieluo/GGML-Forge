@@ -82,9 +82,9 @@ struct ggml_tensor* VITSModelClassic::forward(
         return ggml_cont(ctx_graph, ggml_mul_mat(ctx_graph, P, t));
     };
 
-    float noise_scale = 0.5f;
+    float scale = noise_scale;
     if (const char* noise_scale_env = std::getenv("VITS_NOISE_SCALE")) {
-        noise_scale = std::strtof(noise_scale_env, nullptr);
+        scale = std::strtof(noise_scale_env, nullptr);
     }
     std::random_device rd;
     uint32_t seed = rd();
@@ -95,7 +95,7 @@ struct ggml_tensor* VITSModelClassic::forward(
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> noise_host(192 * T_y);
     for (float& value : noise_host) {
-        value = normal(noise_generator) * noise_scale;
+        value = normal(noise_generator) * scale;
     }
     struct ggml_tensor* noise = context.constant<float>(
         "vits.flow.noise", {192, T_y}, nn::data::copy(noise_host));

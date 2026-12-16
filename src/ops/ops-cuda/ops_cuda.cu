@@ -103,13 +103,20 @@ static ops_probe_result supports_conv(const ops_request& request) {
     const ggml_type x_type = request.srcs[1]->type;
     const bool weight_ok =
         weight.storage_type == GGML_TYPE_F32 || weight.storage_type == GGML_TYPE_F16 ||
-        weight.storage_type == GGML_TYPE_BF16 || weight.scheme == ops_quant_scheme::q4_0 ||
-        weight.scheme == ops_quant_scheme::q8_0 || weight.scheme == ops_quant_scheme::q4_k;
+        weight.storage_type == GGML_TYPE_BF16 ||
+        ops_is_supported_quant_weight(weight.storage_type);
     const bool activation_ok = x_type == GGML_TYPE_F32 || x_type == GGML_TYPE_F16;
     const bool bias_ok = request.n_srcs < 3 || !request.srcs[2] ||
                          request.srcs[2]->type == GGML_TYPE_F32 ||
                          request.srcs[2]->type == GGML_TYPE_F16;
-    return weight_ok && activation_ok && bias_ok;
+    if (!weight_ok || !activation_ok || !bias_ok) {
+        return false;
+    }
+    ops_conv_1d_contract_params params;
+    std::memcpy(&params, request.params, sizeof(params));
+    return ops_conv_quantized_row_aligned(
+        request.op_id, GGML_OP_OPS_VIRT_CONV_1D, GGML_OP_OPS_VIRT_CONV_TRANSPOSE_1D,
+        request.srcs[0], request.srcs[1], params.groups);
 }
 
 static ops_probe_result supports_standard(const ops_request& request) {
