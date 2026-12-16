@@ -23,18 +23,36 @@ void expect(bool condition, const char* what) {
 } // namespace
 
 int main() {
-    const depth_runtime_params defaults = depth_runtime_default_params();
-    expect(defaults.device && std::strcmp(defaults.device, "auto") == 0 && defaults.n_threads > 0,
+    const ggml_runtime_params defaults = ggml_runtime_default_params();
+    expect(defaults.device && std::strcmp(defaults.device, "auto") == 0 &&
+               defaults.n_threads > 0 && defaults.max_concurrency > 0,
            "runtime defaults");
 
-    depth_runtime_ptr runtime = depth_runtime_create({"cpu", 2});
+    ggml_runtime_ptr runtime = ggml_runtime_create({"cpu", 2, 1});
     expect(runtime != nullptr, "runtime creation");
-    expect(runtime && std::strcmp(depth_runtime_get_device(runtime), "cpu") == 0 &&
-               depth_runtime_get_thread_count(runtime) == 2,
+    expect(runtime && std::strcmp(ggml_runtime_get_device(runtime), "CPU") == 0 &&
+               ggml_runtime_get_thread_count(runtime) == 2 &&
+               ggml_runtime_get_max_concurrency(runtime) == 1,
            "runtime retains configuration");
-    expect(depth_runtime_get_device(nullptr) == nullptr &&
-               depth_runtime_get_thread_count(nullptr) == 0,
+    expect(ggml_runtime_get_device(nullptr) == nullptr &&
+               ggml_runtime_get_thread_count(nullptr) == 0 &&
+               ggml_runtime_get_max_concurrency(nullptr) == 0,
            "null runtime accessors");
+    expect(ggml_runtime_set_component_policy(
+               runtime, "encoder", "cpu", GGML_RUNTIME_RESIDENCY_ON_DEMAND),
+           "component policy accepted");
+    expect(!ggml_runtime_set_component_policy(
+               runtime, "encoder", "NO_SUCH_DEVICE_XYZ", GGML_RUNTIME_RESIDENCY_RESIDENT),
+           "invalid component device rejected");
+    expect(ggml_runtime_get_last_error() && ggml_runtime_get_last_error()[0] != '\0',
+           "last error populated on invalid component device");
+    ggml_runtime_clear_last_error();
+    expect(ggml_runtime_get_last_error() && ggml_runtime_get_last_error()[0] == '\0',
+           "last error cleared");
+    expect(ggml_runtime_create({"NO_SUCH_DEVICE_XYZ", 1, 1}) == nullptr &&
+               ggml_runtime_get_last_error() && ggml_runtime_get_last_error()[0] != '\0',
+           "invalid runtime device fails and records error");
+    ggml_runtime_clear_last_error();
 
     const depth_request_params request = depth_request_default_params();
     expect(request.task == DEPTH_TASK_MONOCULAR, "request defaults");
@@ -86,8 +104,8 @@ int main() {
     depth_free_map(nullptr); // likewise
     depth_free_model(nullptr);
     depth_free_session(nullptr);
-    depth_runtime_free(runtime);
-    depth_runtime_free(nullptr);
+    ggml_runtime_free(runtime);
+    ggml_runtime_free(nullptr);
 
     if (failures == 0) std::cout << "depth_estimation API contract PASSED\n";
     return failures == 0 ? 0 : 1;

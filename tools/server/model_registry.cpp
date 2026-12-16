@@ -22,55 +22,65 @@ struct SpeechAdmission {
 ModelRegistry::~ModelRegistry() {
 #if FORGE_SERVER_HAS_VISUAL
     visual_free_model(visual_model_);
-    visual_runtime_free(visual_runtime_);
 #endif
 #if FORGE_SERVER_HAS_TTS
     cached_voices_.clear();
     tts_free_model(tts_model_);
-    tts_runtime_free(tts_runtime_);
 #endif
 #if FORGE_SERVER_HAS_ASR
     asr_free_model(asr_model_);
-    asr_runtime_free(asr_runtime_);
 #endif
 #if FORGE_SERVER_HAS_LLM
     llm_free_session(llm_session_);
     llm_free_model(llm_model_);
-    llm_runtime_free(llm_runtime_);
 #endif
+    ggml_runtime_free(runtime_);
 }
 
 bool ModelRegistry::initialize(const ServerConfig& config, std::string& error) {
     error.clear();
-    bool has_resources = !served_models_.empty();
+    bool has_resources = runtime_ != nullptr || !served_models_.empty();
 #if FORGE_SERVER_HAS_LLM
-    has_resources = has_resources || llm_runtime_ || llm_model_ || llm_session_;
+    has_resources = has_resources || llm_model_ || llm_session_;
 #endif
 #if FORGE_SERVER_HAS_ASR
-    has_resources = has_resources || asr_runtime_ || asr_model_;
+    has_resources = has_resources || asr_model_;
 #endif
 #if FORGE_SERVER_HAS_TTS
-    has_resources = has_resources || tts_runtime_ || tts_model_;
+    has_resources = has_resources || tts_model_;
 #endif
 #if FORGE_SERVER_HAS_VISUAL
-    has_resources = has_resources || visual_runtime_ || visual_model_;
+    has_resources = has_resources || visual_model_;
 #endif
     if (has_resources) {
         error = "model registry is already initialized";
         return false;
     }
+
+    auto ensure_runtime = [&]() -> bool {
+        if (runtime_) return true;
+        ggml_runtime_params runtime_params = ggml_runtime_default_params();
+        runtime_params.device = config.device.c_str();
+        runtime_params.n_threads = config.threads;
+        // The HTTP service deliberately synthesizes one utterance at a time.
+        runtime_params.max_concurrency = 1;
+        runtime_ = ggml_runtime_create(runtime_params);
+        if (!runtime_) {
+            error = "failed to create runtime";
+            return false;
+        }
+        return true;
+    };
+
 #if FORGE_SERVER_HAS_LLM
     if (!config.llm_model.empty()) {
-        llm_runtime_params runtime = llm_runtime_default_params();
-        runtime.n_ctx = config.llm_context;
-        runtime.n_threads = config.threads;
-        runtime.n_gpu_layers = config.llm_gpu_layers;
-        runtime.device = config.device.c_str();
-        llm_runtime_ = llm_runtime_create(runtime);
+        if (!ensure_runtime()) return false;
         llm_model_params model = llm_model_default_params();
         model.model = config.llm_model.c_str();
         model.mmproj = config.llm_mmproj.empty() ? nullptr : config.llm_mmproj.c_str();
-        llm_model_ = llm_runtime_ ? llm_load_model_with_params(llm_runtime_, &model) : nullptr;
+        model.n_ctx = config.llm_context;
+        model.n_gpu_layers = config.llm_gpu_layers;
+        llm_model_ = llm_load_model_with_params(runtime_, &model);
         if (!llm_model_) { error = "failed to load LLM model"; return false; }
         llm_session_ = llm_create_session(llm_model_);
         if (!llm_session_) { error = "failed to create persistent LLM session"; return false; }
@@ -82,11 +92,8 @@ bool ModelRegistry::initialize(const ServerConfig& config, std::string& error) {
 
 #if FORGE_SERVER_HAS_ASR
     if (!config.asr_model.empty()) {
-        asr_runtime_params runtime = asr_runtime_default_params();
-        runtime.device = config.device.c_str();
-        runtime.n_threads = config.threads;
-        asr_runtime_ = asr_runtime_create(runtime);
-        asr_model_ = asr_runtime_ ? asr_load_model(asr_runtime_, config.asr_model.c_str()) : nullptr;
+        if (!ensure_runtime()) return false;
+        asr_model_ = asr_load_model(runtime_, config.asr_model.c_str());
         if (!asr_model_) { error = "failed to load ASR model"; return false; }
         served_models_.push_back({"asr", "asr", asr_model_get_provider(asr_model_)});
     }
@@ -111,19 +118,14 @@ bool ModelRegistry::initialize(const ServerConfig& config, std::string& error) {
                 }
             }
         }
-        tts_runtime_params runtime = tts_runtime_default_params();
-        runtime.device = config.device.c_str();
-        runtime.n_threads = config.threads;
-        // The HTTP service deliberately synthesizes one utterance at a time.
-        runtime.max_concurrency = 1;
-        tts_runtime_ = tts_runtime_create(runtime);
-        if (tts_runtime_ && config.tts_reference_on_demand) {
-            if (!tts_runtime_set_component_policy(tts_runtime_, "hubert", nullptr, TTS_COMPONENT_ON_DEMAND) ||
-                !tts_runtime_set_component_policy(tts_runtime_, "speaker_encoder", nullptr, TTS_COMPONENT_ON_DEMAND)) {
+        if (!ensure_runtime()) return false;
+        if (config.tts_reference_on_demand) {
+            if (!ggml_runtime_set_component_policy(runtime_, "hubert", nullptr, GGML_RUNTIME_RESIDENCY_ON_DEMAND) ||
+                !ggml_runtime_set_component_policy(runtime_, "speaker_encoder", nullptr, GGML_RUNTIME_RESIDENCY_ON_DEMAND)) {
                 error = "failed to configure on-demand reference encoders"; return false;
             }
         }
-        tts_model_ = tts_runtime_ ? tts_load_model(tts_runtime_, config.tts_model.c_str()) : nullptr;
+        tts_model_ = tts_load_model(runtime_, config.tts_model.c_str());
         if (!tts_model_) { error = "failed to load TTS model"; return false; }
         served_models_.push_back({tts_model_get_name(tts_model_), "tts", tts_model_get_provider(tts_model_)});
     }
@@ -133,13 +135,10 @@ bool ModelRegistry::initialize(const ServerConfig& config, std::string& error) {
 
 #if FORGE_SERVER_HAS_VISUAL
     if (!config.visual_model.empty()) {
-        visual_runtime_params runtime = visual_runtime_default_params();
-        runtime.backend = config.device.c_str();
-        runtime.n_threads = config.threads;
-        visual_runtime_ = visual_runtime_create(runtime);
+        if (!ensure_runtime()) return false;
         visual_model_params model = visual_model_default_params();
         model.model = config.visual_model.c_str();
-        visual_model_ = visual_runtime_ ? visual_load_model(visual_runtime_, &model) : nullptr;
+        visual_model_ = visual_load_model(runtime_, &model);
         if (!visual_model_) { error = "failed to load visual model"; return false; }
         served_models_.push_back({"visual", "visual_generation", visual_model_get_provider(visual_model_)});
     }

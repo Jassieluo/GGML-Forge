@@ -6,7 +6,7 @@ namespace tts::indextts_provider {
 
 std::shared_ptr<ITTSModel> load_model(
     const ModelConfig& config,
-    const RuntimeContext& runtime
+    const runtime::RuntimeConfig& rt
 );
 
 } // namespace tts::indextts_provider

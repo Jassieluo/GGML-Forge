@@ -1,12 +1,12 @@
 #include "categories/visual_generation/visual_generation.h"
 #include "visual_internal.h"
+#include "runtime/runtime_internal.h"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
-#include <thread>
 
 namespace {
 
@@ -69,37 +69,31 @@ visual::ModelConfig make_model_config(const visual_model_params& input) {
 
 } // namespace
 
-visual_runtime_params visual_runtime_default_params(void) {
-    const auto threads = std::thread::hardware_concurrency();
-    return {"auto", "", "", threads ? threads : 4u, false, false, true};
-}
-
-visual_runtime_ptr visual_runtime_create(visual_runtime_params params) {
-    auto runtime = std::make_unique<visual_runtime>();
-    runtime->config.backend = copy_string(params.backend);
-    if (runtime->config.backend.empty()) runtime->config.backend = "auto";
-    runtime->config.params_backend = copy_string(params.params_backend);
-    runtime->config.max_vram = copy_string(params.max_vram);
-    runtime->config.n_threads = std::max<uint32_t>(1, params.n_threads);
-    runtime->config.stream_layers = params.stream_layers;
-    runtime->config.eager_load = params.eager_load;
-    runtime->config.flash_attention = params.flash_attention;
-    return runtime.release();
-}
-
-void visual_runtime_free(visual_runtime_ptr runtime) { delete runtime; }
-
 visual_model_params visual_model_default_params(void) {
     visual_model_params params{};
     params.weight_type = "f16";
+    params.flash_attention = true;
     return params;
 }
 
-visual_model_ptr visual_load_model(visual_runtime_ptr runtime, const visual_model_params* params) {
-    if (!runtime || !params) return nullptr;
+visual_model_ptr visual_load_model(ggml_runtime_ptr rt, const visual_model_params* params) {
+    if (!rt || !params) {
+        runtime::set_last_error(!rt ? "runtime handle is null" : "visual model params are null");
+        return nullptr;
+    }
+    runtime::RuntimeConfig cfg;
+    if (!runtime::snapshot_runtime(rt, cfg)) return nullptr;
     auto provider = visual::ProviderRegistry::get().create("stable-diffusion.cpp");
     if (!provider) return nullptr;
-    auto implementation = provider->load(make_model_config(*params), runtime->config);
+    visual::RuntimeConfig visual_cfg;
+    visual_cfg.backend = cfg.device_name;
+    visual_cfg.params_backend = copy_string(params->params_backend);
+    visual_cfg.max_vram = copy_string(params->max_vram);
+    visual_cfg.n_threads = cfg.n_threads;
+    visual_cfg.stream_layers = params->stream_layers;
+    visual_cfg.eager_load = params->eager_load;
+    visual_cfg.flash_attention = params->flash_attention;
+    auto implementation = provider->load(make_model_config(*params), visual_cfg);
     if (!implementation) return nullptr;
     auto model = std::make_unique<visual_model>();
     model->provider_name = provider->name();

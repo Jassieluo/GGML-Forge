@@ -68,12 +68,13 @@ std::vector<unsigned char> read_file(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const llm_runtime_params defaults = llm_runtime_default_params();
+    const ggml_runtime_params defaults = ggml_runtime_default_params();
     const llm_generation_params generation_defaults = llm_generation_default_params();
     const llm_model_params model_defaults = llm_model_default_params();
-    if (defaults.n_ctx == 0 || defaults.n_batch == 0 || defaults.n_threads == 0 ||
-        !defaults.device || std::string(defaults.device) != "auto" ||
-        generation_defaults.max_tokens <= 0 || model_defaults.model || model_defaults.mmproj) {
+    if (!defaults.device || std::string(defaults.device) != "auto" || defaults.n_threads == 0 ||
+        defaults.max_concurrency == 0 ||
+        generation_defaults.max_tokens <= 0 || model_defaults.model || model_defaults.mmproj ||
+        model_defaults.n_ctx == 0 || model_defaults.n_batch == 0) {
         std::cerr << "invalid LLM defaults\n";
         return 1;
     }
@@ -91,8 +92,9 @@ int main(int argc, char** argv) {
         llm::ProviderRegistry::get().register_provider("llama.cpp", [] {
             return std::make_unique<FakeProvider>();
         });
-        llm_runtime_ptr fake_runtime = llm_runtime_create(defaults);
-        if (!fake_runtime || std::string(llm_runtime_get_device(fake_runtime)) != "auto") {
+        ggml_runtime_ptr fake_runtime = ggml_runtime_create(defaults);
+        if (!fake_runtime || !ggml_runtime_get_device(fake_runtime) ||
+            ggml_runtime_get_device(fake_runtime)[0] == '\0') {
             std::cerr << "LLM runtime device contract failed\n";
             return 1;
         }
@@ -128,7 +130,7 @@ int main(int argc, char** argv) {
         }
         llm_free_session(fake_session);
         llm_free_model(fake_model);
-        llm_runtime_free(fake_runtime);
+        ggml_runtime_free(fake_runtime);
         std::cout << "LLM API lifecycle and chat contract checks passed\n";
         return 0;
     }
@@ -137,25 +139,27 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    llm_runtime_params runtime_params = defaults;
-    runtime_params.n_ctx = 8192;
-    runtime_params.n_batch = 1024;
+    ggml_runtime_params runtime_params = defaults;
     runtime_params.n_threads = 8;
-    runtime_params.n_gpu_layers = 99;
     if (argc == 5) runtime_params.device = argv[4];
-    llm_runtime_ptr runtime = llm_runtime_create(runtime_params);
-    llm_model_params model_params{argv[1], argv[2]};
+    ggml_runtime_ptr runtime = ggml_runtime_create(runtime_params);
+    llm_model_params model_params = model_defaults;
+    model_params.model = argv[1];
+    model_params.mmproj = argv[2];
+    model_params.n_ctx = 8192;
+    model_params.n_batch = 1024;
+    model_params.n_gpu_layers = 99;
     llm_model_ptr model = llm_load_model_with_params(runtime, &model_params);
     if (!model) {
         std::cerr << "failed to load multimodal model\n";
-        llm_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
     const llm_capabilities capabilities = llm_model_get_capabilities(model);
     if (!capabilities.vision) {
         std::cerr << "loaded mmproj does not report vision support\n";
         llm_free_model(model);
-        llm_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
     llm_session_ptr session = llm_create_session(model);
@@ -164,7 +168,7 @@ int main(int argc, char** argv) {
         std::cerr << "failed to create session or read image\n";
         llm_free_session(session);
         llm_free_model(model);
-        llm_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
 
@@ -185,7 +189,7 @@ int main(int argc, char** argv) {
 
     llm_free_session(session);
     llm_free_model(model);
-    llm_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     if (!ok || output.empty()) {
         std::cerr << "multimodal generation failed\n";
         return 1;

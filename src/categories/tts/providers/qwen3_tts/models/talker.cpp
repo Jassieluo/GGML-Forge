@@ -1,7 +1,6 @@
 #include "models/talker.h"
 
 #include "ggml-alloc.h"
-#include "ggml-impl.h"
 #include "gguf.h"
 #include "nn/io/gguf.h"
 #include "nn/io/load.h"
@@ -21,8 +20,6 @@
 
 namespace qwen3_tts {
 namespace {
-
-std::atomic<uint64_t> g_next_qwen3_graph_uid{10000};
 
 class FilteredSource final : public nn::io::Source {
 public:
@@ -495,7 +492,7 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
         talker_decode.out_pack = ggml_concat(dctx, decode_logits, dh, 0);
 
         talker_decode.graph = talker_decode.ctx->build(talker_decode.out_pack);
-        talker_decode.graph->uid = g_next_qwen3_graph_uid.fetch_add(1, std::memory_order_relaxed);
+        ggml_ops_ext::assign_graph_uid(talker_decode.graph);
         talker_decode.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
         talker_decode.executor->prepare(*talker_decode.ctx, talker_decode.graph);
         talker_decode.ctx->materialize();
@@ -529,7 +526,7 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
             ggml_tensor* last = ggml_cont(ctx, ggml_view_2d(ctx, h, cp_hidden, 1, h->nb[1], h->nb[1]));
             step.logits = cp.lm_head[0].forward(*step.ctx, last);
             step.graph = step.ctx->build(step.logits);
-            step.graph->uid = g_next_qwen3_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(step.graph);
             step.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
             step.executor->prepare(*step.ctx, step.graph);
             step.ctx->materialize();
@@ -556,7 +553,7 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
             h = cp.model.norm.forward(*step.ctx, h);
             step.logits = cp.lm_head[static_cast<size_t>(i)].forward(*step.ctx, h);
             step.graph = step.ctx->build(step.logits);
-            step.graph->uid = g_next_qwen3_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(step.graph);
             step.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
             step.executor->prepare(*step.ctx, step.graph);
             step.ctx->materialize();

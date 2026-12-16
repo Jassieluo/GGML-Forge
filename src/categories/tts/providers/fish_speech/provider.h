@@ -6,7 +6,7 @@ namespace tts::fish_speech_provider {
 
 std::shared_ptr<ITTSModel> load_model(
     const ModelConfig& config,
-    const RuntimeContext& runtime
+    const runtime::RuntimeConfig& rt
 );
 
 } // namespace tts::fish_speech_provider

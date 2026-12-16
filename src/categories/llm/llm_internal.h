@@ -5,10 +5,6 @@
 #include <memory>
 #include <string>
 
-struct llm_runtime {
-    llm::RuntimeConfig config;
-};
-
 struct llm_model {
     std::string provider_name;
     std::shared_ptr<llm::ILLMModel> implementation;

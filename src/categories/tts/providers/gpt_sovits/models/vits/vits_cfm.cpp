@@ -1,6 +1,5 @@
 #include "providers/gpt_sovits/models/vits/vits.h"
 #include "ops/ops.h"
-#include "ggml/src/ggml-impl.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -483,7 +482,6 @@ bool VITSModelCFM::synthesize_staged(
         return false;
     }
 
-    static std::atomic<uint64_t> next_graph_uid{1000};
     const nn::ComputePolicy compute_policy = nn::ComputePolicy::for_backend(backend);
 
     // Stage 1: Semantic encoding, optional speed resampling, and wns1 conditioning.
@@ -607,10 +605,6 @@ bool VITSModelCFM::synthesize_staged(
     };
     struct BufferDeleter {
         void operator()(ggml_backend_buffer_t buf) const { if (buf) ggml_backend_buffer_free(buf); }
-    };
-    struct OpsHookGuard {
-        OpsHookGuard() { ggml_ops_ext::acquire_ops_hook(); }
-        ~OpsHookGuard() { ggml_ops_ext::release_ops_hook(); }
     };
 
     for (int64_t idx = 0, chunk_idx = 0; idx < target_len; idx += chunk_len, ++chunk_idx) {
@@ -876,14 +870,13 @@ bool VITSModelCFM::synthesize_staged(
 
             struct ggml_cgraph* gf_step = ggml_new_graph_custom(ctx_step, 32768, false);
             ggml_build_forward_expand(gf_step, x_next);
-            gf_step->uid = next_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(gf_step);
 
             nn::Executor step_exec(backend, workspace, compute_policy);
             step_exec.prepare(step_ctx, gf_step);
             step_ctx.materialize();
 
             {
-                OpsHookGuard hook_guard;
                 ggml_ops_ext::ops_backend_lane_guard lane_guard(backend);
                 for (int j = 0; j < n_timesteps; ++j) {
                     set_tensor(t_cond_in, t_cond_hosts[j].data(), t_cond_hosts[j].size() * sizeof(float));
@@ -903,7 +896,7 @@ bool VITSModelCFM::synthesize_staged(
             ggml_set_output(vel_out);
             struct ggml_cgraph* gf_vel = ggml_new_graph_custom(vel_ctx.native_handle(), 32768, false);
             ggml_build_forward_expand(gf_vel, vel_out);
-            gf_vel->uid = next_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(gf_vel);
             nn::Executor vel_exec(backend, workspace, compute_policy);
             vel_exec.prepare(vel_ctx, gf_vel);
             vel_ctx.materialize();
@@ -918,13 +911,12 @@ bool VITSModelCFM::synthesize_staged(
             ggml_set_output(x_next);
             struct ggml_cgraph* gf_euler = ggml_new_graph_custom(ctx_euler, 4096, false);
             ggml_build_forward_expand(gf_euler, x_next);
-            gf_euler->uid = next_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(gf_euler);
             nn::Executor euler_exec(backend, nullptr, compute_policy);
             euler_exec.prepare(euler_ctx, gf_euler);
             euler_ctx.materialize();
 
             {
-                OpsHookGuard hook_guard;
                 ggml_ops_ext::ops_backend_lane_guard lane_guard(backend);
                 for (int j = 0; j < n_timesteps; ++j) {
                     set_tensor(t_cond_in, t_cond_hosts[j].data(), t_cond_hosts[j].size() * sizeof(float));
@@ -978,7 +970,7 @@ bool VITSModelCFM::synthesize_staged(
             ggml_build_forward_expand(gf_front, r_sub);
             ggml_build_forward_expand(gf_front, num_out);
             ggml_build_forward_expand(gf_front, den_out);
-            gf_front->uid = next_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(gf_front);
             nn::Executor front_exec(backend, workspace, compute_policy);
             front_exec.prepare(front_ctx, gf_front);
             front_ctx.materialize();
@@ -997,7 +989,7 @@ bool VITSModelCFM::synthesize_staged(
             struct ggml_cgraph* gf_mid = ggml_new_graph_custom(ctx_mid, 24576, false);
             ggml_build_forward_expand(gf_mid, m_res_out);
             ggml_build_forward_expand(gf_mid, mid_vel_out);
-            gf_mid->uid = next_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(gf_mid);
             nn::Executor mid_exec(backend, nullptr, compute_policy);
             mid_exec.prepare(mid_ctx, gf_mid);
             mid_ctx.materialize();
@@ -1011,7 +1003,7 @@ bool VITSModelCFM::synthesize_staged(
             ggml_set_output(hit_vel_out);
             struct ggml_cgraph* gf_hit = ggml_new_graph_custom(ctx_hit, 4096, false);
             ggml_build_forward_expand(gf_hit, hit_vel_out);
-            gf_hit->uid = next_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(gf_hit);
             nn::Executor hit_exec(backend, nullptr, compute_policy);
             hit_exec.prepare(hit_ctx, gf_hit);
             hit_ctx.materialize();
@@ -1027,14 +1019,13 @@ bool VITSModelCFM::synthesize_staged(
             ggml_set_output(x_next);
             struct ggml_cgraph* gf_euler = ggml_new_graph_custom(ctx_euler, 4096, false);
             ggml_build_forward_expand(gf_euler, x_next);
-            gf_euler->uid = next_graph_uid.fetch_add(1, std::memory_order_relaxed);
+            ggml_ops_ext::assign_graph_uid(gf_euler);
             nn::Executor euler_exec(backend, nullptr, compute_policy);
             euler_exec.prepare(euler_ctx, gf_euler);
             euler_ctx.materialize();
 
             DBCacheBranchState branches[2];
             {
-                OpsHookGuard hook_guard;
                 ggml_ops_ext::ops_backend_lane_guard lane_guard(backend);
                 ggml_tensor* cond_src[2] = {prompt_x_in, zeros_mel_buf};
                 ggml_tensor* vel_dst[2] = {v_pos_in, v_neg_in};

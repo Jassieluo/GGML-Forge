@@ -15,23 +15,15 @@ target_include_directories(instance_perception PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/ggml/include
 )
-target_link_libraries(instance_perception PRIVATE
-    ggml
-    ggml_nn_ext
-    yolo_models
-    ggml_ops_ext
-    ggml_ops_ext_cpu
+target_link_libraries(instance_perception
+    PUBLIC
+        ggml_runtime
+    PRIVATE
+        ggml
+        ggml_nn_ext
+        yolo_models
+        ggml_ops_ext
 )
-
-if (GGML_CUDA)
-    target_link_libraries(instance_perception PRIVATE ggml_ops_ext_cuda)
-    target_compile_definitions(instance_perception PRIVATE GGML_USE_CUDA)
-endif()
-
-if (GGML_SYCL)
-    target_link_libraries(instance_perception PRIVATE ggml_ops_ext_sycl)
-    target_compile_definitions(instance_perception PRIVATE GGML_USE_SYCL)
-endif()
 
 if (MSVC)
     target_compile_options(instance_perception PRIVATE /EHsc /utf-8 /W3)

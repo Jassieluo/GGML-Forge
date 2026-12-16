@@ -18,4 +18,4 @@ target_include_directories(gpt_sovits_frontend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cppjieba/include
 )
 
-target_link_libraries(gpt_sovits_frontend PUBLIC ggml gpt_sovits_models ggml_ops_ext ggml_ops_ext_cpu)
+target_link_libraries(gpt_sovits_frontend PUBLIC ggml gpt_sovits_models ggml_runtime)

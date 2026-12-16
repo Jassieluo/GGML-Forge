@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/runtime.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
@@ -22,7 +24,6 @@
 extern "C" {
 #endif
 
-typedef struct instance_runtime* instance_runtime_ptr;
 typedef struct instance_model* instance_model_ptr;
 typedef struct instance_session* instance_session_ptr;
 
@@ -33,11 +34,6 @@ enum instance_task {
     INSTANCE_TASK_ORIENTED_BOXES = 1, // adds a rotation angle per instance
     INSTANCE_TASK_MASKS = 2,          // adds a per-instance mask
     INSTANCE_TASK_KEYPOINTS = 3,      // adds keypoints per instance (pose)
-};
-
-struct instance_runtime_params {
-    const char* device; // "auto", "cpu", or an exact GGML backend device name.
-    uint32_t n_threads;
 };
 
 // Interleaved 8-bit image, rows top-to-bottom; channels is 1 (gray), 3 (RGB),
@@ -101,15 +97,9 @@ struct instance_result {
     size_t instance_count;
 };
 
-INSTANCE_PERCEPTION_API struct instance_runtime_params instance_runtime_default_params(void);
-INSTANCE_PERCEPTION_API instance_runtime_ptr instance_runtime_create(struct instance_runtime_params params);
-INSTANCE_PERCEPTION_API void instance_runtime_free(instance_runtime_ptr runtime);
-INSTANCE_PERCEPTION_API const char* instance_runtime_get_device(instance_runtime_ptr runtime);
-INSTANCE_PERCEPTION_API uint32_t instance_runtime_get_thread_count(instance_runtime_ptr runtime);
-
 // path is a GGUF file; the provider is selected from its
 // `general.architecture` metadata.
-INSTANCE_PERCEPTION_API instance_model_ptr instance_load_model(instance_runtime_ptr runtime, const char* path);
+INSTANCE_PERCEPTION_API instance_model_ptr instance_load_model(ggml_runtime_ptr runtime, const char* path);
 INSTANCE_PERCEPTION_API void instance_free_model(instance_model_ptr model);
 INSTANCE_PERCEPTION_API const char* instance_model_get_provider(instance_model_ptr model);
 INSTANCE_PERCEPTION_API struct instance_capabilities instance_model_get_capabilities(instance_model_ptr model);

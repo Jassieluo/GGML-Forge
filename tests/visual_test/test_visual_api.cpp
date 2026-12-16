@@ -40,20 +40,21 @@ bool write_png(const char* path, const visual_image& image) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const visual_runtime_params defaults = visual_runtime_default_params();
-    if (!defaults.backend || std::strcmp(defaults.backend, "auto") != 0 || defaults.n_threads == 0) {
-        std::cerr << "invalid visual runtime defaults\n";
+    const ggml_runtime_params defaults = ggml_runtime_default_params();
+    if (!defaults.device || std::strcmp(defaults.device, "auto") != 0 || defaults.n_threads == 0) {
+        std::cerr << "invalid runtime defaults\n";
         return 1;
     }
 
-    visual_runtime_ptr runtime = visual_runtime_create(defaults);
+    ggml_runtime_ptr runtime = ggml_runtime_create(defaults);
     if (!runtime) {
-        std::cerr << "failed to create visual runtime\n";
+        std::cerr << "failed to create runtime\n";
         return 1;
     }
 
     const visual_model_params model_defaults = visual_model_default_params();
-    if (!model_defaults.weight_type || std::strcmp(model_defaults.weight_type, "f16") != 0) {
+    if (!model_defaults.weight_type || std::strcmp(model_defaults.weight_type, "f16") != 0 ||
+        !model_defaults.flash_attention) {
         std::cerr << "invalid visual model defaults\n";
         return 1;
     }
@@ -102,7 +103,7 @@ int main(int argc, char** argv) {
             std::cerr << "failed to load a text-to-image model\n";
             visual_free_session(session);
             visual_free_model(model);
-            visual_runtime_free(runtime);
+            ggml_runtime_free(runtime);
             return 1;
         }
 
@@ -134,7 +135,7 @@ int main(int argc, char** argv) {
             visual_free_images(generated, generated_count);
             visual_free_session(session);
             visual_free_model(model);
-            visual_runtime_free(runtime);
+            ggml_runtime_free(runtime);
             return 1;
         }
         visual_free_images(generated, generated_count);
@@ -145,7 +146,7 @@ int main(int argc, char** argv) {
                   << ", preview=" << callbacks.preview_calls << ")\n";
     }
 
-    visual_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     std::cout << "visual generation API lifecycle checks passed\n";
     return 0;
 }

@@ -1,10 +1,10 @@
 #include "providers/fish_speech/models/dual_ar.h"
 
 #include "ggml-alloc.h"
-#include "ggml-impl.h"
 #include "gguf.h"
 #include "nn/io/gguf.h"
 #include "nn/io/load.h"
+#include "ops/ops.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,8 +19,6 @@
 
 namespace fish_speech {
 namespace {
-
-std::atomic<uint64_t> g_next_fish_graph_uid{40000};
 
 class FilteredSource final : public nn::io::Source {
 public:
@@ -297,7 +295,7 @@ struct DualARModel::DecodeScratch {
 
         slow_graph.out = ggml_concat(gctx, fast_hid, active_logits, 0); // [fast_dim + active_vocab, 1]
         slow_graph.graph = slow_graph.ctx->build(slow_graph.out, 8192);
-        slow_graph.graph->uid = g_next_fish_graph_uid.fetch_add(1, std::memory_order_relaxed);
+        ggml_ops_ext::assign_graph_uid(slow_graph.graph);
         slow_graph.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
         slow_graph.executor->prepare(*slow_graph.ctx, slow_graph.graph);
         slow_graph.ctx->materialize();
@@ -321,7 +319,7 @@ struct DualARModel::DecodeScratch {
         h = owner.fast_norm->forward(*fast_graph.ctx, h);
         fast_graph.out = owner.fast_output->forward(*fast_graph.ctx, h); // [codebook_size, 1]
         fast_graph.graph = fast_graph.ctx->build(fast_graph.out, 2048);
-        fast_graph.graph->uid = g_next_fish_graph_uid.fetch_add(1, std::memory_order_relaxed);
+        ggml_ops_ext::assign_graph_uid(fast_graph.graph);
         fast_graph.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
         fast_graph.executor->prepare(*fast_graph.ctx, fast_graph.graph);
         fast_graph.ctx->materialize();

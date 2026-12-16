@@ -380,14 +380,14 @@ private:
         int backend = -1;
         std::string model_path;
         std::string mmproj_path;
-        llm_runtime_ptr runtime = nullptr;
+        ggml_runtime_ptr runtime = nullptr;
         llm_model_ptr model = nullptr;
         llm_session_ptr session = nullptr;
     };
     struct TtsEngine {
         int backend = -1;
         std::string model_path;
-        tts_runtime_ptr runtime = nullptr;
+        ggml_runtime_ptr runtime = nullptr;
         tts_model_ptr model = nullptr;
         tts_session_ptr session = nullptr;
         std::string reference_path;
@@ -397,14 +397,14 @@ private:
     struct AsrEngine {
         int backend = -1;
         std::string model_path;
-        asr_runtime_ptr runtime = nullptr;
+        ggml_runtime_ptr runtime = nullptr;
         asr_model_ptr model = nullptr;
         asr_session_ptr session = nullptr;
     };
     struct VisualEngine {
         int backend = -1;
         std::string model_path;
-        visual_runtime_ptr runtime = nullptr;
+        ggml_runtime_ptr runtime = nullptr;
         visual_model_ptr model = nullptr;
         visual_session_ptr session = nullptr;
     };
@@ -427,7 +427,7 @@ private:
     static void freeLlm() {
         llm_free_session(llmEngine().session);
         llm_free_model(llmEngine().model);
-        llm_runtime_free(llmEngine().runtime);
+        ggml_runtime_free(llmEngine().runtime);
         llmEngine() = {};
         loaded().llm.store(false);
     }
@@ -435,7 +435,7 @@ private:
     static void freeTts() {
         tts_free_session(ttsEngine().session);
         tts_free_model(ttsEngine().model);
-        tts_runtime_free(ttsEngine().runtime);
+        ggml_runtime_free(ttsEngine().runtime);
         ttsEngine() = {};
         loaded().tts.store(false);
     }
@@ -443,7 +443,7 @@ private:
     static void freeAsr() {
         asr_free_session(asrEngine().session);
         asr_free_model(asrEngine().model);
-        asr_runtime_free(asrEngine().runtime);
+        ggml_runtime_free(asrEngine().runtime);
         asrEngine() = {};
         loaded().asr.store(false);
     }
@@ -451,7 +451,7 @@ private:
     static void freeVisual() {
         visual_free_session(visualEngine().session);
         visual_free_model(visualEngine().model);
-        visual_runtime_free(visualEngine().runtime);
+        ggml_runtime_free(visualEngine().runtime);
         visualEngine() = {};
         loaded().visual.store(false);
     }
@@ -471,14 +471,12 @@ private:
             return false;
         }
 
-        llm_runtime_params params = llm_runtime_default_params();
-        params.n_ctx = 4096;
+        ggml_runtime_params params = ggml_runtime_default_params();
         params.n_threads = workerThreads();
-        params.n_gpu_layers = backend == kBackendCpu ? 0 : -1;
         params.device = backend == kBackendCuda ? "CUDA0"
                       : backend == kBackendSycl ? "SYCL0"
                                                 : "cpu";
-        llmEngine().runtime = llm_runtime_create(params);
+        llmEngine().runtime = ggml_runtime_create(params);
         if (!llmEngine().runtime) {
             error = "Failed to create the LLM runtime";
             return false;
@@ -486,6 +484,8 @@ private:
         llm_model_params model_params = llm_model_default_params();
         model_params.model = model_path.c_str();
         model_params.mmproj = mmproj_path.empty() ? nullptr : mmproj_path.c_str();
+        model_params.n_ctx = 4096;
+        model_params.n_gpu_layers = backend == kBackendCpu ? 0 : -1;
         llmEngine().model = llm_load_model_with_params(llmEngine().runtime, &model_params);
         if (!llmEngine().model) {
             freeLlm();
@@ -527,13 +527,13 @@ private:
             return false;
         }
 
-        tts_runtime_params params = tts_runtime_default_params();
+        ggml_runtime_params params = ggml_runtime_default_params();
         const char* device = backend == kBackendCuda ? "CUDA0"
                            : backend == kBackendSycl ? "SYCL0"
                                                      : "cpu";
-        params.device = device;  // Resolved and copied inside tts_runtime_create.
+        params.device = device;
         params.n_threads = workerThreads();
-        ttsEngine().runtime = tts_runtime_create(params);
+        ttsEngine().runtime = ggml_runtime_create(params);
         ttsEngine().model = ttsEngine().runtime ? tts_load_model(ttsEngine().runtime, config_path.c_str()) : nullptr;
         ttsEngine().session = ttsEngine().model ? tts_create_session(ttsEngine().model) : nullptr;
         if (!ttsEngine().session) {
@@ -590,12 +590,12 @@ private:
             error = "Whisper model not found: " + model_path;
             return false;
         }
-        asr_runtime_params params = asr_runtime_default_params();
+        ggml_runtime_params params = ggml_runtime_default_params();
         params.n_threads = workerThreads();
         params.device = backend == kBackendCuda ? "CUDA0"
                       : backend == kBackendSycl ? "SYCL0"
                                                 : "cpu";
-        asrEngine().runtime = asr_runtime_create(params);
+        asrEngine().runtime = ggml_runtime_create(params);
         asrEngine().model = asrEngine().runtime
             ? asr_load_model(asrEngine().runtime, model_path.c_str()) : nullptr;
         asrEngine().session = asrEngine().model ? asr_create_session(asrEngine().model) : nullptr;
@@ -622,13 +622,13 @@ private:
             return false;
         }
 
-        visual_runtime_params runtime_params = visual_runtime_default_params();
-        const char* backend_name = backend == kBackendCuda ? "cuda"
-                                 : backend == kBackendSycl ? "sycl"
+        ggml_runtime_params runtime_params = ggml_runtime_default_params();
+        const char* backend_name = backend == kBackendCuda ? "CUDA0"
+                                 : backend == kBackendSycl ? "SYCL0"
                                                            : "cpu";
-        runtime_params.backend = backend_name;
+        runtime_params.device = backend_name;
         runtime_params.n_threads = workerThreads();
-        visualEngine().runtime = visual_runtime_create(runtime_params);
+        visualEngine().runtime = ggml_runtime_create(runtime_params);
 
         visual_model_params model_params = visual_model_default_params();
         model_params.model = model_path.c_str();

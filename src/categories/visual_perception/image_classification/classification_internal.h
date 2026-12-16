@@ -5,10 +5,6 @@
 #include <memory>
 #include <string>
 
-struct classification_runtime {
-    visual_perception::classification::RuntimeConfig config;
-};
-
 struct classification_model {
     std::string provider_name;
     std::shared_ptr<visual_perception::classification::IClassificationModel> implementation;

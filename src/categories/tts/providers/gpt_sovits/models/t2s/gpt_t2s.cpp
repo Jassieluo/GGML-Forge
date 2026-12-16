@@ -5,7 +5,6 @@
 #include "ggml-alloc.h"
 #include "gguf.h"
 #include "ops/ops.h"
-#include "ggml/src/ggml-impl.h"
 #include "nn/nn.h"
 #include "nn/io/gguf.h"
 #include "nn/io/load.h"
@@ -361,7 +360,6 @@ std::vector<int32_t> T2SModel::forward(
         }
     }
 
-    static std::atomic<uint64_t> next_decode_graph_uid{1};
     const nn::ComputePolicy compute_policy = nn::ComputePolicy::for_backend(backend);
 
     // Context size 4MB, allocated once and reset per step to stabilize graph keys
@@ -467,15 +465,11 @@ std::vector<int32_t> T2SModel::forward(
             decode_context, x, attention_cache, position_tensor, length_tensor, backend);
         ggml_tensor* logits = predict(decode_context, x);
         ggml_cgraph* decode_graph = decode_context.build(logits);
-        decode_graph->uid = next_decode_graph_uid.fetch_add(1, std::memory_order_relaxed);
+        ggml_ops_ext::assign_graph_uid(decode_graph);
         nn::Executor decode_executor(backend, workspace, compute_policy);
         decode_executor.prepare(decode_context, decode_graph);
         decode_context.materialize();
 
-        struct OpsHookGuard {
-            OpsHookGuard() { ggml_ops_ext::acquire_ops_hook(); }
-            ~OpsHookGuard() { ggml_ops_ext::release_ops_hook(); }
-        } hook_guard;
         ggml_ops_ext::ops_backend_lane_guard lane_guard(backend);
 
         while (total_decoded < max_len) {

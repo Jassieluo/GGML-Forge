@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/runtime.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
@@ -22,7 +24,6 @@
 extern "C" {
 #endif
 
-typedef struct depth_runtime* depth_runtime_ptr;
 typedef struct depth_model* depth_model_ptr;
 typedef struct depth_session* depth_session_ptr;
 
@@ -38,11 +39,6 @@ enum depth_map_kind {
     DEPTH_MAP_RELATIVE = 0,  // affine-invariant: larger = closer, no unit
     DEPTH_MAP_METRIC = 1,    // meters
     DEPTH_MAP_DISPARITY = 2, // pixels between the rectified pair (stereo)
-};
-
-struct depth_runtime_params {
-    const char* device; // "auto", "cpu", or an exact GGML backend device name.
-    uint32_t n_threads;
 };
 
 // Interleaved 8-bit image, rows top-to-bottom; channels is 1 (gray), 3 (RGB),
@@ -81,15 +77,9 @@ struct depth_stereo_calibration {
     float baseline_m;
 };
 
-DEPTH_API struct depth_runtime_params depth_runtime_default_params(void);
-DEPTH_API depth_runtime_ptr depth_runtime_create(struct depth_runtime_params params);
-DEPTH_API void depth_runtime_free(depth_runtime_ptr runtime);
-DEPTH_API const char* depth_runtime_get_device(depth_runtime_ptr runtime);
-DEPTH_API uint32_t depth_runtime_get_thread_count(depth_runtime_ptr runtime);
-
 // path is a GGUF file; the provider is selected from its
 // `general.architecture` metadata.
-DEPTH_API depth_model_ptr depth_load_model(depth_runtime_ptr runtime, const char* path);
+DEPTH_API depth_model_ptr depth_load_model(ggml_runtime_ptr runtime, const char* path);
 DEPTH_API void depth_free_model(depth_model_ptr model);
 DEPTH_API const char* depth_model_get_provider(depth_model_ptr model);
 DEPTH_API struct depth_capabilities depth_model_get_capabilities(depth_model_ptr model);

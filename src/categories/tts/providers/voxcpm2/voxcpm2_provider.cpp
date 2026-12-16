@@ -1,10 +1,10 @@
 #include "providers/voxcpm2/provider.h"
 
 #include "audio/resample.h"
+#include "runtime/runtime_internal.h"
 #include "providers/voxcpm2/frontend/spm_bpe_tokenizer.h"
 #include "providers/voxcpm2/models/audio_vae_v2.h"
 #include "providers/voxcpm2/models/voxcpm2_lm.h"
-#include "ops/cpu.h"
 #include "ops/ops.h"
 
 #include <algorithm>
@@ -22,67 +22,6 @@
 
 namespace tts::voxcpm2_provider {
 namespace {
-
-ggml_backend_t init_backend_for_device(const std::string& requested, uint32_t n_threads) {
-    std::string name = requested.empty() ? "auto" : requested;
-    std::string lower = name;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-
-    ggml_backend_dev_t dev = nullptr;
-    const size_t n_devs = ggml_backend_dev_count();
-    if (lower == "cpu") {
-        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else if (lower == "auto") {
-        for (size_t i = 0; i < n_devs; ++i) {
-            ggml_backend_dev_t d = ggml_backend_dev_get(i);
-            if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                dev = d;
-                break;
-            }
-        }
-        if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else {
-        dev = ggml_backend_dev_by_name(name.c_str());
-        if (!dev) {
-            for (size_t i = 0; i < n_devs; ++i) {
-                ggml_backend_dev_t d = ggml_backend_dev_get(i);
-                if (!d) continue;
-                std::string dname = ggml_backend_dev_name(d);
-                std::string dlower = dname;
-                std::transform(dlower.begin(), dlower.end(), dlower.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-                if (dlower.find(lower) != std::string::npos || lower.find(dlower) != std::string::npos) {
-                    dev = d;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!dev) return nullptr;
-    ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
-    if (!b) return nullptr;
-
-    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-        auto* reg = ggml_backend_dev_backend_reg(dev);
-        auto* set_threads = reinterpret_cast<void (*)(ggml_backend_t, int)>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_n_threads"));
-        if (set_threads) set_threads(b, static_cast<int>(std::max(1u, n_threads)));
-        ggml_ops_ext_cpu_set_n_threads(b, static_cast<int>(std::max(1u, n_threads)));
-    }
-    return b;
-}
-
-std::string resolve_component_device(const RuntimeContext& runtime, const std::string& component) {
-    const auto it = runtime.components.find(component);
-    if (it != runtime.components.end() && !it->second.device.empty()) {
-        return it->second.device;
-    }
-    return runtime.device_name.empty() ? "auto" : runtime.device_name;
-}
 
 std::string collapse_whitespace(const std::string& s) {
     std::string out;
@@ -128,7 +67,7 @@ struct VoxCPM2SharedState {
     std::mutex mutex;
 
     VoxCPM2SharedState() {
-        ggml_ops_ext::acquire_ops_hook();
+        ::runtime::initialize_ops();
     }
 
     ~VoxCPM2SharedState() {
@@ -140,7 +79,6 @@ struct VoxCPM2SharedState {
         if (lm_backend) {
             ggml_backend_free(lm_backend);
         }
-        ggml_ops_ext::release_ops_hook();
     }
 };
 
@@ -604,7 +542,7 @@ private:
 
 std::shared_ptr<ITTSModel> load_model(
     const ModelConfig& config,
-    const RuntimeContext& runtime
+    const ::runtime::RuntimeConfig& rt
 ) {
     auto shared = std::make_shared<VoxCPM2SharedState>();
 
@@ -618,10 +556,10 @@ std::shared_ptr<ITTSModel> load_model(
         return nullptr;
     }
 
-    const std::string lm_dev = resolve_component_device(runtime, "lm");
-    const std::string vae_dev = resolve_component_device(runtime, "audio_vae");
+    const std::string lm_dev = rt.resolve_device("lm");
+    const std::string vae_dev = rt.resolve_device("audio_vae");
 
-    shared->lm_backend = init_backend_for_device(lm_dev, runtime.n_threads);
+    shared->lm_backend = ::runtime::create_backend(lm_dev, rt.n_threads);
     if (!shared->lm_backend) {
         std::cerr << "[VoxCPM2] Failed to initialize LM backend: " << lm_dev << "\n";
         return nullptr;
@@ -630,7 +568,7 @@ std::shared_ptr<ITTSModel> load_model(
     if (vae_dev == lm_dev) {
         shared->vae_backend = shared->lm_backend;
     } else {
-        shared->vae_backend = init_backend_for_device(vae_dev, runtime.n_threads);
+        shared->vae_backend = ::runtime::create_backend(vae_dev, rt.n_threads);
         if (!shared->vae_backend) {
             std::cerr << "[VoxCPM2] Failed to initialize audio_vae backend: " << vae_dev << "\n";
             return nullptr;

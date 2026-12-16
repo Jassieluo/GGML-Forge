@@ -22,17 +22,18 @@ void expect(bool condition, const char* what) {
 } // namespace
 
 int main() {
-    const instance_runtime_params defaults = instance_runtime_default_params();
-    expect(defaults.device && std::strcmp(defaults.device, "auto") == 0 && defaults.n_threads > 0,
+    const ggml_runtime_params defaults = ggml_runtime_default_params();
+    expect(defaults.device && std::strcmp(defaults.device, "auto") == 0 &&
+               defaults.n_threads > 0 && defaults.max_concurrency > 0,
            "runtime defaults");
 
-    instance_runtime_ptr runtime = instance_runtime_create({"cpu", 2});
+    ggml_runtime_ptr runtime = ggml_runtime_create({"cpu", 2, 1});
     expect(runtime != nullptr, "runtime creation");
-    expect(runtime && std::strcmp(instance_runtime_get_device(runtime), "cpu") == 0 &&
-               instance_runtime_get_thread_count(runtime) == 2,
+    expect(runtime && std::strcmp(ggml_runtime_get_device(runtime), "CPU") == 0 &&
+               ggml_runtime_get_thread_count(runtime) == 2,
            "runtime retains configuration");
-    expect(instance_runtime_get_device(nullptr) == nullptr &&
-               instance_runtime_get_thread_count(nullptr) == 0,
+    expect(ggml_runtime_get_device(nullptr) == nullptr &&
+               ggml_runtime_get_thread_count(nullptr) == 0,
            "null runtime accessors");
 
     const instance_request_params request = instance_request_default_params();
@@ -78,8 +79,8 @@ int main() {
     instance_free_result(nullptr); // likewise
     instance_free_model(nullptr);
     instance_free_session(nullptr);
-    instance_runtime_free(runtime);
-    instance_runtime_free(nullptr);
+    ggml_runtime_free(runtime);
+    ggml_runtime_free(nullptr);
 
     if (failures == 0) std::cout << "instance perception API contract PASSED\n";
     return failures == 0 ? 0 : 1;

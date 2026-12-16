@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <functional>
 #include "../model_config.h"
-#include "../runtime.h"
+#include "runtime/runtime_internal.h"
 
 namespace tts {
 
@@ -74,7 +74,7 @@ public:
 
     virtual std::shared_ptr<ITTSModel> load(
         const ModelConfig& config,
-        const RuntimeContext& runtime
+        const runtime::RuntimeConfig& rt
     ) const = 0;
 };
 

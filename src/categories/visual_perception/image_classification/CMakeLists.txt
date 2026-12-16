@@ -15,18 +15,11 @@ target_include_directories(image_classification PRIVATE
     ${CMAKE_SOURCE_DIR}/src/categories/visual_perception
     ${CMAKE_SOURCE_DIR}/ggml/include
 )
-target_link_libraries(image_classification PRIVATE
-    ggml ggml_nn_ext yolo_models ggml_ops_ext ggml_ops_ext_cpu forge_image_io
+target_link_libraries(image_classification
+    PUBLIC ggml_runtime
+    PRIVATE ggml ggml_nn_ext yolo_models ggml_ops_ext forge_image_io
 )
 
-if (GGML_CUDA)
-    target_link_libraries(image_classification PRIVATE ggml_ops_ext_cuda)
-    target_compile_definitions(image_classification PRIVATE GGML_USE_CUDA)
-endif()
-if (GGML_SYCL)
-    target_link_libraries(image_classification PRIVATE ggml_ops_ext_sycl)
-    target_compile_definitions(image_classification PRIVATE GGML_USE_SYCL)
-endif()
 if (MSVC)
     target_compile_options(image_classification PRIVATE /EHsc /utf-8 /W3)
 else()

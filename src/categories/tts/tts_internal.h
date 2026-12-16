@@ -2,7 +2,7 @@
 
 #include "categories/tts/tts.h"
 #include "providers/tts_provider.h"
-#include "runtime.h"
+#include "runtime/runtime_internal.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -14,16 +14,11 @@ namespace tts {
     class ITTSProvider;
 }
 
-struct tts_runtime {
-    tts::RuntimeContext context;
-    std::mutex policy_mutex;
-};
-
 // Internal implementation of tts_model
 struct tts_model {
     std::string provider_name;
     tts::ModelConfig config;
-    std::shared_ptr<const tts::RuntimeContext> runtime;
+    std::shared_ptr<const runtime::RuntimeConfig> runtime;
     std::shared_ptr<tts::ITTSModel> implementation;
 };
 

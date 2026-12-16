@@ -33,9 +33,9 @@ public:
 
     std::shared_ptr<ITTSModel> load(
         const ModelConfig& config,
-        const RuntimeContext& runtime
+        const runtime::RuntimeConfig& rt
     ) const override {
-        return qwen3_tts_provider::load_model(config, runtime);
+        return qwen3_tts_provider::load_model(config, rt);
     }
 };
 

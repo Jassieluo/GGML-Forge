@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/runtime.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
@@ -22,14 +24,8 @@
 extern "C" {
 #endif
 
-typedef struct segmentation_runtime* segmentation_runtime_ptr;
 typedef struct segmentation_model* segmentation_model_ptr;
 typedef struct segmentation_session* segmentation_session_ptr;
-
-struct segmentation_runtime_params {
-    const char* device; // "auto", "cpu", or an exact GGML backend device name.
-    uint32_t n_threads;
-};
 
 // Interleaved 8-bit image, rows top-to-bottom; channels is 1 (gray), 3 (RGB),
 // or 4 (RGBA, alpha ignored). Pixel data is borrowed for the duration of the
@@ -61,15 +57,9 @@ struct segmentation_result {
     float* confidence; // null unless requested; [0, 1] per pixel
 };
 
-SEGMENTATION_API struct segmentation_runtime_params segmentation_runtime_default_params(void);
-SEGMENTATION_API segmentation_runtime_ptr segmentation_runtime_create(struct segmentation_runtime_params params);
-SEGMENTATION_API void segmentation_runtime_free(segmentation_runtime_ptr runtime);
-SEGMENTATION_API const char* segmentation_runtime_get_device(segmentation_runtime_ptr runtime);
-SEGMENTATION_API uint32_t segmentation_runtime_get_thread_count(segmentation_runtime_ptr runtime);
-
 // path is a GGUF file; the provider is selected from its
 // `general.architecture` metadata.
-SEGMENTATION_API segmentation_model_ptr segmentation_load_model(segmentation_runtime_ptr runtime, const char* path);
+SEGMENTATION_API segmentation_model_ptr segmentation_load_model(ggml_runtime_ptr runtime, const char* path);
 SEGMENTATION_API void segmentation_free_model(segmentation_model_ptr model);
 SEGMENTATION_API const char* segmentation_model_get_provider(segmentation_model_ptr model);
 SEGMENTATION_API struct segmentation_capabilities segmentation_model_get_capabilities(segmentation_model_ptr model);

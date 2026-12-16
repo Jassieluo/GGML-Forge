@@ -3,6 +3,7 @@
 #include "models/speech_tokenizer.h"
 #include "models/talker.h"
 #include "categories/tts/tts.h"
+#include "runtime/runtime_internal.h"
 #include "audio/audio_io.h"
 #include "audio/resample.h"
 
@@ -64,20 +65,7 @@ bool write_bin(const std::string& path, const std::vector<T>& data) {
 }
 
 ggml_backend_t init_parity_backend(const std::string& device) {
-    ggml_backend_load_all();
-    ggml_backend_dev_t dev = nullptr;
-    if (device == "cpu" || device.empty()) {
-        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else if (device == "auto") {
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            auto* d = ggml_backend_dev_get(i);
-            if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) { dev = d; break; }
-        }
-        if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else {
-        dev = ggml_backend_dev_by_name(device.c_str());
-    }
-    return dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+    return runtime::create_backend(device, 4);
 }
 
 int run_parity(const std::vector<std::string>& args) {
@@ -111,7 +99,6 @@ int run_parity(const std::vector<std::string>& args) {
     const std::string device = args.size() >= 7 ? args.back() : "auto";
     if (mode == "speaker" && args.size() >= 6) {
         // --parity speaker <talker.gguf> <audio_24k.f32> <out_dir> [device]
-        ggml_ops_ext::acquire_ops_hook();
         ggml_backend_t b = init_parity_backend(device);
         qwen3_tts::Qwen3TTSTalkerModel talker;
         if (!talker.load(args[3], b)) return 1;
@@ -249,15 +236,15 @@ int main(int argc, char** argv) {
             "provider": "qwen3-tts",
             "models": {"tokenizer": "missing_dir"}
         })");
-        tts_runtime_params rparams = tts_runtime_default_params();
+        ggml_runtime_params rparams = ggml_runtime_default_params();
         rparams.device = "cpu";
-        tts_runtime_ptr rt = tts_runtime_create(rparams);
+        ggml_runtime_ptr rt = ggml_runtime_create(rparams);
         check(rt != nullptr, "cpu runtime creation failed");
         if (rt) {
             tts_model_ptr m = tts_load_model(rt, bad_json.u8string().c_str());
             check(m == nullptr, "invalid qwen3-tts composition must fail validation");
             if (m) tts_free_model(m);
-            tts_runtime_free(rt);
+            ggml_runtime_free(rt);
         }
     }
 

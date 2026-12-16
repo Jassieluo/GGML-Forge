@@ -17,18 +17,10 @@ target_include_directories(semantic_segmentation PRIVATE
     ${CMAKE_SOURCE_DIR}/src/categories/visual_perception
     ${CMAKE_SOURCE_DIR}/ggml/include
 )
-target_link_libraries(semantic_segmentation PRIVATE
-    ggml ggml_nn_ext lraspp_models ggml_ops_ext ggml_ops_ext_cpu forge_image_io
+target_link_libraries(semantic_segmentation
+    PUBLIC ggml_runtime
+    PRIVATE ggml ggml_nn_ext lraspp_models ggml_ops_ext forge_image_io
 )
-
-if (GGML_CUDA)
-    target_link_libraries(semantic_segmentation PRIVATE ggml_ops_ext_cuda)
-    target_compile_definitions(semantic_segmentation PRIVATE GGML_USE_CUDA)
-endif()
-if (GGML_SYCL)
-    target_link_libraries(semantic_segmentation PRIVATE ggml_ops_ext_sycl)
-    target_compile_definitions(semantic_segmentation PRIVATE GGML_USE_SYCL)
-endif()
 
 if (MSVC)
     target_compile_options(semantic_segmentation PRIVATE /EHsc /utf-8 /W3)

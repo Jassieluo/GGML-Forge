@@ -33,9 +33,9 @@ public:
 
     std::shared_ptr<ITTSModel> load(
         const ModelConfig& config,
-        const RuntimeContext& runtime
+        const runtime::RuntimeConfig& rt
     ) const override {
-        return fish_speech_provider::load_model(config, runtime);
+        return fish_speech_provider::load_model(config, rt);
     }
 };
 

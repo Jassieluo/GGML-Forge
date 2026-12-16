@@ -1,5 +1,6 @@
 #include "categories/visual_perception/instance_perception.h"
 #include "instance_internal.h"
+#include "runtime/runtime_internal.h"
 
 #include "gguf.h"
 
@@ -8,7 +9,6 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
-#include <thread>
 
 namespace {
 
@@ -91,43 +91,29 @@ bool copy_result(const visual_perception::instance::Result& source, instance_res
 
 } // namespace
 
-struct instance_runtime_params instance_runtime_default_params(void) {
-    const auto threads = std::thread::hardware_concurrency();
-    return {"auto", threads > 0 ? threads : 4u};
-}
-
-instance_runtime_ptr instance_runtime_create(struct instance_runtime_params params) {
-    auto runtime = std::make_unique<instance_runtime>();
-    runtime->config.device = params.device && params.device[0] ? params.device : "auto";
-    runtime->config.n_threads = params.n_threads > 0 ? params.n_threads : 1u;
-    return runtime.release();
-}
-
-void instance_runtime_free(instance_runtime_ptr runtime) { delete runtime; }
-
-const char* instance_runtime_get_device(instance_runtime_ptr runtime) {
-    return runtime ? runtime->config.device.c_str() : nullptr;
-}
-
-uint32_t instance_runtime_get_thread_count(instance_runtime_ptr runtime) {
-    return runtime ? runtime->config.n_threads : 0;
-}
-
-instance_model_ptr instance_load_model(instance_runtime_ptr runtime, const char* path) {
-    if (!runtime || !path || !path[0]) return nullptr;
+instance_model_ptr instance_load_model(ggml_runtime_ptr rt, const char* path) {
+    if (!rt || !path || !path[0]) {
+        runtime::set_last_error(!rt ? "runtime handle is null" : "instance model path is empty");
+        return nullptr;
+    }
+    runtime::RuntimeConfig cfg;
+    if (!runtime::snapshot_runtime(rt, cfg)) return nullptr;
     const std::string architecture = read_gguf_architecture(path);
     if (architecture.empty()) {
+        runtime::set_last_error(std::string("Not a GGUF model with general.architecture: ") + path);
         std::cerr << "[Detection Core] Error: Not a GGUF model with general.architecture: "
                   << path << std::endl;
         return nullptr;
     }
     auto provider = visual_perception::instance::ProviderRegistry::get().create_for(architecture);
     if (!provider) {
+        runtime::set_last_error("Unsupported architecture: " + architecture);
         std::cerr << "[Detection Core] Error: Unsupported architecture: " << architecture
                   << std::endl;
         return nullptr;
     }
-    auto implementation = provider->load(path, runtime->config);
+    const visual_perception::instance::RuntimeConfig inst_cfg{cfg.device_name, cfg.n_threads};
+    auto implementation = provider->load(path, inst_cfg);
     if (!implementation) {
         std::cerr << "[Detection Core] Error: Failed to load provider: " << provider->name()
                   << std::endl;

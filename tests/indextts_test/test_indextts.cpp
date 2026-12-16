@@ -11,20 +11,8 @@
 #include "providers/indextts/models/w2v_bert.h"
 
 #include "nn/nn.h"
+#include "runtime/runtime_internal.h"
 #include "ops/ops.h"
-
-#ifdef _WIN32
-#define INDEXTTS_OPS_IMPORT extern "C" __declspec(dllimport)
-#else
-#define INDEXTTS_OPS_IMPORT extern "C"
-#endif
-INDEXTTS_OPS_IMPORT void ggml_ops_ext_cpu_init();
-#ifdef INDEXTTS_TEST_CUDA
-INDEXTTS_OPS_IMPORT void ggml_ops_ext_cuda_init();
-#endif
-#ifdef INDEXTTS_TEST_SYCL
-INDEXTTS_OPS_IMPORT void ggml_ops_ext_sycl_init();
-#endif
 
 #include <cmath>
 #include <cstdlib>
@@ -79,28 +67,7 @@ bool write_bin(const std::string& path, const std::vector<T>& data) {
 }
 
 ggml_backend_t init_parity_backend(const std::string& device) {
-    ggml_backend_load_all();
-    ggml_ops_ext_cpu_init();
-#ifdef INDEXTTS_TEST_CUDA
-    ggml_ops_ext_cuda_init();
-#endif
-#ifdef INDEXTTS_TEST_SYCL
-    ggml_ops_ext_sycl_init();
-#endif
-    ggml_ops_ext::acquire_ops_hook();
-    ggml_backend_dev_t dev = nullptr;
-    if (device == "cpu" || device.empty()) {
-        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else if (device == "auto") {
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            auto* d = ggml_backend_dev_get(i);
-            if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) { dev = d; break; }
-        }
-        if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else {
-        dev = ggml_backend_dev_by_name(device.c_str());
-    }
-    return dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+    return runtime::create_backend(device, 4);
 }
 
 int run_parity(const std::vector<std::string>& args) {

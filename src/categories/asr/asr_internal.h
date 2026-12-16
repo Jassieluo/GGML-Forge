@@ -5,10 +5,6 @@
 #include <memory>
 #include <string>
 
-struct asr_runtime {
-    asr::RuntimeConfig config;
-};
-
 struct asr_model {
     std::string provider_name;
     std::shared_ptr<asr::IASRModel> implementation;

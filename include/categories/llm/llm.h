@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/runtime.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
@@ -22,19 +24,10 @@
 extern "C" {
 #endif
 
-typedef struct llm_runtime* llm_runtime_ptr;
 typedef struct llm_model* llm_model_ptr;
 typedef struct llm_session* llm_session_ptr;
 
 typedef bool (*llm_text_callback)(const char* utf8, size_t length, void* user_data);
-
-struct llm_runtime_params {
-    uint32_t n_ctx;
-    uint32_t n_batch;
-    uint32_t n_threads;
-    int32_t n_gpu_layers;
-    const char* device; // "auto", "cpu", or an exact GGML backend device name.
-};
 
 struct llm_generation_params {
     int32_t max_tokens;
@@ -47,6 +40,9 @@ struct llm_generation_params {
 struct llm_model_params {
     const char* model;
     const char* mmproj; // Optional llama.cpp multimodal projector GGUF.
+    uint32_t n_ctx;
+    uint32_t n_batch;
+    int32_t n_gpu_layers;
 };
 
 struct llm_capabilities {
@@ -90,15 +86,10 @@ struct llm_chat_oaicompat_request {
     bool enable_thinking;
 };
 
-LLM_API struct llm_runtime_params llm_runtime_default_params(void);
-LLM_API llm_runtime_ptr llm_runtime_create(struct llm_runtime_params params);
-LLM_API void llm_runtime_free(llm_runtime_ptr runtime);
-LLM_API const char* llm_runtime_get_device(llm_runtime_ptr runtime);
-
-LLM_API llm_model_ptr llm_load_model(llm_runtime_ptr runtime, const char* path);
+LLM_API llm_model_ptr llm_load_model(ggml_runtime_ptr runtime, const char* path);
 LLM_API struct llm_model_params llm_model_default_params(void);
 LLM_API llm_model_ptr llm_load_model_with_params(
-    llm_runtime_ptr runtime,
+    ggml_runtime_ptr runtime,
     const struct llm_model_params* params);
 LLM_API void llm_free_model(llm_model_ptr model);
 LLM_API const char* llm_model_get_provider(llm_model_ptr model);

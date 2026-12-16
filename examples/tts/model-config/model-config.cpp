@@ -11,33 +11,33 @@ int main(int argc, char** argv) {
         ? argv[1]
         : "models/tts/gpt_sovits/configs/v3-q4.json";
 
-    tts_runtime_params params = tts_runtime_default_params();
+    ggml_runtime_params params = ggml_runtime_default_params();
     if (argc > 2) params.device = argv[2];
     params.n_threads = 4;
     params.max_concurrency = 2;
 
-    tts_runtime_ptr runtime = tts_runtime_create(params);
+    ggml_runtime_ptr runtime = ggml_runtime_create(params);
     if (!runtime) {
-        std::cerr << "Failed to create TTS runtime." << std::endl;
+        std::cerr << "Failed to create runtime." << std::endl;
         return 1;
     }
-    std::cout << "Runtime device: " << tts_runtime_get_device(runtime)
-              << ", threads per lane: " << tts_runtime_get_thread_count(runtime)
-              << ", max concurrency: " << tts_runtime_get_max_concurrency(runtime) << std::endl;
+    std::cout << "Runtime device: " << ggml_runtime_get_device(runtime)
+              << ", threads per lane: " << ggml_runtime_get_thread_count(runtime)
+              << ", max concurrency: " << ggml_runtime_get_max_concurrency(runtime) << std::endl;
 
     // Component IDs are provider-defined. Device=nullptr inherits the runtime
     // default; on-demand components are unloaded after each request.
-    if (!tts_runtime_set_component_policy(
-            runtime, "hubert", nullptr, TTS_COMPONENT_ON_DEMAND)) {
+    if (!ggml_runtime_set_component_policy(
+            runtime, "hubert", nullptr, GGML_RUNTIME_RESIDENCY_ON_DEMAND)) {
         std::cerr << "Failed to configure HuBERT residency." << std::endl;
-        tts_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
 
     tts_model_ptr model = tts_load_model(runtime, config_path);
     if (!model) {
         std::cerr << "Failed to load model composition: " << config_path << std::endl;
-        tts_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
 
@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
         tts_free_session(first_session);
         tts_free_session(second_session);
         tts_free_model(model);
-        tts_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
     std::cout << "Created two independent sessions sharing one loaded model." << std::endl;
@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to assign independent session references." << std::endl;
         tts_free_session(first_session);
         tts_free_session(second_session);
-        tts_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
     std::cout << "Assigned independent voice references to both sessions." << std::endl;
@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
             std::cerr << "Failed to prepare concurrency reference." << std::endl;
             tts_free_session(first_session);
             tts_free_session(second_session);
-            tts_runtime_free(runtime);
+            ggml_runtime_free(runtime);
             return 1;
         }
 
@@ -97,13 +97,13 @@ int main(int argc, char** argv) {
         if (first_samples <= 0 || second_samples <= 0) {
             tts_free_session(first_session);
             tts_free_session(second_session);
-            tts_runtime_free(runtime);
+            ggml_runtime_free(runtime);
             return 1;
         }
     }
 
     tts_free_session(first_session);
     tts_free_session(second_session);
-    tts_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     return 0;
 }

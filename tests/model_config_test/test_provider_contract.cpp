@@ -45,7 +45,7 @@ public:
     }
     std::shared_ptr<tts::ITTSModel> load(
         const tts::ModelConfig&,
-        const tts::RuntimeContext&
+        const runtime::RuntimeConfig&
     ) const override {
         return std::make_shared<FakeModel>();
     }
@@ -66,8 +66,8 @@ int main() {
         std::string error;
         require(provider->validate(config, error), "provider validation failed");
 
-        tts::RuntimeContext runtime;
-        auto model = provider->load(config, runtime);
+        runtime::RuntimeConfig rt;
+        auto model = provider->load(config, rt);
         require(model && model->capabilities().streaming, "loaded model contract failed");
         auto session = model->create_session();
         require(session && session->output_sample_rate() == 24000, "session contract failed");

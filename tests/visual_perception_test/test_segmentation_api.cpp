@@ -22,17 +22,18 @@ void expect(bool condition, const char* what) {
 } // namespace
 
 int main() {
-    const segmentation_runtime_params defaults = segmentation_runtime_default_params();
-    expect(defaults.device && std::strcmp(defaults.device, "auto") == 0 && defaults.n_threads > 0,
+    const ggml_runtime_params defaults = ggml_runtime_default_params();
+    expect(defaults.device && std::strcmp(defaults.device, "auto") == 0 &&
+               defaults.n_threads > 0 && defaults.max_concurrency > 0,
            "runtime defaults");
 
-    segmentation_runtime_ptr runtime = segmentation_runtime_create({"cpu", 2});
+    ggml_runtime_ptr runtime = ggml_runtime_create({"cpu", 2, 1});
     expect(runtime != nullptr, "runtime creation");
-    expect(runtime && std::strcmp(segmentation_runtime_get_device(runtime), "cpu") == 0 &&
-               segmentation_runtime_get_thread_count(runtime) == 2,
+    expect(runtime && std::strcmp(ggml_runtime_get_device(runtime), "CPU") == 0 &&
+               ggml_runtime_get_thread_count(runtime) == 2,
            "runtime retains configuration");
-    expect(segmentation_runtime_get_device(nullptr) == nullptr &&
-               segmentation_runtime_get_thread_count(nullptr) == 0,
+    expect(ggml_runtime_get_device(nullptr) == nullptr &&
+               ggml_runtime_get_thread_count(nullptr) == 0,
            "null runtime accessors");
 
     const segmentation_request_params request = segmentation_request_default_params();
@@ -76,8 +77,8 @@ int main() {
     segmentation_free_result(nullptr); // likewise
     segmentation_free_model(nullptr);
     segmentation_free_session(nullptr);
-    segmentation_runtime_free(runtime);
-    segmentation_runtime_free(nullptr);
+    ggml_runtime_free(runtime);
+    ggml_runtime_free(nullptr);
 
     if (failures == 0) std::cout << "semantic_segmentation API contract PASSED\n";
     return failures == 0 ? 0 : 1;

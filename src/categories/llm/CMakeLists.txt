@@ -27,7 +27,7 @@ target_include_directories(llm PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/providers/llama_cpp/llama.cpp/tools/mtmd
     ${CMAKE_CURRENT_SOURCE_DIR}/providers/llama_cpp/llama.cpp/common
 )
-target_link_libraries(llm PRIVATE llama llama-common mtmd ggml)
+target_link_libraries(llm PUBLIC ggml_runtime PRIVATE llama llama-common mtmd ggml)
 
 if (MSVC)
     target_compile_options(llm PRIVATE /EHsc /utf-8 /W3)

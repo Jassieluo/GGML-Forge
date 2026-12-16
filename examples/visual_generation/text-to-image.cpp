@@ -36,8 +36,8 @@ int main(int argc, char** argv) {
         ? argv[3]
         : "cinematic photograph of a red fox in a snowy pine forest, detailed fur";
 
-    visual_runtime_params runtime_params = visual_runtime_default_params();
-    visual_runtime_ptr runtime = visual_runtime_create(runtime_params);
+    ggml_runtime_params runtime_params = ggml_runtime_default_params();
+    ggml_runtime_ptr runtime = ggml_runtime_create(runtime_params);
     visual_model_params model_params = visual_model_default_params();
     model_params.model = argv[1];
     visual_model_ptr model = runtime ? visual_load_model(runtime, &model_params) : nullptr;
@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to initialize a text-to-image model.\n";
         visual_free_session(session);
         visual_free_model(model);
-        visual_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
 
@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     visual_free_images(images, image_count);
     visual_free_session(session);
     visual_free_model(model);
-    visual_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     if (!written) {
         std::cerr << "Image generation or PPM output failed.\n";
         return 1;

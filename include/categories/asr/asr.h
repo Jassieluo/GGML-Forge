@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/runtime.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
@@ -22,7 +24,6 @@
 extern "C" {
 #endif
 
-typedef struct asr_runtime* asr_runtime_ptr;
 typedef struct asr_model* asr_model_ptr;
 typedef struct asr_session* asr_session_ptr;
 
@@ -35,11 +36,6 @@ enum asr_event_type {
     ASR_EVENT_LANGUAGE = 0,
     ASR_EVENT_SEGMENT = 1,
     ASR_EVENT_TOKEN = 2,
-};
-
-struct asr_runtime_params {
-    const char* device; // "auto", "cpu", or an exact GGML backend device name.
-    uint32_t n_threads;
 };
 
 struct asr_request_params {
@@ -70,13 +66,7 @@ struct asr_event {
 
 typedef bool (*asr_event_callback)(const struct asr_event* event, void* user_data);
 
-ASR_API struct asr_runtime_params asr_runtime_default_params(void);
-ASR_API asr_runtime_ptr asr_runtime_create(struct asr_runtime_params params);
-ASR_API void asr_runtime_free(asr_runtime_ptr runtime);
-ASR_API const char* asr_runtime_get_device(asr_runtime_ptr runtime);
-ASR_API uint32_t asr_runtime_get_thread_count(asr_runtime_ptr runtime);
-
-ASR_API asr_model_ptr asr_load_model(asr_runtime_ptr runtime, const char* path);
+ASR_API asr_model_ptr asr_load_model(ggml_runtime_ptr runtime, const char* path);
 ASR_API void asr_free_model(asr_model_ptr model);
 ASR_API const char* asr_model_get_provider(asr_model_ptr model);
 ASR_API struct asr_capabilities asr_model_get_capabilities(asr_model_ptr model);

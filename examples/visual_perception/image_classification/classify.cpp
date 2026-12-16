@@ -16,16 +16,16 @@ int main(int argc, char** argv) {
         std::cerr << "failed to load image: " << error << '\n';
         return 1;
     }
-    classification_runtime_params params = classification_runtime_default_params();
+    ggml_runtime_params params = ggml_runtime_default_params();
     if (argc == 4) params.device = argv[3];
-    classification_runtime_ptr runtime = classification_runtime_create(params);
+    ggml_runtime_ptr runtime = ggml_runtime_create(params);
     classification_model_ptr model = classification_load_model(runtime, argv[1]);
     classification_session_ptr session = classification_create_session(model);
     if (!runtime || !model || !session) {
         std::cerr << "failed to initialize classification model\n";
         classification_free_session(session);
         classification_free_model(model);
-        classification_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
     const classification_image image{
@@ -47,6 +47,6 @@ int main(int argc, char** argv) {
     classification_free_result(&result);
     classification_free_session(session);
     classification_free_model(model);
-    classification_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     return ok ? 0 : 1;
 }

@@ -19,16 +19,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    instance_runtime_params runtime_params = instance_runtime_default_params();
+    ggml_runtime_params runtime_params = ggml_runtime_default_params();
     if (argc == 4) runtime_params.device = argv[3];
-    instance_runtime_ptr runtime = instance_runtime_create(runtime_params);
+    ggml_runtime_ptr runtime = ggml_runtime_create(runtime_params);
     instance_model_ptr model = instance_load_model(runtime, argv[1]);
     instance_session_ptr session = instance_create_session(model);
     if (!runtime || !model || !session) {
         std::cerr << "failed to initialize detection model\n";
         instance_free_session(session);
         instance_free_model(model);
-        instance_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
 
@@ -87,6 +87,6 @@ int main(int argc, char** argv) {
     instance_free_result(&result);
     instance_free_session(session);
     instance_free_model(model);
-    instance_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     return ok ? 0 : 1;
 }

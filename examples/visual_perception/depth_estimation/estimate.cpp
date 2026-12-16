@@ -25,14 +25,14 @@ int main(int argc, char** argv) {
         std::cerr << "failed to load image: " << error << '\n';
         return 1;
     }
-    depth_runtime_params runtime_params = depth_runtime_default_params();
+    ggml_runtime_params runtime_params = ggml_runtime_default_params();
     if (argc >= 5) runtime_params.device = argv[4];
-    depth_runtime_ptr runtime = depth_runtime_create(runtime_params);
+    ggml_runtime_ptr runtime = ggml_runtime_create(runtime_params);
     depth_model_ptr model = depth_load_model(runtime, argv[1]);
     depth_session_ptr session = depth_create_session(model);
     if (!runtime || !model || !session) {
         std::cerr << "failed to initialize depth model\n";
-        depth_free_session(session); depth_free_model(model); depth_runtime_free(runtime);
+        depth_free_session(session); depth_free_model(model); ggml_runtime_free(runtime);
         return 1;
     }
     const depth_image left_input{left.width, left.height, 3, left.pixels.data()};
@@ -68,6 +68,6 @@ int main(int argc, char** argv) {
                       << " range=[" << minimum << ", " << maximum << "] kind=" << map.kind << '\n';
         }
     } else std::cerr << "depth estimation failed\n";
-    depth_free_map(&map); depth_free_session(session); depth_free_model(model); depth_runtime_free(runtime);
+    depth_free_map(&map); depth_free_session(session); depth_free_model(model); ggml_runtime_free(runtime);
     return ok && error.empty() ? 0 : 1;
 }

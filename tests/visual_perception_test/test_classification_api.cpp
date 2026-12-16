@@ -15,13 +15,13 @@ void expect(bool condition, const char* message) {
 }
 
 int main() {
-    const classification_runtime_params defaults = classification_runtime_default_params();
+    const ggml_runtime_params defaults = ggml_runtime_default_params();
     expect(defaults.device && std::strcmp(defaults.device, "auto") == 0 &&
-               defaults.n_threads > 0, "classification runtime defaults");
-    classification_runtime_ptr runtime = classification_runtime_create({"cpu", 2});
-    expect(runtime && std::strcmp(classification_runtime_get_device(runtime), "cpu") == 0 &&
-               classification_runtime_get_thread_count(runtime) == 2,
-           "classification runtime retains configuration");
+               defaults.n_threads > 0 && defaults.max_concurrency > 0, "runtime defaults");
+    ggml_runtime_ptr runtime = ggml_runtime_create({"cpu", 2, 1});
+    expect(runtime && std::strcmp(ggml_runtime_get_device(runtime), "CPU") == 0 &&
+               ggml_runtime_get_thread_count(runtime) == 2,
+           "runtime retains configuration");
     const classification_request_params request = classification_request_default_params();
     expect(request.top_k == 5, "classification request defaults to Top-5");
     expect(classification_load_model(nullptr, "missing.gguf") == nullptr,
@@ -41,8 +41,8 @@ int main() {
     classification_free_result(&result);
     classification_free_session(nullptr);
     classification_free_model(nullptr);
-    classification_runtime_free(runtime);
-    classification_runtime_free(nullptr);
+    ggml_runtime_free(runtime);
+    ggml_runtime_free(nullptr);
     if (failures == 0) std::cout << "image classification API contract PASSED\n";
     return failures == 0 ? 0 : 1;
 }

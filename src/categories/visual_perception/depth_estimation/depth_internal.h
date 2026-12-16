@@ -5,10 +5,6 @@
 #include <memory>
 #include <string>
 
-struct depth_runtime {
-    depth::RuntimeConfig config;
-};
-
 struct depth_model {
     std::string provider_name;
     std::shared_ptr<depth::IDepthModel> implementation;

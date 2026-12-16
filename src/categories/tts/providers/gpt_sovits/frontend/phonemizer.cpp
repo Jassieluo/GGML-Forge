@@ -4,6 +4,7 @@
 #include "providers/gpt_sovits/frontend/korean_g2p.h"
 #include "providers/gpt_sovits/models/g2p_en/g2p_en.h"
 #include "providers/gpt_sovits/models/g2pw/g2pw.h"
+#include "runtime/runtime_internal.h"
 #include "nn/core/workspace.h"
 #include "cppjieba/Jieba.hpp"
 #include "ggml-backend.h"
@@ -18,21 +19,12 @@
 #include <regex>
 #include <sstream>
 
-namespace ggml_ops_ext::cpu { void register_backend(); }
-
 namespace phonemizer {
 
 namespace {
 
-std::once_flag g_frontend_backend_init_flag;
-
 void ensure_cpu_backend_registered() {
-    std::call_once(g_frontend_backend_init_flag, []() {
-        if (ggml_backend_reg_count() == 0) {
-            ggml_backend_load_all();
-        }
-        ggml_ops_ext::cpu::register_backend();
-    });
+    runtime::initialize_ops();
 }
 
 bool is_title_case_ascii(const std::string& word) {

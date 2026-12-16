@@ -2,6 +2,7 @@
 #include "providers/fish_speech/models/dac_codec.h"
 #include "providers/fish_speech/models/dual_ar.h"
 #include "categories/tts/tts.h"
+#include "runtime/runtime_internal.h"
 #include "audio/audio_io.h"
 
 #include <cmath>
@@ -64,20 +65,7 @@ bool write_bin(const std::string& path, const std::vector<T>& data) {
 }
 
 ggml_backend_t init_parity_backend(const std::string& device) {
-    ggml_backend_load_all();
-    ggml_backend_dev_t dev = nullptr;
-    if (device == "cpu" || device.empty()) {
-        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else if (device == "auto") {
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            auto* d = ggml_backend_dev_get(i);
-            if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) { dev = d; break; }
-        }
-        if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else {
-        dev = ggml_backend_dev_by_name(device.c_str());
-    }
-    return dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+    return runtime::create_backend(device, 4);
 }
 
 int run_parity(const std::vector<std::string>& args) {
@@ -217,14 +205,14 @@ void test_provider_validation() {
   }
 })json");
 
-    tts_runtime_params rp = tts_runtime_default_params();
+    ggml_runtime_params rp = ggml_runtime_default_params();
     rp.device = "cpu";
-    tts_runtime_ptr rt = tts_runtime_create(rp);
+    ggml_runtime_ptr rt = ggml_runtime_create(rp);
     check(rt != nullptr, "runtime create cpu");
     if (rt) {
         tts_model_ptr m = tts_load_model(rt, cfg_path.string().c_str());
         check(m == nullptr, "missing component fails validation cleanly");
-        tts_runtime_free(rt);
+        ggml_runtime_free(rt);
     }
     std::filesystem::remove_all(tmp);
 }

@@ -5,10 +5,6 @@
 #include <memory>
 #include <string>
 
-struct visual_runtime {
-    visual::RuntimeConfig config;
-};
-
 struct visual_model {
     std::string provider_name;
     std::shared_ptr<visual::IVisualModel> implementation;

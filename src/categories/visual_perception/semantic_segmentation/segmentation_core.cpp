@@ -1,5 +1,6 @@
 #include "categories/visual_perception/semantic_segmentation.h"
 #include "segmentation_internal.h"
+#include "runtime/runtime_internal.h"
 
 #include "gguf.h"
 
@@ -7,7 +8,6 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
-#include <thread>
 
 namespace {
 
@@ -36,43 +36,29 @@ bool image_valid(const segmentation_image* image) {
 
 } // namespace
 
-struct segmentation_runtime_params segmentation_runtime_default_params(void) {
-    const auto threads = std::thread::hardware_concurrency();
-    return {"auto", threads > 0 ? threads : 4u};
-}
-
-segmentation_runtime_ptr segmentation_runtime_create(struct segmentation_runtime_params params) {
-    auto runtime = std::make_unique<segmentation_runtime>();
-    runtime->config.device = params.device && params.device[0] ? params.device : "auto";
-    runtime->config.n_threads = params.n_threads > 0 ? params.n_threads : 1u;
-    return runtime.release();
-}
-
-void segmentation_runtime_free(segmentation_runtime_ptr runtime) { delete runtime; }
-
-const char* segmentation_runtime_get_device(segmentation_runtime_ptr runtime) {
-    return runtime ? runtime->config.device.c_str() : nullptr;
-}
-
-uint32_t segmentation_runtime_get_thread_count(segmentation_runtime_ptr runtime) {
-    return runtime ? runtime->config.n_threads : 0;
-}
-
-segmentation_model_ptr segmentation_load_model(segmentation_runtime_ptr runtime, const char* path) {
-    if (!runtime || !path || !path[0]) return nullptr;
+segmentation_model_ptr segmentation_load_model(ggml_runtime_ptr rt, const char* path) {
+    if (!rt || !path || !path[0]) {
+        runtime::set_last_error(!rt ? "runtime handle is null" : "segmentation model path is empty");
+        return nullptr;
+    }
+    runtime::RuntimeConfig cfg;
+    if (!runtime::snapshot_runtime(rt, cfg)) return nullptr;
     const std::string architecture = read_gguf_architecture(path);
     if (architecture.empty()) {
+        runtime::set_last_error(std::string("Not a GGUF model with general.architecture: ") + path);
         std::cerr << "[Segmentation Core] Error: Not a GGUF model with general.architecture: "
                   << path << std::endl;
         return nullptr;
     }
     auto provider = segmentation::ProviderRegistry::get().create_for(architecture);
     if (!provider) {
+        runtime::set_last_error("Unsupported architecture: " + architecture);
         std::cerr << "[Segmentation Core] Error: Unsupported architecture: " << architecture
                   << std::endl;
         return nullptr;
     }
-    auto implementation = provider->load(path, runtime->config);
+    const segmentation::RuntimeConfig seg_cfg{cfg.device_name, cfg.n_threads};
+    auto implementation = provider->load(path, seg_cfg);
     if (!implementation) {
         std::cerr << "[Segmentation Core] Error: Failed to load provider: " << provider->name()
                   << std::endl;

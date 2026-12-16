@@ -15,11 +15,10 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ops/cpu.h"
+#include "runtime/runtime_internal.h"
 #include "ggml-cpu.h"
 #include "ggml-common.h"
 #include "gguf.h"
-#include "ggml-impl.h"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -176,13 +175,7 @@ ggml_backend_t Impl::get_backend_for_device(const std::string& device_name) {
             ggml_backend_t b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
             if (b) {
                 device_backends["cpu"] = b;
-                auto * d = ggml_backend_get_device(b);
-                if (d) {
-                    auto * reg = ggml_backend_dev_backend_reg(d);
-                    auto * fn = (void (*)(ggml_backend_t, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_n_threads");
-                    if (fn) fn(b, params.n_threads);
-                    ggml_ops_ext_cpu_set_n_threads(b, params.n_threads);
-                }
+                ::runtime::set_cpu_threads(b, static_cast<uint32_t>(params.n_threads));
                 create_and_bind_shared_threadpool(b);
             }
         }
@@ -499,12 +492,12 @@ Impl::Impl(
     int n_threads,
     int backend_mode,
     const char* device_name,
-    const tts::RuntimeContext* runtime_context,
+    const ::runtime::RuntimeConfig* runtime_context,
     std::shared_ptr<SharedStaticArtifacts> shared_artifacts,
     const char* g2p_en_model_path,
     const char* g2pw_model_path
 ) {
-    ggml_ops_ext::acquire_ops_hook();
+    ::runtime::initialize_ops();
     configure_sycl_cache_impl();
 
     if (dict_dir) params.dict_dir = dict_dir;
@@ -608,7 +601,7 @@ Impl::Impl(
             const auto policy = runtime_context->components.find(component_names[i]);
             if (policy == runtime_context->components.end()) continue;
             if (!policy->second.device.empty()) slots[i].device = policy->second.device;
-            slots[i].is_resident = policy->second.residency == tts::ComponentResidency::resident;
+            slots[i].is_resident = policy->second.residency == ::runtime::ComponentResidency::resident;
         }
     }
 
@@ -653,7 +646,6 @@ Impl::~Impl() {
         }
     }
     device_backends.clear();
-    ggml_ops_ext::release_ops_hook();
 }
 
 } // namespace gpt_sovits
@@ -679,8 +671,8 @@ static size_t gpt_sovits_count_codepoints(const char* text) {
     return count;
 }
 
-void gpt_sovits_get_or_create_prompt_cache(
-    gpt_sovits_engine_t engine,
+static void gpt_sovits_get_or_create_prompt_cache(
+    Impl* impl,
     const char* cache_id,
     const float* ref_audio_data,
     size_t ref_audio_len,
@@ -692,10 +684,8 @@ void gpt_sovits_get_or_create_prompt_cache(
 ) {
     gpt_sovits::CoutSilencer silencer(!gpt_sovits::g_log_enabled);
 
-    if (!engine || !cache_id || !ref_audio_data || ref_audio_len == 0 ||
+    if (!impl || !cache_id || !ref_audio_data || ref_audio_len == 0 ||
         ref_audio_sample_rate <= 0 || !ref_text || !ref_language) return;
-
-    Impl* impl = (Impl*)engine;
 
     const std::string cid(cache_id);
     if (impl->prompt_caches.find(cid) != impl->prompt_caches.end()) return;
@@ -1095,7 +1085,7 @@ void gpt_sovits_get_or_create_prompt_cache(
 }
 
 static const float* gpt_sovits_synthesize_single_segment_with_cache(
-    gpt_sovits_engine_t engine,
+    Impl* impl,
     const char* text,
     const char* language,
     const char* cache_id,
@@ -1104,8 +1094,7 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
 
 ) {
     if (out_num_samples) *out_num_samples = 0;
-    if (!engine || !text || !language || !cache_id) return nullptr;
-    Impl* impl = (Impl*)engine;
+    if (!impl || !text || !language || !cache_id) return nullptr;
     if (!impl->load_model(1) || !impl->load_model(2) || !impl->load_model(3)) {
         std::cerr << "[GPT-SoVITS] Error: Failed to load models required for synthesis.\n";
         return nullptr;
@@ -1509,7 +1498,7 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
 }
 
 static const float* gpt_sovits_synthesize_with_cache_and_split(
-    gpt_sovits_engine_t engine,
+    Impl* impl,
     const char* text,
     const char* language,
     const char* cache_id,
@@ -1520,8 +1509,7 @@ static const float* gpt_sovits_synthesize_with_cache_and_split(
 ) {
     gpt_sovits::CoutSilencer silencer(!gpt_sovits::g_log_enabled);
     if (out_num_samples) *out_num_samples = 0;
-    if (!engine || !text || !language || !cache_id) return nullptr;
-    Impl* impl = (Impl*)engine;
+    if (!impl || !text || !language || !cache_id) return nullptr;
     impl->load_model(1); // BERT
     impl->load_model(2); // T2S
     impl->load_model(3); // VITS
@@ -1541,7 +1529,7 @@ static const float* gpt_sovits_synthesize_with_cache_and_split(
 
     if (segments.size() == 1) {
         const float* res = gpt_sovits_synthesize_single_segment_with_cache(
-            engine,
+            impl,
             segments[0].c_str(),
             language,
             cache_id,
@@ -1576,7 +1564,7 @@ static const float* gpt_sovits_synthesize_with_cache_and_split(
         int segment_samples = 0;
 
         const float* synth_audio = gpt_sovits_synthesize_single_segment_with_cache(
-            engine,
+            impl,
             seg_utf8.c_str(),
             language,
             cache_id,
@@ -1608,295 +1596,6 @@ static const float* gpt_sovits_synthesize_with_cache_and_split(
 
     return impl->last_synthesized_audio.data();
 }
-
-const float* gpt_sovits_synthesize_with_cache(
-    gpt_sovits_engine_t engine,
-    const char* text,
-    const char* language,
-    const char* cache_id,
-    float speed,
-    int* out_num_samples
-) {
-    return gpt_sovits_synthesize_with_cache_and_split(
-        engine, text, language, cache_id, speed, select_split_method(), out_num_samples);
-}
-
-const float* gpt_sovits_synthesize(
-    gpt_sovits_engine_t engine,
-    const char* text,
-    const char* language,
-    const float* ref_audio_data,
-    size_t ref_audio_len,
-    int ref_audio_sample_rate,
-    const char* ref_text,
-    const char* ref_language,
-    float speed,
-    int* out_num_samples
-
-) {
-    gpt_sovits::CoutSilencer silencer(!gpt_sovits::g_log_enabled);
-
-    if (out_num_samples) *out_num_samples = 0;
-
-    Impl* impl = (Impl*)engine;
-    impl->bypass_offload = true;
-    impl->load_model(0);
-    impl->load_model(1);
-    impl->load_model(2);
-    impl->load_model(3);
-    // Standard pathway: extract prompt features on the fly, then synthesize using local cache
-
-    gpt_sovits_get_or_create_prompt_cache(engine, "temp_prompt_cache", ref_audio_data, ref_audio_len,
-                                          ref_audio_sample_rate, ref_text, ref_language, nullptr, 0);
-
-    const float* res = gpt_sovits_synthesize_with_cache(engine, text, language, "temp_prompt_cache", speed, out_num_samples);
-    impl->bypass_offload = false;
-    impl->offload_model(0);
-    impl->offload_model(1);
-    impl->offload_model(2);
-    impl->offload_model(3);
-    return res;
-}
-
-
-
-
-bool gpt_sovits_load_model(gpt_sovits_engine_t engine, int model_type) {
-    if (!engine || model_type < 0 || model_type >= 4) return false;
-    Impl* impl = (Impl*)engine;
-    return impl->load_model(model_type);
-}
-
-void gpt_sovits_offload_model(gpt_sovits_engine_t engine, int model_type) {
-    if (!engine || model_type < 0 || model_type >= 4) return;
-
-    Impl* impl = (Impl*)engine;
-    bool prev_resident = impl->slots[model_type].is_resident;
-    impl->slots[model_type].is_resident = false;
-
-    impl->offload_model(model_type);
-    impl->slots[model_type].is_resident = prev_resident;
-}
-
-bool gpt_sovits_is_model_loaded(gpt_sovits_engine_t engine, int model_type) {
-    if (!engine || model_type < 0 || model_type >= 4) return false;
-
-    Impl* impl = (Impl*)engine;
-    return impl->slots[model_type].is_loaded;
-}
-
-void gpt_sovits_set_log_enabled(bool enabled) {
-    g_log_enabled = enabled;
-}
-
-#include <mutex>
-
-namespace ggml_ops_ext {
-namespace cpu { void register_backend(); }
-#ifdef GGML_USE_CUDA
-namespace cuda { void register_backend(); }
-#endif
-#ifdef GGML_USE_SYCL
-namespace sycl { void register_backend(); }
-#endif
-}
-
-static void register_all_backends_once() {
-    static std::once_flag flag;
-    std::call_once(flag, []() {
-        if (ggml_backend_reg_count() == 0) {
-            ggml_backend_load_all();
-        }
-        ggml_ops_ext::cpu::register_backend();
-#ifdef GGML_USE_CUDA
-        ggml_ops_ext::cuda::register_backend();
-#endif
-#ifdef GGML_USE_SYCL
-        ggml_ops_ext::sycl::register_backend();
-#endif
-    });
-}
-
-extern "C" {
-
-void gpt_sovits_configure_sycl_cache(bool enable_cache, const char* cache_dir) {
-    if (!enable_cache) {
-        set_env_var("SYCL_CACHE_PERSISTENT", "0");
-        std::cout << "[GPT-SoVITS SYCL Cache] JIT persistent cache disabled programmatically." << std::endl;
-        return;
-    }
-
-    set_env_var("SYCL_CACHE_PERSISTENT", "1");
-    std::string dir_str = cache_dir ? cache_dir : "";
-    if (dir_str.empty()) {
-        try {
-            std::filesystem::path default_path = std::filesystem::current_path() / "sycl_cache";
-            dir_str = default_path.string();
-        } catch (const std::exception& e) {
-            dir_str = "sycl_cache";
-        }
-    }
-
-    set_env_var("SYCL_CACHE_DIR", dir_str);
-    try {
-        std::filesystem::path p(dir_str);
-        if (!std::filesystem::exists(p)) {
-            std::filesystem::create_directories(p);
-            std::cout << "[GPT-SoVITS SYCL Cache] Created JIT cache directory programmatically: " << std::filesystem::absolute(p).string() << std::endl;
-        } else {
-            std::cout << "[GPT-SoVITS SYCL Cache] Using JIT cache directory programmatically: " << std::filesystem::absolute(p).string() << std::endl;
-        }
-    } catch (const std::exception& e) {
-        std::cerr << "[GPT-SoVITS SYCL Cache] Warning: Failed to check/create cache directory " << dir_str << ": " << e.what() << std::endl;
-    }
-}
-
-gpt_sovits_engine_t gpt_sovits_init_with_device(
-    const char* dict_dir,
-    const char* hubert_model_path,
-    const char* bert_model_path,
-    const char* t2s_model_path,
-    const char* vits_model_path,
-    int n_threads,
-    int backend_mode,
-    const char* device_name
-) {
-    try {
-        register_all_backends_once();
-        Impl* engine = new Impl(
-            dict_dir,
-            hubert_model_path,
-            bert_model_path,
-            t2s_model_path,
-            vits_model_path,
-            nullptr,
-            n_threads,
-            backend_mode,
-            device_name
-        );
-        return (gpt_sovits_engine_t)engine;
-    } catch (const std::exception& e) {
-        std::cerr << "[gpt_sovits_init_with_device] Exception caught: " << e.what() << std::endl;
-        return nullptr;
-    }
-}
-
-void gpt_sovits_free(gpt_sovits_engine_t engine) {
-    if (engine) {
-        Impl* impl = (Impl*)engine;
-        delete impl;
-    }
-}
-
-bool gpt_sovits_load_speaker(
-    gpt_sovits_engine_t engine,
-    const char* t2s_model_path,
-    const char* vits_model_path
-) {
-    if (!engine) return false;
-    Impl* impl = (Impl*)engine;
-
-    if (g_log_enabled) {
-        std::cout << "[gpt_sovits_load_speaker] Hot-swapping speaker via slot configuration...\n";
-    }
-
-    const bool batch_swap =
-        t2s_model_path && t2s_model_path[0] != '\0' &&
-        vits_model_path && vits_model_path[0] != '\0';
-    impl->defer_model_compat_validation = batch_swap;
-
-    if (t2s_model_path) {
-        impl->slots[2].path = t2s_model_path;
-        if (impl->slots[2].is_loaded || impl->slots[2].is_resident) {
-            impl->slots[2].is_loaded = false; // force reload
-            if (!impl->load_model(2)) {
-                impl->defer_model_compat_validation = false;
-                if (batch_swap) {
-                    impl->t2s.reset();
-                    impl->slots[2].is_loaded = false;
-                    impl->t2s_backend = nullptr;
-                }
-                std::cerr << "[gpt_sovits_load_speaker] Failed to load new T2S model\n";
-                return false;
-            }
-        }
-    }
-
-    if (vits_model_path) {
-        impl->slots[3].path = vits_model_path;
-        if (impl->slots[3].is_loaded || impl->slots[3].is_resident) {
-            impl->slots[3].is_loaded = false; // force reload
-            if (!impl->load_model(3)) {
-                impl->defer_model_compat_validation = false;
-                if (batch_swap) {
-                    impl->t2s.reset();
-                    impl->vits.reset();
-                    impl->slots[2].is_loaded = false;
-                    impl->slots[3].is_loaded = false;
-                    impl->t2s_backend = nullptr;
-                    impl->vits_target_backend = nullptr;
-                }
-                std::cerr << "[gpt_sovits_load_speaker] Failed to load new VITS model\n";
-                return false;
-            }
-        }
-    }
-
-    impl->defer_model_compat_validation = false;
-    if (!impl->validate_t2s_vits_compatibility()) {
-        if (batch_swap) {
-            impl->t2s.reset();
-            impl->vits.reset();
-            impl->slots[2].is_loaded = false;
-            impl->slots[3].is_loaded = false;
-            impl->t2s_backend = nullptr;
-            impl->vits_target_backend = nullptr;
-        }
-        std::cerr << "[gpt_sovits_load_speaker] New T2S/VITS models are not compatible\n";
-        return false;
-    }
-
-    if (g_log_enabled) {
-        std::cout << "[gpt_sovits_load_speaker] Swapped successfully!\n";
-    }
-    return true;
-}
-
-void gpt_sovits_set_cfm_steps(gpt_sovits_engine_t engine, int steps) {
-    if (engine) {
-        Impl* impl = (Impl*)engine;
-        if (impl->vits) {
-            impl->vits->cfm_steps = steps;
-            if (g_log_enabled) {
-                std::cout << "[gpt_sovits_set_cfm_steps] Set CFM ODE steps to: " << steps << "\n";
-            }
-        }
-    }
-}
-
-int gpt_sovits_get_version(gpt_sovits_engine_t engine) {
-    if (engine) {
-        Impl* impl = (Impl*)engine;
-        if (impl->vits) {
-            return impl->vits->profile.vits_version;
-        }
-        return impl->vits_version;
-    }
-    return 0;
-}
-
-int gpt_sovits_get_sampling_rate(gpt_sovits_engine_t engine) {
-    if (engine) {
-        Impl* impl = (Impl*)engine;
-        if (impl->vits) {
-            return impl->vits->profile.output_sampling_rate;
-        }
-        return 0;
-    }
-    return 0;
-}
-
-} // extern "C"
 
 namespace tts {
 
@@ -1964,7 +1663,7 @@ private:
         std::make_shared<gpt_sovits::SharedStaticArtifacts>();
     std::mutex lanes_mutex_;
     std::condition_variable lanes_cv_;
-    RuntimeContext runtime_;
+    ::runtime::RuntimeConfig runtime_;
     std::string dict_dir_;
     std::string hubert_path_;
     std::string bert_path_;
@@ -2611,7 +2310,7 @@ public:
         lanes_.clear();
     }
 
-    bool initialize(const ModelConfig& config, const RuntimeContext& runtime) {
+    bool initialize(const ModelConfig& config, const ::runtime::RuntimeConfig& rt) {
         std::string dict_dir;
         std::string hubert;
         std::string bert;
@@ -2658,7 +2357,7 @@ public:
             speaker_encoder = resolved.u8string();
         }
 
-        runtime_ = runtime;
+        runtime_ = rt;
         dict_dir_ = std::move(dict_dir);
         hubert_path_ = std::move(hubert);
         bert_path_ = std::move(bert);
@@ -2967,10 +2666,10 @@ namespace gpt_sovits_provider {
 
 std::shared_ptr<ITTSModel> load_model(
     const ModelConfig& config,
-    const RuntimeContext& runtime
+    const ::runtime::RuntimeConfig& rt
 ) {
     auto model = std::make_shared<GPTSoVITSModel>();
-    return model->initialize(config, runtime) ? std::move(model) : nullptr;
+    return model->initialize(config, rt) ? std::move(model) : nullptr;
 }
 
 } // namespace gpt_sovits_provider

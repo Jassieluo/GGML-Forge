@@ -27,7 +27,7 @@ target_include_directories(asr PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/providers/whisper_cpp/whisper.cpp/include
 )
-target_link_libraries(asr PRIVATE whisper ggml forge_audio_dsp)
+target_link_libraries(asr PUBLIC ggml_runtime PRIVATE whisper ggml forge_audio_dsp)
 
 if (MSVC)
     target_compile_options(asr PRIVATE /EHsc /utf-8 /W3)

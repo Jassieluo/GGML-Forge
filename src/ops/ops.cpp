@@ -313,6 +313,14 @@ void release_ops_hook() {
     }
 }
 
+uint64_t assign_graph_uid(struct ggml_cgraph* graph) {
+    static std::atomic<uint64_t> g_next_graph_uid{10000};
+    if (!graph) return 0;
+    const uint64_t uid = g_next_graph_uid.fetch_add(1, std::memory_order_relaxed);
+    graph->uid = uid;
+    return uid;
+}
+
 struct ggml_tensor* ops_new_virtual_node(
     struct ggml_context* ctx,
     ops_virt_op_type op,

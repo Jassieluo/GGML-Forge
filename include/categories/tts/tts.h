@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/runtime.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
@@ -25,22 +27,9 @@ extern "C" {
 // Opaque handles representing core structures
 typedef struct tts_model* tts_model_ptr;
 typedef struct tts_session* tts_session_ptr;
-typedef struct tts_runtime* tts_runtime_ptr;
 typedef void (*tts_audio_chunk_callback)(const float* audio, size_t sample_count, void* user_data);
 // Reports synthesis progress in [0, 1]. Called from the synthesis thread.
 typedef void (*tts_progress_callback)(float progress, void* user_data);
-
-// Machine-specific execution settings. These never belong in a model composition.
-struct tts_runtime_params {
-    const char* device; // "auto", "cpu", or an exact backend device name such as "CUDA0"
-    uint32_t n_threads; // CPU worker count per execution lane.
-    uint32_t max_concurrency; // Maximum number of provider execution lanes.
-};
-
-enum tts_component_residency {
-    TTS_COMPONENT_RESIDENT = 0,
-    TTS_COMPONENT_ON_DEMAND = 1,
-};
 
 struct tts_capabilities {
     bool streaming;
@@ -52,24 +41,8 @@ struct tts_capabilities {
     bool speed_control;
 };
 
-// 1. Runtime Lifecycle Management
-TTS_API struct tts_runtime_params tts_runtime_default_params(void);
-TTS_API tts_runtime_ptr tts_runtime_create(struct tts_runtime_params params);
-TTS_API void            tts_runtime_free(tts_runtime_ptr runtime);
-TTS_API const char*     tts_runtime_get_device(tts_runtime_ptr runtime);
-TTS_API uint32_t        tts_runtime_get_thread_count(tts_runtime_ptr runtime);
-TTS_API uint32_t        tts_runtime_get_max_concurrency(tts_runtime_ptr runtime);
-// Sets a machine-specific policy for models loaded after this call. A null or
-// empty device inherits the runtime default device.
-TTS_API bool tts_runtime_set_component_policy(
-    tts_runtime_ptr runtime,
-    const char* component,
-    const char* device,
-    enum tts_component_residency residency
-);
-
-// 2. Model Lifecycle Management
-TTS_API tts_model_ptr tts_load_model(tts_runtime_ptr runtime, const char* path);
+// 1. Model Lifecycle Management
+TTS_API tts_model_ptr tts_load_model(ggml_runtime_ptr runtime, const char* path);
 TTS_API void          tts_free_model(tts_model_ptr model);
 TTS_API const char*   tts_model_get_name(tts_model_ptr model);
 TTS_API const char*   tts_model_get_provider(tts_model_ptr model);
@@ -105,10 +78,7 @@ TTS_API bool tts_session_set_progress_callback(
 );
 TTS_API int32_t tts_session_get_output_sample_rate(tts_session_ptr session);
 
-// 4. Global Configuration APIs
-TTS_API void tts_set_log_level(int level); // 0 = Info, 1 = Warning, 2 = Error, 3 = Debug
-
-// 5. Speech Synthesis Pipeline API
+// 4. Speech Synthesis Pipeline API
 // Synthesizes text to float32 mono audio waveform (22050Hz or similar, depending on model)
 // Returns pointer to internal buffer (owned by context, valid until next synthesis)
 TTS_API const float* tts_synthesize(

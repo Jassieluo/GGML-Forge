@@ -17,16 +17,16 @@ int main(int argc, char** argv) {
         std::cerr << "failed to load image: " << error << '\n';
         return 1;
     }
-    segmentation_runtime_params params = segmentation_runtime_default_params();
+    ggml_runtime_params params = ggml_runtime_default_params();
     if (argc == 5) params.device = argv[4];
-    segmentation_runtime_ptr runtime = segmentation_runtime_create(params);
+    ggml_runtime_ptr runtime = ggml_runtime_create(params);
     segmentation_model_ptr model = segmentation_load_model(runtime, argv[1]);
     segmentation_session_ptr session = segmentation_create_session(model);
     if (!runtime || !model || !session) {
         std::cerr << "failed to initialize segmentation model\n";
         segmentation_free_session(session);
         segmentation_free_model(model);
-        segmentation_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
     const segmentation_image input{image.width, image.height, 3, image.pixels.data()};
@@ -56,6 +56,6 @@ int main(int argc, char** argv) {
     segmentation_free_result(&result);
     segmentation_free_session(session);
     segmentation_free_model(model);
-    segmentation_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     return ok && error.empty() ? 0 : 1;
 }

@@ -26,11 +26,11 @@ static std::string utf16_to_utf8(const std::wstring& value) {
 
 namespace {
 
-struct RuntimeDeleter { void operator()(tts_runtime_ptr value) const { tts_runtime_free(value); } };
+struct RuntimeDeleter { void operator()(ggml_runtime_ptr value) const { ggml_runtime_free(value); } };
 struct ModelDeleter { void operator()(tts_model_ptr value) const { tts_free_model(value); } };
 struct SessionDeleter { void operator()(tts_session_ptr value) const { tts_free_session(value); } };
 
-using Runtime = std::unique_ptr<tts_runtime, RuntimeDeleter>;
+using Runtime = std::unique_ptr<ggml_runtime, RuntimeDeleter>;
 using Model = std::unique_ptr<tts_model, ModelDeleter>;
 using Session = std::unique_ptr<tts_session, SessionDeleter>;
 
@@ -117,17 +117,17 @@ int main(int argc, char** argv) {
         else { std::cerr << "Unknown or incomplete option: " << args[i] << '\n'; return 2; }
     }
 
-    tts_runtime_params params = tts_runtime_default_params();
+    ggml_runtime_params params = ggml_runtime_default_params();
     params.device = device.c_str();
     params.n_threads = threads;
-    Runtime runtime(tts_runtime_create(params));
+    Runtime runtime(ggml_runtime_create(params));
     if (!runtime) return 1;
 
     Model model(tts_load_model(runtime.get(), model_config.c_str()));
     if (!model) return 1;
     std::cout << "Loaded " << tts_model_get_name(model.get())
               << " (" << tts_model_get_provider(model.get())
-              << ") on " << tts_runtime_get_device(runtime.get()) << std::endl;
+              << ") on " << ggml_runtime_get_device(runtime.get()) << std::endl;
 
     Session session(tts_create_session(model.get()));
     if (!session) return 1;

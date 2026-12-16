@@ -253,6 +253,9 @@ inline bool ops_validate_conv_request(const ops_request& request) {
 void acquire_ops_hook();
 void release_ops_hook();
 
+// Assigns a process-unique persistent graph UID for backend graph caching (e.g., CUDA Graphs).
+uint64_t assign_graph_uid(struct ggml_cgraph* graph);
+
 class ops_backend_lane_guard {
   public:
     explicit ops_backend_lane_guard(ggml_backend_t backend);

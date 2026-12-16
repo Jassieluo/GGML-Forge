@@ -1,5 +1,6 @@
 #include "categories/visual_perception/depth_estimation.h"
 #include "depth_internal.h"
+#include "runtime/runtime_internal.h"
 
 #include "gguf.h"
 
@@ -8,7 +9,6 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
-#include <thread>
 
 namespace {
 
@@ -37,42 +37,28 @@ bool image_valid(const depth_image* image) {
 
 } // namespace
 
-struct depth_runtime_params depth_runtime_default_params(void) {
-    const auto threads = std::thread::hardware_concurrency();
-    return {"auto", threads > 0 ? threads : 4u};
-}
-
-depth_runtime_ptr depth_runtime_create(struct depth_runtime_params params) {
-    auto runtime = std::make_unique<depth_runtime>();
-    runtime->config.device = params.device && params.device[0] ? params.device : "auto";
-    runtime->config.n_threads = params.n_threads > 0 ? params.n_threads : 1u;
-    return runtime.release();
-}
-
-void depth_runtime_free(depth_runtime_ptr runtime) { delete runtime; }
-
-const char* depth_runtime_get_device(depth_runtime_ptr runtime) {
-    return runtime ? runtime->config.device.c_str() : nullptr;
-}
-
-uint32_t depth_runtime_get_thread_count(depth_runtime_ptr runtime) {
-    return runtime ? runtime->config.n_threads : 0;
-}
-
-depth_model_ptr depth_load_model(depth_runtime_ptr runtime, const char* path) {
-    if (!runtime || !path || !path[0]) return nullptr;
+depth_model_ptr depth_load_model(ggml_runtime_ptr rt, const char* path) {
+    if (!rt || !path || !path[0]) {
+        runtime::set_last_error(!rt ? "runtime handle is null" : "depth model path is empty");
+        return nullptr;
+    }
+    runtime::RuntimeConfig cfg;
+    if (!runtime::snapshot_runtime(rt, cfg)) return nullptr;
     const std::string architecture = read_gguf_architecture(path);
     if (architecture.empty()) {
+        runtime::set_last_error(std::string("Not a GGUF model with general.architecture: ") + path);
         std::cerr << "[Depth Core] Error: Not a GGUF model with general.architecture: "
                   << path << std::endl;
         return nullptr;
     }
     auto provider = depth::ProviderRegistry::get().create_for(architecture);
     if (!provider) {
+        runtime::set_last_error("Unsupported architecture: " + architecture);
         std::cerr << "[Depth Core] Error: Unsupported architecture: " << architecture << std::endl;
         return nullptr;
     }
-    auto implementation = provider->load(path, runtime->config);
+    const depth::RuntimeConfig depth_cfg{cfg.device_name, cfg.n_threads};
+    auto implementation = provider->load(path, depth_cfg);
     if (!implementation) {
         std::cerr << "[Depth Core] Error: Failed to load provider: " << provider->name()
                   << std::endl;

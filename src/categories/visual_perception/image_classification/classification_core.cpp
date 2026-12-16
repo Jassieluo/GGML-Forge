@@ -1,5 +1,6 @@
 #include "categories/visual_perception/image_classification.h"
 #include "classification_internal.h"
+#include "runtime/runtime_internal.h"
 
 #include "gguf.h"
 
@@ -7,7 +8,6 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
-#include <thread>
 
 namespace {
 
@@ -46,37 +46,26 @@ bool copy_result(const visual_perception::classification::Result& source,
 
 } // namespace
 
-classification_runtime_params classification_runtime_default_params(void) {
-    const auto threads = std::thread::hardware_concurrency();
-    return {"auto", threads > 0 ? threads : 4u};
-}
-
-classification_runtime_ptr classification_runtime_create(
-    classification_runtime_params params) {
-    auto runtime = std::make_unique<classification_runtime>();
-    runtime->config.device = params.device && params.device[0] ? params.device : "auto";
-    runtime->config.n_threads = params.n_threads > 0 ? params.n_threads : 1u;
-    return runtime.release();
-}
-
-void classification_runtime_free(classification_runtime_ptr runtime) { delete runtime; }
-
-const char* classification_runtime_get_device(classification_runtime_ptr runtime) {
-    return runtime ? runtime->config.device.c_str() : nullptr;
-}
-
-uint32_t classification_runtime_get_thread_count(classification_runtime_ptr runtime) {
-    return runtime ? runtime->config.n_threads : 0;
-}
-
 classification_model_ptr classification_load_model(
-    classification_runtime_ptr runtime, const char* path) {
-    if (!runtime || !path || !path[0]) return nullptr;
+    ggml_runtime_ptr rt, const char* path) {
+    if (!rt || !path || !path[0]) {
+        runtime::set_last_error(!rt ? "runtime handle is null" : "classification model path is empty");
+        return nullptr;
+    }
+    runtime::RuntimeConfig cfg;
+    if (!runtime::snapshot_runtime(rt, cfg)) return nullptr;
     const std::string architecture = read_gguf_architecture(path);
-    if (architecture.empty()) return nullptr;
+    if (architecture.empty()) {
+        runtime::set_last_error(std::string("Not a GGUF model with general.architecture: ") + path);
+        return nullptr;
+    }
     auto provider = visual_perception::classification::ProviderRegistry::get().create_for(architecture);
-    if (!provider) return nullptr;
-    auto implementation = provider->load(path, runtime->config);
+    if (!provider) {
+        runtime::set_last_error("Unsupported architecture: " + architecture);
+        return nullptr;
+    }
+    const visual_perception::classification::RuntimeConfig cls_cfg{cfg.device_name, cfg.n_threads};
+    auto implementation = provider->load(path, cls_cfg);
     if (!implementation) return nullptr;
     auto model = std::make_unique<classification_model>();
     model->provider_name = provider->name();

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "categories/tts/gpt_sovits.h"
 #include "providers/gpt_sovits/models/models.h"
 #include "ops/ops.h"
 #include "provider_types.h"
@@ -19,7 +18,7 @@
 #include <random>
 #include <mutex>
 
-namespace tts { struct RuntimeContext; }
+namespace runtime { struct RuntimeConfig; }
 
 namespace gpt_sovits {
 
@@ -151,7 +150,7 @@ public:
         int n_threads,
         int backend_mode,
         const char* device_name = nullptr,
-        const tts::RuntimeContext* runtime_context = nullptr,
+        const runtime::RuntimeConfig* runtime_context = nullptr,
         std::shared_ptr<SharedStaticArtifacts> shared_artifacts = nullptr,
         const char* g2p_en_model_path = nullptr,
         const char* g2pw_model_path = nullptr

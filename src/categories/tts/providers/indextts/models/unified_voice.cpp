@@ -1,10 +1,10 @@
 #include "providers/indextts/models/unified_voice.h"
 
 #include "ggml-alloc.h"
-#include "ggml-impl.h"
 #include "gguf.h"
 #include "nn/io/gguf.h"
 #include "nn/io/load.h"
+#include "ops/ops.h"
 
 #include <algorithm>
 #include <array>
@@ -20,8 +20,6 @@
 
 namespace indextts {
 namespace {
-
-std::atomic<uint64_t> g_next_index_gpt_uid{50000};
 
 class FilteredSource final : public nn::io::Source {
 public:
@@ -284,7 +282,7 @@ struct IndexUnifiedVoiceModel::DecodeScratch {
         out_logits = owner.mel_head.forward(*graph_ctx, h);
 
         graph = graph_ctx->build(out_logits, 8192);
-        graph->uid = g_next_index_gpt_uid.fetch_add(1, std::memory_order_relaxed);
+        ggml_ops_ext::assign_graph_uid(graph);
         executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
         executor->prepare(*graph_ctx, graph);
         graph_ctx->materialize();

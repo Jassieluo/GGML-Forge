@@ -1,37 +1,21 @@
 #include "categories/asr/asr.h"
 #include "asr_internal.h"
 #include "audio/resample.h"
+#include "runtime/runtime_internal.h"
 
 #include <memory>
-#include <thread>
 
-struct asr_runtime_params asr_runtime_default_params(void) {
-    const auto threads = std::thread::hardware_concurrency();
-    return {"auto", threads > 0 ? threads : 4u};
-}
-
-asr_runtime_ptr asr_runtime_create(struct asr_runtime_params params) {
-    auto runtime = std::make_unique<asr_runtime>();
-    runtime->config.device = params.device && params.device[0] ? params.device : "auto";
-    runtime->config.n_threads = params.n_threads > 0 ? params.n_threads : 1u;
-    return runtime.release();
-}
-
-void asr_runtime_free(asr_runtime_ptr runtime) { delete runtime; }
-
-const char* asr_runtime_get_device(asr_runtime_ptr runtime) {
-    return runtime ? runtime->config.device.c_str() : nullptr;
-}
-
-uint32_t asr_runtime_get_thread_count(asr_runtime_ptr runtime) {
-    return runtime ? runtime->config.n_threads : 0;
-}
-
-asr_model_ptr asr_load_model(asr_runtime_ptr runtime, const char* path) {
-    if (!runtime || !path || !path[0]) return nullptr;
+asr_model_ptr asr_load_model(ggml_runtime_ptr rt, const char* path) {
+    if (!rt || !path || !path[0]) {
+        runtime::set_last_error(!rt ? "runtime handle is null" : "ASR model path is empty");
+        return nullptr;
+    }
+    runtime::RuntimeConfig cfg;
+    if (!runtime::snapshot_runtime(rt, cfg)) return nullptr;
     auto provider = asr::ProviderRegistry::get().create("whisper.cpp");
     if (!provider) return nullptr;
-    auto implementation = provider->load(path, runtime->config);
+    const asr::RuntimeConfig asr_cfg{cfg.device_name, cfg.n_threads};
+    auto implementation = provider->load(path, asr_cfg);
     if (!implementation) return nullptr;
     auto model = std::make_unique<asr_model>();
     model->provider_name = provider->name();

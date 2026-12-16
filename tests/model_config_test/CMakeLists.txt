@@ -10,6 +10,7 @@ add_executable(test_tts_provider_contract test_provider_contract.cpp)
 target_include_directories(test_tts_provider_contract PRIVATE
     ${CMAKE_SOURCE_DIR}/src/categories/tts
 )
+target_link_libraries(test_tts_provider_contract PRIVATE ggml_runtime)
 add_test(NAME tts.provider_contract COMMAND test_tts_provider_contract)
 set_tests_properties(tts.provider_contract PROPERTIES LABELS "tts;category;provider;unit")
 

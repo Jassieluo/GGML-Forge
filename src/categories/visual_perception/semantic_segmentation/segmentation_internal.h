@@ -5,10 +5,6 @@
 #include <memory>
 #include <string>
 
-struct segmentation_runtime {
-    segmentation::RuntimeConfig config;
-};
-
 struct segmentation_model {
     std::string provider_name;
     std::shared_ptr<segmentation::ISegmentationModel> implementation;

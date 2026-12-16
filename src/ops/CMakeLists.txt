@@ -42,7 +42,10 @@ target_include_directories(ggml_ops_ext PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../..
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src  # For ggml-backend-impl.h
+)
+
+target_include_directories(ggml_ops_ext PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src  # For ggml-backend-impl.h / ggml-impl.h
 )
 
 target_link_libraries(ggml_ops_ext PUBLIC ggml)

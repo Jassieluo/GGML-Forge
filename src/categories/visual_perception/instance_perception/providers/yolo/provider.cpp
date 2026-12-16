@@ -2,12 +2,12 @@
 #include "providers/yolo/v8/instance_model.h"
 #include "providers/yolo/yolo_common.h"
 
+#include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
 #include "gguf.h"
 #include "nn/core/executor.h"
 #include "nn/io/gguf.h"
 #include "nn/io/load.h"
-#include "ops/cpu.h"
 #include "ops/ops.h"
 
 #include <algorithm>
@@ -20,66 +20,10 @@
 #include <utility>
 #include <vector>
 
-extern "C" void ggml_ops_ext_cpu_init();
-#ifdef GGML_USE_CUDA
-extern "C" void ggml_ops_ext_cuda_init();
-#endif
-#ifdef GGML_USE_SYCL
-extern "C" void ggml_ops_ext_sycl_init();
-#endif
-
 namespace visual_perception::instance::yolo {
 namespace {
 
 namespace family_v8 = visual_perception::yolo::v8;
-
-void initialize_backends() {
-    static std::once_flag flag;
-    std::call_once(flag, [] {
-        ggml_backend_load_all();
-        ggml_ops_ext_cpu_init();
-#ifdef GGML_USE_CUDA
-        ggml_ops_ext_cuda_init();
-#endif
-#ifdef GGML_USE_SYCL
-        ggml_ops_ext_sycl_init();
-#endif
-    });
-}
-
-class OpsHookGuard {
-public:
-    OpsHookGuard() { ggml_ops_ext::acquire_ops_hook(); }
-    ~OpsHookGuard() {
-        if (active_) ggml_ops_ext::release_ops_hook();
-    }
-    void transfer_to_model() { active_ = false; }
-
-private:
-    bool active_ = true;
-};
-
-ggml_backend_dev_t select_device(const std::string& requested) {
-    if (requested.empty() || requested == "auto") {
-        for (size_t index = 0; index < ggml_backend_dev_count(); ++index) {
-            ggml_backend_dev_t device = ggml_backend_dev_get(index);
-            if (!device) continue;
-            const auto type = ggml_backend_dev_type(device);
-            if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
-                type == GGML_BACKEND_DEVICE_TYPE_IGPU) return device;
-        }
-    }
-    if (requested.empty() || requested == "auto" || requested == "cpu") {
-        for (size_t index = 0; index < ggml_backend_dev_count(); ++index) {
-            ggml_backend_dev_t device = ggml_backend_dev_get(index);
-            if (device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                return device;
-            }
-        }
-        return nullptr;
-    }
-    return ggml_backend_dev_by_name(requested.c_str());
-}
 
 bool read_string(const gguf_context* metadata, const char* name, std::string& value) {
     const int64_t key = gguf_find_key(metadata, name);
@@ -242,7 +186,6 @@ public:
     ~YoloModel() override {
         network_.reset();
         if (backend_) ggml_backend_free(backend_);
-        ggml_ops_ext::release_ops_hook();
     }
 
     std::unique_ptr<IInstanceSession> create_session() override {
@@ -320,24 +263,10 @@ public:
 
     std::shared_ptr<IInstanceModel> load(
         const std::string& path, const RuntimeConfig& runtime) const override {
-        initialize_backends();
-        ggml_backend_dev_t device = select_device(runtime.device);
-        if (!device) {
+        ggml_backend_t backend = runtime::create_backend(runtime.device, runtime.n_threads);
+        if (!backend) {
             std::cerr << "[YOLO] backend device is unavailable: " << runtime.device << '\n';
             return nullptr;
-        }
-        ggml_backend_t backend = ggml_backend_dev_init(device, nullptr);
-        if (!backend) return nullptr;
-        OpsHookGuard hook;
-        if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            if (ggml_backend_reg_t registration = ggml_backend_dev_backend_reg(device)) {
-                using SetThreads = void (*)(ggml_backend_t, int);
-                auto set_threads = reinterpret_cast<SetThreads>(
-                    ggml_backend_reg_get_proc_address(
-                        registration, "ggml_backend_cpu_set_n_threads"));
-                if (set_threads) set_threads(backend, static_cast<int>(runtime.n_threads));
-            }
-            ggml_ops_ext_cpu_set_n_threads(backend, static_cast<int>(runtime.n_threads));
         }
 
         try {
@@ -375,10 +304,8 @@ public:
                 return nullptr;
             }
             network->to(backend);
-            auto model = std::make_shared<YoloModel>(
+            return std::make_shared<YoloModel>(
                 runtime, backend, std::move(common_config), std::move(network));
-            hook.transfer_to_model();
-            return model;
         } catch (const std::exception& exception) {
             std::cerr << "[YOLO] model load failed: " << exception.what() << '\n';
             ggml_backend_free(backend);

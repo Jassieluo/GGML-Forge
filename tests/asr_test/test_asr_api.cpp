@@ -20,16 +20,19 @@ bool sink(const asr_event* event, void* data) {
 } // namespace
 
 int main(int argc, char** argv) {
-    asr_runtime_params defaults = asr_runtime_default_params();
-    if (!defaults.device || std::strcmp(defaults.device, "auto") != 0 || defaults.n_threads == 0) {
+    ggml_runtime_params defaults = ggml_runtime_default_params();
+    if (!defaults.device || std::strcmp(defaults.device, "auto") != 0 || defaults.n_threads == 0 ||
+        defaults.max_concurrency == 0) {
         std::cerr << "invalid ASR runtime defaults\n";
         return 1;
     }
 
     const char* requested_device = argc > 2 ? "auto" : "cpu";
-    asr_runtime_ptr runtime = asr_runtime_create({requested_device, 2});
-    if (!runtime || std::strcmp(asr_runtime_get_device(runtime), requested_device) != 0 ||
-        asr_runtime_get_thread_count(runtime) != 2) {
+    ggml_runtime_ptr runtime = ggml_runtime_create({requested_device, 2, 1});
+    if (!runtime || !ggml_runtime_get_device(runtime) ||
+        ggml_runtime_get_device(runtime)[0] == '\0' ||
+        (argc <= 2 && std::strcmp(ggml_runtime_get_device(runtime), "CPU") != 0) ||
+        ggml_runtime_get_thread_count(runtime) != 2) {
         std::cerr << "ASR runtime did not retain configuration\n";
         return 1;
     }
@@ -64,7 +67,7 @@ int main(int argc, char** argv) {
             std::strcmp(asr_model_get_provider(model), "whisper.cpp") != 0) {
             std::cerr << "whisper.cpp provider failed to load its test model\n";
             asr_free_model(model);
-            asr_runtime_free(runtime);
+            ggml_runtime_free(runtime);
             return 1;
         }
         const asr_capabilities capabilities = asr_model_get_capabilities(model);
@@ -74,7 +77,7 @@ int main(int argc, char** argv) {
             !capabilities.segment_timestamps || !capabilities.token_timestamps) {
             std::cerr << "whisper.cpp provider reported invalid capabilities\n";
             asr_free_model(model);
-            asr_runtime_free(runtime);
+            ggml_runtime_free(runtime);
             return 1;
         }
         asr_session_ptr session = asr_create_session(model);
@@ -82,7 +85,7 @@ int main(int argc, char** argv) {
             std::cerr << "whisper.cpp provider failed to create/reset a session\n";
             asr_free_session(session);
             asr_free_model(model);
-            asr_runtime_free(runtime);
+            ggml_runtime_free(runtime);
             return 1;
         }
         if (argc > 2) {
@@ -107,7 +110,7 @@ int main(int argc, char** argv) {
                 std::cerr << "real Whisper transcription failed\n";
                 asr_free_session(session);
                 asr_free_model(model);
-                asr_runtime_free(runtime);
+                ggml_runtime_free(runtime);
                 return 1;
             }
             std::cout << "\nWhisper transcription passed\n";
@@ -116,7 +119,7 @@ int main(int argc, char** argv) {
         asr_free_model(model);
     }
 
-    asr_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     std::cout << "ASR API lifecycle checks passed\n";
     return 0;
 }

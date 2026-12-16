@@ -2,6 +2,7 @@
 
 #include "server_config.h"
 #include "speech_voices.h"
+#include "runtime/runtime.h"
 
 #include <cstdint>
 #include <functional>
@@ -126,21 +127,19 @@ public:
 #endif
 
 private:
+    ggml_runtime_ptr runtime_ = nullptr;
     std::vector<ServedModel> served_models_;
 
 #if FORGE_SERVER_HAS_LLM
-    llm_runtime_ptr llm_runtime_ = nullptr;
     llm_model_ptr llm_model_ = nullptr;
     llm_session_ptr llm_session_ = nullptr;
     mutable std::mutex llm_mutex_;
 #endif
 #if FORGE_SERVER_HAS_ASR
-    asr_runtime_ptr asr_runtime_ = nullptr;
     asr_model_ptr asr_model_ = nullptr;
     mutable std::mutex asr_mutex_;
 #endif
 #if FORGE_SERVER_HAS_TTS
-    tts_runtime_ptr tts_runtime_ = nullptr;
     tts_model_ptr tts_model_ = nullptr;
     mutable std::mutex tts_mutex_;
     std::map<std::string, SpeechVoice> speech_voices_;
@@ -156,7 +155,6 @@ private:
     std::shared_ptr<tts_session> get_speech_voice_locked(const std::string& voice, std::string& error, int* status);
 #endif
 #if FORGE_SERVER_HAS_VISUAL
-    visual_runtime_ptr visual_runtime_ = nullptr;
     visual_model_ptr visual_model_ = nullptr;
     mutable std::mutex visual_mutex_;
 #endif

@@ -1,10 +1,10 @@
 #include "providers/voxcpm2/models/voxcpm2_lm.h"
 
 #include "ggml-alloc.h"
-#include "ggml-impl.h"
 #include "gguf.h"
 #include "nn/io/gguf.h"
 #include "nn/io/load.h"
+#include "ops/ops.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,8 +18,6 @@
 
 namespace voxcpm2 {
 namespace {
-
-std::atomic<uint64_t> g_next_voxcpm2_graph_uid{30000};
 
 class FilteredSource final : public nn::io::Source {
 public:
@@ -431,7 +429,7 @@ struct VoxCPM2LMModel::DecodeScratch {
             *dit_graph.ctx, dit_x_in, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
             pos_dit, freq_factors_dit, backend);
         dit_graph.graph = dit_graph.ctx->build(dit_graph.out, 4096);
-        dit_graph.graph->uid = g_next_voxcpm2_graph_uid.fetch_add(1, std::memory_order_relaxed);
+        ggml_ops_ext::assign_graph_uid(dit_graph.graph);
         dit_graph.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
         dit_graph.executor->prepare(*dit_graph.ctx, dit_graph.graph);
         dit_graph.ctx->materialize();
@@ -469,7 +467,7 @@ struct VoxCPM2LMModel::DecodeScratch {
         ar_graph.out = ggml_concat(ctx, packed, stop_logits, 0); // [2*dit_hidden + 2, 1]
 
         ar_graph.graph = ar_graph.ctx->build(ar_graph.out, 8192);
-        ar_graph.graph->uid = g_next_voxcpm2_graph_uid.fetch_add(1, std::memory_order_relaxed);
+        ggml_ops_ext::assign_graph_uid(ar_graph.graph);
         ar_graph.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
         ar_graph.executor->prepare(*ar_graph.ctx, ar_graph.graph);
         ar_graph.ctx->materialize();

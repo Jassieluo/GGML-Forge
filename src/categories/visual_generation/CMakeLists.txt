@@ -39,7 +39,7 @@ target_include_directories(visual_generation PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/providers/stable_diffusion_cpp/stable-diffusion.cpp/include
 )
-target_link_libraries(visual_generation PRIVATE stable-diffusion ggml)
+target_link_libraries(visual_generation PUBLIC ggml_runtime PRIVATE stable-diffusion ggml)
 
 if (MSVC)
     target_compile_options(visual_generation PRIVATE /EHsc /utf-8 /W3)

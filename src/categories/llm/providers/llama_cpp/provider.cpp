@@ -32,7 +32,10 @@ public:
             had_value_ = true;
             previous_ = existing;
         }
-        if (!device.empty() && device != "auto" && device != "cpu") {
+        std::string lower = device;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!lower.empty() && lower != "auto" && lower != "cpu") {
 #ifdef _WIN32
             _putenv_s("MTMD_BACKEND_DEVICE", device.c_str());
 #else

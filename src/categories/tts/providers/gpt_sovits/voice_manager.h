@@ -1,6 +1,5 @@
 #pragma once
 
-#include "categories/tts/gpt_sovits.h"
 #include "provider_types.h"
 #include <string>
 #include <vector>
@@ -14,16 +13,6 @@ class Impl;
 struct EmotionEntry {
     std::string audio;
     std::string text;
-};
-
-struct VoiceManagerImpl {
-    gpt_sovits_engine_t engine;
-    // Map: "doubao/安慰" -> "voice_doubao_安慰" (cache_id)
-    std::unordered_map<std::string, std::string> emo_to_cache_id;
-    // Map: "doubao" -> default emotion name
-    std::unordered_map<std::string, std::string> char_default_emotion;
-
-    VoiceManagerImpl(gpt_sovits_engine_t eng);
 };
 
 // Config parse helper

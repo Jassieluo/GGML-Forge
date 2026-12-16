@@ -34,22 +34,22 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    asr_runtime_params runtime_params = asr_runtime_default_params();
+    ggml_runtime_params runtime_params = ggml_runtime_default_params();
     runtime_params.device = argc > 4 ? argv[4] : "auto";
-    asr_runtime_ptr runtime = asr_runtime_create(runtime_params);
+    ggml_runtime_ptr runtime = ggml_runtime_create(runtime_params);
     asr_model_ptr model = runtime ? asr_load_model(runtime, argv[1]) : nullptr;
     asr_session_ptr session = model ? asr_create_session(model) : nullptr;
     if (!session) {
         std::cerr << "Failed to initialize ASR.\n";
         asr_free_session(session);
         asr_free_model(model);
-        asr_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
 
     const asr_capabilities capabilities = asr_model_get_capabilities(model);
     std::cerr << "Provider: " << asr_model_get_provider(model)
-              << ", device: " << asr_runtime_get_device(runtime)
+              << ", device: " << ggml_runtime_get_device(runtime)
               << ", language detection: " << (capabilities.language_detection ? "yes" : "no")
               << '\n';
 
@@ -62,6 +62,6 @@ int main(int argc, char** argv) {
 
     asr_free_session(session);
     asr_free_model(model);
-    asr_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     return ok ? 0 : 1;
 }

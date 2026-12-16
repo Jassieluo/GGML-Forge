@@ -111,13 +111,13 @@ private:
     static core::async::Result<VisionResult> classify(
         const std::string& model_path, const forge::media::Image& image,
         const char* device, std::atomic<float>* progress) {
-        auto params = classification_runtime_default_params(); params.device = device;
-        auto runtime = classification_runtime_create(params);
+        auto params = ggml_runtime_default_params(); params.device = device;
+        auto runtime = ggml_runtime_create(params);
         auto model = runtime ? classification_load_model(runtime, model_path.c_str()) : nullptr;
         auto session = model ? classification_create_session(model) : nullptr;
         if (!session) {
             classification_free_session(session); classification_free_model(model);
-            classification_runtime_free(runtime);
+            ggml_runtime_free(runtime);
             return core::async::failure<VisionResult>("图像分类模型加载失败");
         }
         if (progress) progress->store(0.45f);
@@ -132,7 +132,7 @@ private:
             text << (label ? label : "class") << ' ' << static_cast<int>(result.scores[i].score * 100) << '%';
         }
         classification_free_result(&result); classification_free_session(session);
-        classification_free_model(model); classification_runtime_free(runtime);
+        classification_free_model(model); ggml_runtime_free(runtime);
         if (!ok) return core::async::failure<VisionResult>("图像分类失败");
         if (progress) progress->store(1.0f);
         auto pixels = image.pixels;
@@ -142,12 +142,12 @@ private:
     static core::async::Result<VisionResult> instances(
         VisionTask task, const std::string& model_path, const forge::media::Image& image,
         const char* device, float score, float iou, std::atomic<float>* progress) {
-        auto params = instance_runtime_default_params(); params.device = device;
-        auto runtime = instance_runtime_create(params);
+        auto params = ggml_runtime_default_params(); params.device = device;
+        auto runtime = ggml_runtime_create(params);
         auto model = runtime ? instance_load_model(runtime, model_path.c_str()) : nullptr;
         auto session = model ? instance_create_session(model) : nullptr;
         if (!session) {
-            instance_free_session(session); instance_free_model(model); instance_runtime_free(runtime);
+            instance_free_session(session); instance_free_model(model); ggml_runtime_free(runtime);
             return core::async::failure<VisionResult>("视觉模型加载失败");
         }
         if (progress) progress->store(0.45f);
@@ -206,7 +206,7 @@ private:
         }
         const size_t count = result.instance_count;
         instance_free_result(&result); instance_free_session(session);
-        instance_free_model(model); instance_runtime_free(runtime);
+        instance_free_model(model); ggml_runtime_free(runtime);
         if (!ok) return core::async::failure<VisionResult>("视觉分析失败或模型不支持所选任务");
         if (progress) progress->store(1.0f);
         return save(pixels, image.width, image.height, std::to_string(count) + " 个目标", "vision");
@@ -215,12 +215,12 @@ private:
     static core::async::Result<VisionResult> semantic(
         const std::string& model_path, const forge::media::Image& image,
         const char* device, std::atomic<float>* progress) {
-        auto params = segmentation_runtime_default_params(); params.device = device;
-        auto runtime = segmentation_runtime_create(params);
+        auto params = ggml_runtime_default_params(); params.device = device;
+        auto runtime = ggml_runtime_create(params);
         auto model = runtime ? segmentation_load_model(runtime, model_path.c_str()) : nullptr;
         auto session = model ? segmentation_create_session(model) : nullptr;
         if (!session) {
-            segmentation_free_session(session); segmentation_free_model(model); segmentation_runtime_free(runtime);
+            segmentation_free_session(session); segmentation_free_model(model); ggml_runtime_free(runtime);
             return core::async::failure<VisionResult>("语义分割模型加载失败");
         }
         if (progress) progress->store(0.45f);
@@ -236,7 +236,7 @@ private:
             pixel(pixels,image.width,image.height,static_cast<int>(i%result.width),static_cast<int>(i/result.width),color[0],color[1],color[2],0.48f);
         }
         segmentation_free_result(&result); segmentation_free_session(session);
-        segmentation_free_model(model); segmentation_runtime_free(runtime);
+        segmentation_free_model(model); ggml_runtime_free(runtime);
         if (!ok) return core::async::failure<VisionResult>("语义分割失败");
         if (progress) progress->store(1.0f);
         return save(pixels,image.width,image.height,"语义分割完成","segmentation");
@@ -245,12 +245,12 @@ private:
     static core::async::Result<VisionResult> depth(
         VisionTask task, const std::string& model_path, const forge::media::Image& left,
         const forge::media::Image& right, const char* device, std::atomic<float>* progress) {
-        auto params = depth_runtime_default_params(); params.device = device;
-        auto runtime = depth_runtime_create(params);
+        auto params = ggml_runtime_default_params(); params.device = device;
+        auto runtime = ggml_runtime_create(params);
         auto model = runtime ? depth_load_model(runtime,model_path.c_str()) : nullptr;
         auto session = model ? depth_create_session(model) : nullptr;
         if (!session) {
-            depth_free_session(session); depth_free_model(model); depth_runtime_free(runtime);
+            depth_free_session(session); depth_free_model(model); ggml_runtime_free(runtime);
             return core::async::failure<VisionResult>("深度模型加载失败");
         }
         if (progress) progress->store(0.45f);
@@ -270,7 +270,7 @@ private:
             pixels[i*3+2]=static_cast<uint8_t>(255*std::clamp(1.5f-std::abs(4*t-1),0.0f,1.0f));
         }
         const uint32_t width=map.width,height=map.height; const auto kind=map.kind;
-        depth_free_map(&map); depth_free_session(session); depth_free_model(model); depth_runtime_free(runtime);
+        depth_free_map(&map); depth_free_session(session); depth_free_model(model); ggml_runtime_free(runtime);
         if (!ok) return core::async::failure<VisionResult>("深度估计失败或输入不匹配");
         if (progress) progress->store(1.0f);
         return save(pixels,width,height,kind==DEPTH_MAP_DISPARITY?"双目视差图":"相对深度图","depth");

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/runtime.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
@@ -22,14 +24,8 @@
 extern "C" {
 #endif
 
-typedef struct classification_runtime* classification_runtime_ptr;
 typedef struct classification_model* classification_model_ptr;
 typedef struct classification_session* classification_session_ptr;
-
-struct classification_runtime_params {
-    const char* device;
-    uint32_t n_threads;
-};
 
 struct classification_image {
     uint32_t width;
@@ -56,15 +52,8 @@ struct classification_result {
     size_t score_count;
 };
 
-CLASSIFICATION_API struct classification_runtime_params classification_runtime_default_params(void);
-CLASSIFICATION_API classification_runtime_ptr classification_runtime_create(
-    struct classification_runtime_params params);
-CLASSIFICATION_API void classification_runtime_free(classification_runtime_ptr runtime);
-CLASSIFICATION_API const char* classification_runtime_get_device(classification_runtime_ptr runtime);
-CLASSIFICATION_API uint32_t classification_runtime_get_thread_count(classification_runtime_ptr runtime);
-
 CLASSIFICATION_API classification_model_ptr classification_load_model(
-    classification_runtime_ptr runtime, const char* path);
+    ggml_runtime_ptr runtime, const char* path);
 CLASSIFICATION_API void classification_free_model(classification_model_ptr model);
 CLASSIFICATION_API const char* classification_model_get_provider(classification_model_ptr model);
 CLASSIFICATION_API struct classification_capabilities classification_model_get_capabilities(

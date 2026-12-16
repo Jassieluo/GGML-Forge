@@ -2,7 +2,7 @@
 
 #include "audio/audio_io.h"
 #include "audio/resample.h"
-#include "ops/cpu.h"
+#include "runtime/runtime_internal.h"
 #include "ops/ops.h"
 #include "providers/indextts/frontend/audio_features.h"
 #include "providers/indextts/frontend/tiktoken_tokenizer.h"
@@ -27,67 +27,6 @@
 
 namespace tts::indextts_provider {
 namespace {
-
-ggml_backend_t init_backend_for_device(const std::string& requested, uint32_t n_threads) {
-    std::string name = requested.empty() ? "auto" : requested;
-    std::string lower = name;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-
-    ggml_backend_dev_t dev = nullptr;
-    const size_t n_devs = ggml_backend_dev_count();
-    if (lower == "cpu") {
-        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else if (lower == "auto") {
-        for (size_t i = 0; i < n_devs; ++i) {
-            ggml_backend_dev_t d = ggml_backend_dev_get(i);
-            if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                dev = d;
-                break;
-            }
-        }
-        if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    } else {
-        dev = ggml_backend_dev_by_name(name.c_str());
-        if (!dev) {
-            for (size_t i = 0; i < n_devs; ++i) {
-                ggml_backend_dev_t d = ggml_backend_dev_get(i);
-                if (!d) continue;
-                std::string dname = ggml_backend_dev_name(d);
-                std::string dlower = dname;
-                std::transform(dlower.begin(), dlower.end(), dlower.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-                if (dlower.find(lower) != std::string::npos || lower.find(dlower) != std::string::npos) {
-                    dev = d;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!dev) return nullptr;
-    ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
-    if (!b) return nullptr;
-
-    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-        auto* reg = ggml_backend_dev_backend_reg(dev);
-        auto* set_threads = reinterpret_cast<void (*)(ggml_backend_t, int)>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_n_threads"));
-        if (set_threads) set_threads(b, static_cast<int>(std::max(1u, n_threads)));
-        ggml_ops_ext_cpu_set_n_threads(b, static_cast<int>(std::max(1u, n_threads)));
-    }
-    return b;
-}
-
-std::string resolve_component_device(const RuntimeContext& runtime, const std::string& component) {
-    const auto it = runtime.components.find(component);
-    if (it != runtime.components.end() && !it->second.device.empty()) {
-        return it->second.device;
-    }
-    return runtime.device_name.empty() ? "auto" : runtime.device_name;
-}
 
 std::vector<int32_t> remove_long_silence(const std::vector<int32_t>& raw_codes, int stop_token = 8193) {
     std::vector<int32_t> trimmed;
@@ -153,7 +92,7 @@ struct IndexTTSSharedState {
     std::mutex mutex;
 
     IndexTTSSharedState() {
-        ggml_ops_ext::acquire_ops_hook();
+        ::runtime::initialize_ops();
     }
 
     ~IndexTTSSharedState() {
@@ -161,7 +100,6 @@ struct IndexTTSSharedState {
         for (ggml_backend_t b : owned_backends) {
             if (b) ggml_backend_free(b);
         }
-        ggml_ops_ext::release_ops_hook();
     }
 };
 
@@ -473,14 +411,14 @@ private:
 
 } // namespace
 
-std::shared_ptr<ITTSModel> load_model(const ModelConfig& config, const RuntimeContext& runtime) {
+std::shared_ptr<ITTSModel> load_model(const ModelConfig& config, const ::runtime::RuntimeConfig& rt) {
     auto shared = std::make_shared<IndexTTSSharedState>();
 
     std::unordered_map<std::string, ggml_backend_t> by_dev;
     auto get_backend = [&](const std::string& comp) -> ggml_backend_t {
-        const std::string dev = resolve_component_device(runtime, comp);
+        const std::string dev = rt.resolve_device(comp);
         if (auto it = by_dev.find(dev); it != by_dev.end()) return it->second;
-        ggml_backend_t b = init_backend_for_device(dev, runtime.n_threads);
+        ggml_backend_t b = ::runtime::create_backend(dev, rt.n_threads);
         if (b) {
             by_dev[dev] = b;
             shared->owned_backends.push_back(b);

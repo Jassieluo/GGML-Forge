@@ -5,10 +5,6 @@
 #include <memory>
 #include <string>
 
-struct instance_runtime {
-    visual_perception::instance::RuntimeConfig config;
-};
-
 struct instance_model {
     std::string provider_name;
     std::shared_ptr<visual_perception::instance::IInstanceModel> implementation;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/runtime.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #ifndef __cplusplus
@@ -22,7 +24,6 @@
 extern "C" {
 #endif
 
-typedef struct visual_runtime* visual_runtime_ptr;
 typedef struct visual_model* visual_model_ptr;
 typedef struct visual_session* visual_session_ptr;
 
@@ -47,16 +48,6 @@ struct visual_video {
     struct visual_audio audio;
 };
 
-struct visual_runtime_params {
-    const char* backend;
-    const char* params_backend;
-    const char* max_vram;
-    uint32_t n_threads;
-    bool stream_layers;
-    bool eager_load;
-    bool flash_attention;
-};
-
 struct visual_model_params {
     const char* model;
     const char* diffusion_model;
@@ -78,6 +69,11 @@ struct visual_model_params {
     const char* upscaler;
     const char* adetailer;
     const char* weight_type;
+    const char* params_backend;
+    const char* max_vram;
+    bool stream_layers;
+    bool eager_load;
+    bool flash_attention;
 };
 
 struct visual_capabilities {
@@ -213,12 +209,8 @@ typedef void (*visual_preview_callback)(
     bool noisy,
     void* user_data);
 
-VISUAL_API struct visual_runtime_params visual_runtime_default_params(void);
-VISUAL_API visual_runtime_ptr visual_runtime_create(struct visual_runtime_params params);
-VISUAL_API void visual_runtime_free(visual_runtime_ptr runtime);
-
 VISUAL_API struct visual_model_params visual_model_default_params(void);
-VISUAL_API visual_model_ptr visual_load_model(visual_runtime_ptr runtime, const struct visual_model_params* params);
+VISUAL_API visual_model_ptr visual_load_model(ggml_runtime_ptr runtime, const struct visual_model_params* params);
 VISUAL_API void visual_free_model(visual_model_ptr model);
 VISUAL_API const char* visual_model_get_provider(visual_model_ptr model);
 VISUAL_API struct visual_capabilities visual_model_get_capabilities(visual_model_ptr model);

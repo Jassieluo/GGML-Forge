@@ -1,10 +1,10 @@
 #include "categories/llm/llm.h"
 #include "llm_internal.h"
+#include "runtime/runtime_internal.h"
 
 #include <algorithm>
 #include <memory>
 #include <string>
-#include <thread>
 
 llm::ProviderRegistry& llm::ProviderRegistry::get() {
     static ProviderRegistry registry;
@@ -13,14 +13,25 @@ llm::ProviderRegistry& llm::ProviderRegistry::get() {
 
 namespace {
 
-llm_model_ptr load_model(llm_runtime_ptr runtime, const llm_model_params& params) {
-    if (!runtime || !params.model || params.model[0] == '\0') return nullptr;
+llm_model_ptr load_model(ggml_runtime_ptr rt, const llm_model_params& params) {
+    if (!rt || !params.model || params.model[0] == '\0') {
+        runtime::set_last_error(!rt ? "runtime handle is null" : "LLM model path is empty");
+        return nullptr;
+    }
+    runtime::RuntimeConfig cfg;
+    if (!runtime::snapshot_runtime(rt, cfg)) return nullptr;
     auto provider = llm::ProviderRegistry::get().create("llama.cpp");
     if (!provider) return nullptr;
     llm::ModelConfig config;
     config.model = params.model;
     config.mmproj = params.mmproj ? params.mmproj : "";
-    auto implementation = provider->load(config, runtime->config);
+    llm::RuntimeConfig llm_cfg;
+    llm_cfg.n_ctx = params.n_ctx > 0 ? params.n_ctx : 4096u;
+    llm_cfg.n_batch = params.n_batch > 0 ? params.n_batch : 512u;
+    llm_cfg.n_threads = cfg.n_threads;
+    llm_cfg.n_gpu_layers = params.n_gpu_layers;
+    llm_cfg.device = cfg.device_name;
+    auto implementation = provider->load(config, llm_cfg);
     if (!implementation) return nullptr;
     auto model = std::make_unique<llm_model>();
     model->provider_name = provider->name();
@@ -38,40 +49,18 @@ void apply_generation(llm::GenerationRequest& request, const llm_generation_para
 
 } // namespace
 
-struct llm_runtime_params llm_runtime_default_params(void) {
-    const auto threads = std::thread::hardware_concurrency();
-    return {4096u, 512u, threads > 0 ? threads : 4u, 0, "auto"};
-}
-
-llm_runtime_ptr llm_runtime_create(struct llm_runtime_params params) {
-    auto runtime = std::make_unique<llm_runtime>();
-    runtime->config.n_ctx = params.n_ctx > 0 ? params.n_ctx : 4096u;
-    runtime->config.n_batch = params.n_batch > 0 ? params.n_batch : 512u;
-    runtime->config.n_threads = params.n_threads > 0 ? params.n_threads : 1u;
-    runtime->config.n_gpu_layers = params.n_gpu_layers;
-    runtime->config.device = params.device && params.device[0] ? params.device : "auto";
-    return runtime.release();
-}
-
-void llm_runtime_free(llm_runtime_ptr runtime) {
-    delete runtime;
-}
-
-const char* llm_runtime_get_device(llm_runtime_ptr runtime) {
-    return runtime ? runtime->config.device.c_str() : nullptr;
-}
-
-llm_model_ptr llm_load_model(llm_runtime_ptr runtime, const char* path) {
-    const llm_model_params params{path, nullptr};
-    return load_model(runtime, params);
+llm_model_ptr llm_load_model(ggml_runtime_ptr rt, const char* path) {
+    llm_model_params params = llm_model_default_params();
+    params.model = path;
+    return load_model(rt, params);
 }
 
 llm_model_params llm_model_default_params(void) {
-    return {nullptr, nullptr};
+    return {nullptr, nullptr, 4096u, 512u, 0};
 }
 
-llm_model_ptr llm_load_model_with_params(llm_runtime_ptr runtime, const llm_model_params* params) {
-    return params ? load_model(runtime, *params) : nullptr;
+llm_model_ptr llm_load_model_with_params(ggml_runtime_ptr rt, const llm_model_params* params) {
+    return params ? load_model(rt, *params) : nullptr;
 }
 
 void llm_free_model(llm_model_ptr model) {

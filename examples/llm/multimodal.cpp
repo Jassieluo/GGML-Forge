@@ -36,15 +36,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    llm_runtime_params runtime_params = llm_runtime_default_params();
-    runtime_params.n_ctx = 8192;
-    runtime_params.n_batch = 1024;
-    runtime_params.n_gpu_layers = 99;
+    ggml_runtime_params runtime_params = ggml_runtime_default_params();
     if (argc > 5) runtime_params.device = argv[5];
-    llm_runtime_ptr runtime = llm_runtime_create(runtime_params);
+    ggml_runtime_ptr runtime = ggml_runtime_create(runtime_params);
     llm_model_params model_params = llm_model_default_params();
     model_params.model = argv[1];
     model_params.mmproj = argv[2];
+    model_params.n_ctx = 8192;
+    model_params.n_batch = 1024;
+    model_params.n_gpu_layers = 99;
     llm_model_ptr model = runtime
         ? llm_load_model_with_params(runtime, &model_params)
         : nullptr;
@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to initialize a vision-capable LLM.\n";
         llm_free_session(session);
         llm_free_model(model);
-        llm_runtime_free(runtime);
+        ggml_runtime_free(runtime);
         return 1;
     }
 
@@ -75,6 +75,6 @@ int main(int argc, char** argv) {
 
     llm_free_session(session);
     llm_free_model(model);
-    llm_runtime_free(runtime);
+    ggml_runtime_free(runtime);
     return ok ? 0 : 1;
 }
