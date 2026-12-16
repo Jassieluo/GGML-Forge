@@ -8,6 +8,8 @@
 #include "providers/gpt_sovits/models/vits/vits.h"
 #include "providers/qwen3_tts/models/speech_tokenizer.h"
 #include "providers/qwen3_tts/models/talker.h"
+#include "providers/voxcpm2/models/audio_vae_v2.h"
+#include "providers/voxcpm2/models/voxcpm2_lm.h"
 #endif
 #ifdef FORGE_SCHEMA_HAS_YOLO
 #include "providers/yolo/v8/instance_model.h"
@@ -122,6 +124,21 @@ int main(int argc, char** argv) {
         if (architecture == "qwen3_tts_tokenizer") {
             if (argc != 2) throw std::invalid_argument("qwen3_tts_tokenizer schema takes no topology arguments");
             qwen3_tts::Qwen3TTSSpeechTokenizer12Hz model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "voxcpm2_lm") {
+            voxcpm2::VoxCPM2LMConfig cfg;
+            if (argc >= 3) cfg.num_layers = positive_int(argv[2], "layers");
+            if (argc >= 4) cfg.residual_num_layers = positive_int(argv[3], "residual_layers");
+            if (argc >= 5) cfg.enc_num_layers = positive_int(argv[4], "enc_layers");
+            if (argc >= 6) cfg.dit_num_layers = positive_int(argv[5], "dit_layers");
+            if (argc > 6) throw std::invalid_argument("voxcpm2_lm schema accepts up to 4 args: [layers] [residual_layers] [enc_layers] [dit_layers]");
+            voxcpm2::VoxCPM2LMModel model(cfg);
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "voxcpm2_audio_vae") {
+            if (argc != 2) throw std::invalid_argument("voxcpm2_audio_vae schema takes no topology arguments");
+            voxcpm2::AudioVAEV2 model;
             std::cout << model.schema().to_json() << '\n'; return 0;
         }
 #endif

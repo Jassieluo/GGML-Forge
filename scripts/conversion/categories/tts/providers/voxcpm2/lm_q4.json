@@ -1,0 +1,49 @@
+{
+  "name": "VoxCPM2 LM Q4_K_M quality policy",
+  "rules": [
+    {
+      "name": "^base_lm\\.embed_tokens\\.weight$",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "role": ["embedding_weight"],
+      "types": ["F16"]
+    },
+    {
+      "name": "^(fsq_layer|enc_to_lm_proj|lm_to_dit_proj|res_to_dit_proj|fusion_concat_proj|stop_proj|stop_head)\\.",
+      "types": ["F16"]
+    },
+    {
+      "name": "^feat_decoder\\.(in_proj|cond_proj|out_proj|time_mlp|delta_time_mlp)\\.",
+      "types": ["F16"]
+    },
+    {
+      "name": "^feat_decoder\\.",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "name": "^feat_encoder\\.(in_proj|special_token)\\.",
+      "types": ["F16"]
+    },
+    {
+      "name": "^feat_encoder\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "^base_lm\\.layers\\.(0|27)\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "^residual_lm\\.layers\\.(0|7)\\.",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "name": "\\.self_attn\\.(v_proj|o_proj)\\.weight$",
+      "types": ["Q6_K", "Q8_0", "F16"]
+    },
+    {
+      "role": ["linear_weight"],
+      "types": ["Q4_K", "Q8_0", "F16"]
+    }
+  ]
+}
