@@ -103,14 +103,18 @@ struct DualARModel::DecodeScratch {
 
     nn::StaticGraph slow_graph;
     nn::StaticGraph fast_graph;
-    ggml_tensor* slow_in = nullptr;   // F32 [dim, 1]
-    ggml_tensor* slow_ctrl = nullptr; // I32 [2]: pos_id, valid_len
-    ggml_tensor* fast_in = nullptr;   // F32 [fast_dim, 1]
-    ggml_tensor* fast_ctrl = nullptr; // I32 [2]: pos_id, valid_len
+    nn::StaticGraph fast_tok_graph;
+    ggml_tensor* slow_in = nullptr;     // F32 [dim, 1]
+    ggml_tensor* slow_ctrl = nullptr;   // I32 [2]: pos_id, valid_len
+    ggml_tensor* fast_in = nullptr;     // F32 [fast_dim, 1]
+    ggml_tensor* fast_ctrl = nullptr;   // I32 [2]: pos_id, valid_len
+    ggml_tensor* fast_tok_id = nullptr;   // I32 [1]: codebook id for cb = 1..C-1
+    ggml_tensor* fast_tok_ctrl = nullptr; // I32 [2]: pos_id, valid_len
 
     ~DecodeScratch() {
         slow_graph.reset();
         fast_graph.reset();
+        fast_tok_graph.reset();
         slow_kv.reset();
         fast_kv.reset();
     }
@@ -126,21 +130,24 @@ struct DualARModel::DecodeScratch {
         slow_cap = std::min(owner.config.max_seq_len, std::max(1024, needed_cap));
         fast_cap = std::max(16, owner.config.num_codebooks + 4);
 
-        nn::KVCacheConfig kv_cfg;
-        kv_cfg.key_type = GGML_TYPE_F16;
-        kv_cfg.value_type = GGML_TYPE_F16;
+        nn::KVCacheConfig slow_kv_cfg;
+        slow_kv_cfg.key_type = GGML_TYPE_Q8_0;
+        slow_kv_cfg.value_type = GGML_TYPE_Q8_0;
         slow_kv = std::make_unique<nn::KVCache>();
         if (!slow_kv->allocate(
-                b, owner.config.head_dim, slow_cap, owner.config.n_kv_heads, owner.config.n_layer, kv_cfg)) {
+                b, owner.config.head_dim, slow_cap, owner.config.n_kv_heads, owner.config.n_layer, slow_kv_cfg)) {
             return false;
         }
+        nn::KVCacheConfig fast_kv_cfg;
+        fast_kv_cfg.key_type = GGML_TYPE_F16;
+        fast_kv_cfg.value_type = GGML_TYPE_F16;
         fast_kv = std::make_unique<nn::KVCache>();
         if (!fast_kv->allocate(
-                b, owner.config.fast_head_dim, fast_cap, owner.config.fast_n_kv_heads, owner.config.n_fast_layer, kv_cfg)) {
+                b, owner.config.fast_head_dim, fast_cap, owner.config.fast_n_kv_heads, owner.config.n_fast_layer, fast_kv_cfg)) {
             return false;
         }
 
-        return build_slow_graph(owner) && build_fast_graph(owner);
+        return build_slow_graph(owner) && build_fast_graph(owner) && build_fast_tok_graph(owner);
     }
 
     bool build_slow_graph(DualARModel& owner) {
@@ -190,9 +197,30 @@ struct DualARModel::DecodeScratch {
             h = (*owner.fast_layers)[i].forward_decode(
                 ctx, h, *fast_kv, static_cast<int>(i), pos_view, len_view, backend);
         }
+        // Step 0 only populates fast_kv from the slow hidden state; cb=0 logits are unused.
+        return fast_graph.compile(h, 2048, nullptr, true);
+    }
+
+    bool build_fast_tok_graph(DualARModel& owner) {
+        const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
+        if (!fast_tok_graph.init(backend, policy, 8 * 1024 * 1024)) return false;
+        fast_tok_id = fast_tok_graph.add_input<int32_t>("ar.fast_tok_id", {1});
+        fast_tok_ctrl = fast_tok_graph.add_input<int32_t>("ar.fast_tok_ctrl", {2});
+        if (!fast_tok_graph.allocate_inputs()) return false;
+
+        nn::Context& ctx = fast_tok_graph.context();
+        ggml_context* gctx = ctx.native_handle();
+        ggml_tensor* pos_view = ggml_view_1d(gctx, fast_tok_ctrl, 1, 0);
+        ggml_tensor* len_view = ggml_view_1d(gctx, fast_tok_ctrl, 1, sizeof(int32_t));
+
+        ggml_tensor* h = owner.fast_embeddings->forward(ctx, fast_tok_id);
+        for (size_t i = 0; i < owner.fast_layers->size(); ++i) {
+            h = (*owner.fast_layers)[i].forward_decode(
+                ctx, h, *fast_kv, static_cast<int>(i), pos_view, len_view, backend);
+        }
         h = owner.fast_norm->forward(ctx, h);
         ggml_tensor* fast_out = owner.fast_output->forward(ctx, h); // [codebook_size, 1]
-        return fast_graph.compile(fast_out, 2048, nullptr, true);
+        return fast_tok_graph.compile(fast_out, 2048, nullptr, true);
     }
 };
 
@@ -239,7 +267,7 @@ void DualARModel::configure(const DualARConfig& cfg) {
     }
     norm = &submodule<nn::RMSNorm>("norm", cfg.norm_eps);
 
-    fast_embeddings = &submodule<FishOptionalEmbedding>("fast_embeddings");
+    fast_embeddings = &submodule<nn::Embedding>("fast_embeddings");
     if (cfg.fast_dim != cfg.dim) {
         fast_project_in = &submodule<nn::Linear>("fast_project_in");
     } else {
@@ -263,7 +291,6 @@ bool DualARModel::load(const std::string& path, ggml_backend_t target_backend) {
     free_active_head();
     slow_emb_store_.reset();
     codebook_emb_store_.reset();
-    fast_emb_store_.reset();
 
     try {
         nn::io::GGUFSource source(path);
@@ -300,23 +327,20 @@ bool DualARModel::load(const std::string& path, ggml_backend_t target_backend) {
 
         auto s_emb = std::make_unique<nn::HostEmbeddingTable>();
         auto cb_emb = std::make_unique<nn::HostEmbeddingTable>();
-        auto f_emb = std::make_unique<nn::HostEmbeddingTable>();
-        std::optional<size_t> s_idx, cb_idx, f_idx;
+        std::optional<size_t> s_idx, cb_idx;
         if (!s_emb->load(source, "embeddings.weight", &s_idx) ||
-            !cb_emb->load(source, "codebook_embeddings.weight", &cb_idx) ||
-            !f_emb->load(source, "fast_embeddings.weight", &f_idx)) {
+            !cb_emb->load(source, "codebook_embeddings.weight", &cb_idx)) {
             std::cerr << "[FishSpeech DualAR] failed to load host embedding tables\n";
             return false;
         }
-        if (s_emb->dim() != config.dim || cb_emb->dim() != config.dim || f_emb->dim() != config.fast_dim) {
+        if (s_emb->dim() != config.dim || cb_emb->dim() != config.dim) {
             std::cerr << "[FishSpeech DualAR] embedding dimension mismatch\n";
             return false;
         }
         slow_emb_store_ = std::move(s_emb);
         codebook_emb_store_ = std::move(cb_emb);
-        fast_emb_store_ = std::move(f_emb);
 
-        std::unordered_set<size_t> excluded{*s_idx, *cb_idx, *f_idx};
+        std::unordered_set<size_t> excluded{*s_idx, *cb_idx};
         FilteredSource filtered(source, excluded);
         nn::io::LoadResult loaded = nn::io::load_into(*this, filtered, target_backend);
         if (!loaded) {
@@ -473,7 +497,7 @@ DualARGenerateResult DualARModel::generate(
 ) {
     DualARGenerateResult res;
     ggml_backend_t b = target_backend ? target_backend : backend;
-    if (!b || prompt_len <= 0 || !active_lm_head_ || !fast_emb_store_) return res;
+    if (!b || prompt_len <= 0 || !active_lm_head_ || !fast_embeddings->weight.is_bound()) return res;
 
     try {
         const int T = prompt_len;
@@ -555,29 +579,28 @@ DualARGenerateResult DualARModel::generate(
         std::vector<std::pair<float, int32_t>> sort_buf;
         std::vector<float> cb_logits(static_cast<size_t>(cb_vocab), 0.0f);
         std::vector<float> next_slow_in(static_cast<size_t>(D), 0.0f);
-        std::vector<float> next_fast_in(static_cast<size_t>(FD), 0.0f);
         std::vector<int32_t> cur_frame(static_cast<size_t>(C + 1), 0);
 
         for (int step_idx = 0; step_idx < max_steps; ++step_idx) {
             const float* fast_hid_cur = slow_packed.data();
             const float* active_logits = slow_packed.data() + FD;
 
-            // Sample main token (normal + high-temp RAS fallback)
+            // Sample main token (lazy RAS high-temp fallback only on semantic repetition)
             const int normal_idx = sample_top_k_top_p(
                 active_logits, active_V, params.temperature, params.top_p, params.top_k, rng, sort_buf);
-            const int high_idx = sample_top_k_top_p(
-                active_logits, active_V, params.ras_high_temp, params.ras_high_top_p, params.top_k, rng, sort_buf);
 
             int32_t main_tok = active_token_ids_[static_cast<size_t>(normal_idx)];
             const bool is_sem = (main_tok >= config.semantic_begin_id && main_tok <= config.semantic_end_id);
-            bool in_win = false;
             if (is_sem) {
+                bool in_win = false;
                 for (int32_t prev : ras_window) {
                     if (prev == main_tok) { in_win = true; break; }
                 }
-            }
-            if (in_win && is_sem) {
-                main_tok = active_token_ids_[static_cast<size_t>(high_idx)];
+                if (in_win) {
+                    const int high_idx = sample_top_k_top_p(
+                        active_logits, active_V, params.ras_high_temp, params.ras_high_top_p, params.top_k, rng, sort_buf);
+                    main_tok = active_token_ids_[static_cast<size_t>(high_idx)];
+                }
             }
 
             cur_frame[0] = main_tok;
@@ -600,11 +623,10 @@ DualARGenerateResult DualARModel::generate(
             cur_frame[1] = prev_code;
 
             for (int cb = 1; cb < C; ++cb) {
-                fast_emb_store_->read_row_f32(prev_code, next_fast_in.data());
                 const int32_t fctrl[2] = {cb, cb + 1};
-                scratch_->fast_graph.set_input(scratch_->fast_in, next_fast_in.data(), static_cast<size_t>(FD));
-                scratch_->fast_graph.set_input(scratch_->fast_ctrl, fctrl, 2);
-                scratch_->fast_graph.compute_and_read(cb_logits.data(), cb_logits.size());
+                scratch_->fast_tok_graph.set_input(scratch_->fast_tok_id, &prev_code, 1);
+                scratch_->fast_tok_graph.set_input(scratch_->fast_tok_ctrl, fctrl, 2);
+                scratch_->fast_tok_graph.compute_and_read(cb_logits.data(), cb_logits.size());
                 if (step_idx == 0 && cb == 1 && !params.dump_dir.empty()) {
                     dump_f32(params.dump_dir, "step0_fast_cb1_logits.bin", cb_logits.data(), static_cast<size_t>(cb_vocab));
                 }

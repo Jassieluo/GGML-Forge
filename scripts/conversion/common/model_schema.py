@@ -12,6 +12,7 @@ _STORAGE_TYPES = frozenset({
     "IQ4_NL", "IQ4_XS", "MXFP4", "BF16", "F16", "F32",
 })
 _QUANTIZED_LAYOUTS = frozenset({"native", "channel_rows", "flattened_rows", "flexible_rows"})
+_SENSITIVITIES = frozenset({"low", "normal", "high"})
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class ParameterContract:
     direct_storage_types: Tuple[str, ...]
     quantized_layout: str
     logical_shape: Optional[Tuple[int, ...]] = None
+    sensitivity: str = "normal"
 
     @classmethod
     def parse(cls, document: object) -> "ParameterContract":
@@ -47,6 +49,9 @@ class ParameterContract:
         if shape is not None and (not isinstance(shape, list) or
                                   any(not isinstance(dim, int) or dim <= 0 for dim in shape)):
             raise ValueError(f"Parameter schema {path} has an invalid logical shape")
+        sensitivity = document.get("sensitivity", "normal")
+        if not isinstance(sensitivity, str) or sensitivity not in _SENSITIVITIES:
+            raise ValueError(f"Parameter schema {path} has an invalid sensitivity")
         return cls(
             path=path,
             required=document["required"],
@@ -54,6 +59,7 @@ class ParameterContract:
             direct_storage_types=tuple(storage),
             quantized_layout=layout,
             logical_shape=tuple(shape) if shape is not None else None,
+            sensitivity=sensitivity,
         )
 
 

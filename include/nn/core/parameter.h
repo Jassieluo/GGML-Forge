@@ -17,25 +17,41 @@ public:
         optional,
     };
 
+    enum class Sensitivity {
+        low,
+        normal,
+        high,
+    };
+
     struct Spec {
         std::optional<Shape> logical_shape;
         Presence presence = Presence::required;
         Usage usage = Usage::generic;
+        Sensitivity sensitivity = Sensitivity::normal;
     };
 
     Parameter() = default;
     explicit Parameter(Spec spec) : spec_(std::move(spec)) {}
 
+    static Sensitivity default_sensitivity(Usage usage) noexcept;
+
     static Parameter required(
         std::optional<Shape> shape = std::nullopt,
-        Usage usage = Usage::generic);
+        Usage usage = Usage::generic,
+        std::optional<Sensitivity> sensitivity = std::nullopt);
     static Parameter optional(
         std::optional<Shape> shape = std::nullopt,
-        Usage usage = Usage::generic);
+        Usage usage = Usage::generic,
+        std::optional<Sensitivity> sensitivity = std::nullopt);
 
     bool is_bound() const noexcept { return tensor_ != nullptr; }
     bool is_required() const noexcept { return spec_.presence == Presence::required; }
     bool is_tied() const noexcept { return tied_to_ != nullptr; }
+    Sensitivity sensitivity() const noexcept { return spec_.sensitivity; }
+    Parameter& set_sensitivity(Sensitivity value) noexcept {
+        spec_.sensitivity = value;
+        return *this;
+    }
 
     const Spec& spec() const noexcept { return spec_; }
     ggml_tensor* local_tensor() const noexcept { return tensor_; }

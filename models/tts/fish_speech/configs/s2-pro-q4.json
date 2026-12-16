@@ -5,6 +5,6 @@
   "models": {
     "tokenizer": "../resources/tokenizer.json",
     "lm": "../weights/s2_pro_dual_ar_q4_k_m.gguf",
-    "dac": "../weights/s2_pro_dac_f16.gguf"
+    "dac": "../weights/s2_pro_dac_q8_0.gguf"
   }
 }

@@ -151,8 +151,8 @@ struct IndexUnifiedVoiceModel::DecodeScratch {
                            std::max(1024, needed_cap));
 
         nn::KVCacheConfig kv_cfg;
-        kv_cfg.key_type = GGML_TYPE_F16;
-        kv_cfg.value_type = GGML_TYPE_F16;
+        kv_cfg.key_type = GGML_TYPE_Q8_0;
+        kv_cfg.value_type = GGML_TYPE_Q8_0;
         kv = std::make_unique<nn::KVCache>();
         if (!kv->allocate(b, owner.cfg_.head_dim, max_cap, owner.cfg_.num_heads, owner.cfg_.num_layers, kv_cfg)) {
             return false;

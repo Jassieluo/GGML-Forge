@@ -375,6 +375,7 @@ ggml_tensor* DACDecoderBlock::forward(
 void DACEncoder::configure(const DACConfig& cfg) {
     clear_submodules();
     conv_in = &submodule<nn::CausalConv1d>("conv_in", 7, 1, 1, 1);
+    conv_in->conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     blocks = &submodule<nn::ModuleList<DACEncoderBlock>>("blocks");
     blocks->clear();
     int cur_dim = cfg.encoder_dim;
@@ -385,6 +386,7 @@ void DACEncoder::configure(const DACConfig& cfg) {
     }
     act_out = &submodule<nn::SnakeBeta>("act_out");
     conv_out = &submodule<nn::CausalConv1d>("conv_out", 3, 1, 1, 1);
+    conv_out->conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
 ggml_tensor* DACEncoder::forward(
@@ -402,6 +404,7 @@ ggml_tensor* DACEncoder::forward(
 void DACDecoder::configure(const DACConfig& cfg) {
     clear_submodules();
     conv_in = &submodule<nn::CausalConv1d>("conv_in", 7, 1, 1, 1);
+    conv_in->conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     blocks = &submodule<nn::ModuleList<DACDecoderBlock>>("blocks");
     blocks->clear();
     for (int r : cfg.decoder_rates) {
@@ -409,6 +412,7 @@ void DACDecoder::configure(const DACConfig& cfg) {
     }
     act_out = &submodule<nn::SnakeBeta>("act_out");
     conv_out = &submodule<nn::CausalConv1d>("conv_out", 7, 1, 1, 1);
+    conv_out->conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
 ggml_tensor* DACDecoder::forward(

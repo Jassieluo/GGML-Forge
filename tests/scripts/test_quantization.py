@@ -93,20 +93,20 @@ class QuantizationExecutionTest(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as directory:
-            for target, expected_q in (
-                ("Q4_K_M", GGMLQuantizationType.Q4_K),
-                ("Q5_K_M", GGMLQuantizationType.Q5_K),
-                ("Q6_K", GGMLQuantizationType.Q6_K),
+            for target, expected_q, expected_counts in (
+                ("Q4_K_M", GGMLQuantizationType.Q4_K, {"Q4_K": 1, "Q6_K": 1, "F32": 1}),
+                ("Q5_K_M", GGMLQuantizationType.Q5_K, {"Q5_K": 1, "Q6_K": 1, "F32": 1}),
+                ("Q6_K", GGMLQuantizationType.Q6_K, {"Q6_K": 2, "F32": 1}),
             ):
                 with self.subTest(target=target):
                     out_path = str(Path(directory) / f"native_{target}.gguf")
                     report = export_model(definition, out_path, target_type=target)
-                    self.assertEqual(report.counts[expected_q.name], 2)
-                    self.assertEqual(report.counts["F32"], 1)
+                    for qname, cnt in expected_counts.items():
+                        self.assertEqual(report.counts[qname], cnt)
                     reader = GGUFReader(out_path)
                     types = {t.name: t.tensor_type for t in reader.tensors}
                     self.assertEqual(types["proj.weight"], expected_q)
-                    self.assertEqual(types["conv.weight"], expected_q)
+                    self.assertEqual(types["conv.weight"], GGMLQuantizationType.Q6_K)
                     self.assertEqual(types["proj.bias"], GGMLQuantizationType.F32)
                     del reader
                     gc.collect()

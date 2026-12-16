@@ -287,8 +287,8 @@ struct VoxCPM2LMModel::DecodeScratch {
         dit_seq_len = 2 + 1 + patch_size + patch_size;
 
         nn::KVCacheConfig kv_cfg;
-        kv_cfg.key_type = GGML_TYPE_F16;
-        kv_cfg.value_type = GGML_TYPE_F16;
+        kv_cfg.key_type = GGML_TYPE_Q8_0;
+        kv_cfg.value_type = GGML_TYPE_Q8_0;
         base_kv = std::make_unique<nn::KVCache>();
         if (!base_kv->allocate(
                 b, owner.config.head_dim, kv_capacity,

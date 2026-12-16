@@ -358,19 +358,22 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
 
         talker_kv = std::make_unique<nn::KVCache>();
         cp_kv = std::make_unique<nn::KVCache>();
-        nn::KVCacheConfig kv_cfg;
-        kv_cfg.key_type = GGML_TYPE_F16;
-        kv_cfg.value_type = GGML_TYPE_F16;
+        nn::KVCacheConfig talker_kv_cfg;
+        talker_kv_cfg.key_type = GGML_TYPE_Q8_0;
+        talker_kv_cfg.value_type = GGML_TYPE_Q8_0;
+        nn::KVCacheConfig cp_kv_cfg;
+        cp_kv_cfg.key_type = GGML_TYPE_F16;
+        cp_kv_cfg.value_type = GGML_TYPE_F16;
 
         if (!talker_kv->allocate(
                 b, owner.config.talker_head_dim, talker_capacity,
-                owner.config.talker_num_kv_heads, owner.config.talker_num_layers, kv_cfg)) {
+                owner.config.talker_num_kv_heads, owner.config.talker_num_layers, talker_kv_cfg)) {
             return false;
         }
         constexpr int cp_kv_cap = 24;
         if (!cp_kv->allocate(
                 b, owner.config.cp_head_dim, cp_kv_cap,
-                owner.config.cp_num_kv_heads, owner.config.cp_num_layers, kv_cfg)) {
+                owner.config.cp_num_kv_heads, owner.config.cp_num_layers, cp_kv_cfg)) {
             return false;
         }
 

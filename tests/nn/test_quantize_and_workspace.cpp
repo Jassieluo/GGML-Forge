@@ -54,6 +54,19 @@ bool test_quantization_contracts() {
     TEST_CHECK(c1d.supports(GGML_TYPE_Q5_K) && c1d.supports(GGML_TYPE_IQ4_NL) && c1d.supports(GGML_TYPE_BF16));
     TEST_CHECK(emb.supports(GGML_TYPE_Q4_0) && emb.supports(GGML_TYPE_Q8_0) && !emb.supports(GGML_TYPE_Q4_K));
     TEST_CHECK(lut.supports(GGML_TYPE_F32) && !lut.supports(GGML_TYPE_F16));
+
+    SyntheticModule mod;
+    TEST_CHECK(mod.proj.weight.sensitivity() == nn::Parameter::Sensitivity::normal);
+    TEST_CHECK(mod.emb.weight.sensitivity() == nn::Parameter::Sensitivity::high);
+    TEST_CHECK(mod.table.sensitivity() == nn::Parameter::Sensitivity::high);
+    mod.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    TEST_CHECK(mod.conv.weight.sensitivity() == nn::Parameter::Sensitivity::high);
+    const nn::ModelSchema schema = mod.schema();
+    const auto* conv_schema = schema.find("conv.weight");
+    TEST_CHECK(conv_schema != nullptr && conv_schema->sensitivity == nn::Parameter::Sensitivity::high);
+    const std::string schema_json = schema.to_json();
+    TEST_CHECK(schema_json.find("\"sensitivity\":\"high\"") != std::string::npos);
+    TEST_CHECK(schema_json.find("\"sensitivity\":\"normal\"") != std::string::npos);
     return true;
 }
 
@@ -378,7 +391,7 @@ bool test_forge_quantize_roundtrip(const fs::path& exe_dir, ggml_backend_t cpu) 
             TEST_CHECK(q_model.emb.weight.storage_type() == GGML_TYPE_Q8_0);
         } else {
             TEST_CHECK(q_model.proj.weight.storage_type() == GGML_TYPE_Q4_K);
-            TEST_CHECK(q_model.conv.weight.storage_type() == GGML_TYPE_Q4_K);
+            TEST_CHECK(q_model.conv.weight.storage_type() == GGML_TYPE_Q6_K);
             TEST_CHECK(q_model.emb.weight.storage_type() == GGML_TYPE_Q8_0);
         }
         TEST_CHECK(q_model.table.storage_type() == GGML_TYPE_F32);

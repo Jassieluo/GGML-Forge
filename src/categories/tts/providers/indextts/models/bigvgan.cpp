@@ -11,6 +11,7 @@ namespace indextts {
 IndexBigVGANModel::IndexBigVGANModel() {
     conv_pre.stride = 1;
     conv_pre.padding = 3;
+    conv_pre.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 
     for (size_t s = 0; s < kUpRates.size(); ++s) {
         auto& up = ups.emplace_back();
@@ -23,6 +24,7 @@ IndexBigVGANModel::IndexBigVGANModel() {
 
     conv_post.stride = 1;
     conv_post.padding = 3;
+    conv_post.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
 bool IndexBigVGANModel::load(const std::string& gguf_path, ggml_backend_t backend) {

@@ -35,12 +35,36 @@ Shape Layout::logical_shape(const Shape& storage_shape) const {
     return result;
 }
 
-Parameter Parameter::required(std::optional<Shape> shape, Usage usage) {
-    return Parameter({std::move(shape), Presence::required, usage});
+Parameter::Sensitivity Parameter::default_sensitivity(Usage usage) noexcept {
+    switch (usage) {
+        case Usage::embedding_weight:
+        case Usage::norm_affine:
+        case Usage::bias:
+        case Usage::scalar:
+        case Usage::relative_position:
+        case Usage::lookup_table:
+            return Sensitivity::high;
+        default:
+            return Sensitivity::normal;
+    }
 }
 
-Parameter Parameter::optional(std::optional<Shape> shape, Usage usage) {
-    return Parameter({std::move(shape), Presence::optional, usage});
+Parameter Parameter::required(
+    std::optional<Shape> shape,
+    Usage usage,
+    std::optional<Sensitivity> sensitivity
+) {
+    return Parameter({std::move(shape), Presence::required, usage,
+                      sensitivity.value_or(default_sensitivity(usage))});
+}
+
+Parameter Parameter::optional(
+    std::optional<Shape> shape,
+    Usage usage,
+    std::optional<Sensitivity> sensitivity
+) {
+    return Parameter({std::move(shape), Presence::optional, usage,
+                      sensitivity.value_or(default_sensitivity(usage))});
 }
 
 ggml_ops_ext::ops_storage_capability Parameter::storage_capability() const noexcept {

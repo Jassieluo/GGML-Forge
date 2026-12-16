@@ -23,6 +23,7 @@ ModelSchema ModelSchema::from(const ModuleBase& module) {
         item.logical_shape = parameter.spec().logical_shape;
         item.presence = parameter.spec().presence;
         item.usage = parameter.spec().usage;
+        item.sensitivity = parameter.sensitivity();
         item.quantized_layout = capability.quantized_layout;
         item.direct_storage_types.reserve(capability.direct_type_count);
         for (size_t i = 0; i < capability.direct_type_count; ++i) {
@@ -49,6 +50,7 @@ std::string ModelSchema::to_json() const {
         output << "{\"path\":\"" << parameter.path
                << "\",\"required\":" << (parameter.required() ? "true" : "false")
                << ",\"usage\":\"" << parameter_usage_name(parameter.usage)
+               << "\",\"sensitivity\":\"" << parameter_sensitivity_name(parameter.sensitivity)
                << "\",\"direct_storage_types\":[";
         for (size_t type_index = 0; type_index < parameter.direct_storage_types.size(); ++type_index) {
             if (type_index != 0) output << ',';
@@ -87,6 +89,15 @@ const char* parameter_usage_name(Parameter::Usage usage) noexcept {
         case U::scalar: return "scalar";
         case U::relative_position: return "relative_position";
         case U::lookup_table: return "lookup_table";
+    }
+    return "unknown";
+}
+
+const char* parameter_sensitivity_name(Parameter::Sensitivity sensitivity) noexcept {
+    switch (sensitivity) {
+        case Parameter::Sensitivity::low: return "low";
+        case Parameter::Sensitivity::normal: return "normal";
+        case Parameter::Sensitivity::high: return "high";
     }
     return "unknown";
 }

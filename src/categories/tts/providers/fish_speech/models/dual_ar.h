@@ -75,7 +75,7 @@ public:
     nn::ModuleList<FishTransformerBlock>* layers = nullptr;
     nn::RMSNorm* norm = nullptr;
 
-    FishOptionalEmbedding* fast_embeddings = nullptr;
+    nn::Embedding* fast_embeddings = nullptr;
     nn::Linear* fast_project_in = nullptr;
     nn::ModuleList<FishTransformerBlock>* fast_layers = nullptr;
     nn::RMSNorm* fast_norm = nullptr;
@@ -116,7 +116,6 @@ private:
 
     std::unique_ptr<nn::HostEmbeddingTable> slow_emb_store_;
     std::unique_ptr<nn::HostEmbeddingTable> codebook_emb_store_;
-    std::unique_ptr<nn::HostEmbeddingTable> fast_emb_store_;
 
     ggml_context* active_head_ctx_ = nullptr;
     ggml_backend_buffer_t active_head_buf_ = nullptr;

@@ -118,6 +118,7 @@ void AudioVAECausalEncoder::configure(const AudioVAEV2Config& cfg) {
     conv_in.conv.padding = 0;
     conv_in.conv.dilation = 1;
     conv_in.conv.groups = 1;
+    conv_in.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 
     blocks.clear();
     int d = cfg.encoder_dim;
@@ -133,6 +134,7 @@ void AudioVAECausalEncoder::configure(const AudioVAEV2Config& cfg) {
     fc_mu.conv.padding = 0;
     fc_mu.conv.dilation = 1;
     fc_mu.conv.groups = 1;
+    fc_mu.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
 ggml_tensor* AudioVAECausalEncoder::forward(
@@ -190,11 +192,14 @@ void AudioVAECausalDecoder::configure(const AudioVAEV2Config& cfg) {
     if (cfg.depthwise) {
         conv_in_dw = &submodule<nn::CausalConv1d>(
             "conv_in_dw", nn::CausalConv1d::fixed_pad, 1, 1, cfg.latent_dim, 6);
+        conv_in_dw->conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
         conv_in_pw = &submodule<nn::CausalConv1d>(
             "conv_in_pw", nn::CausalConv1d::fixed_pad, 1, 1, 1, 0);
+        conv_in_pw->conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     } else {
         conv_in = &submodule<nn::CausalConv1d>(
             "conv_in", nn::CausalConv1d::fixed_pad, 1, 1, 1, 6);
+        conv_in->conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     }
 
     blocks = &submodule<nn::ModuleList<CausalDecoderBlock>>("blocks");
@@ -220,6 +225,7 @@ void AudioVAECausalDecoder::configure(const AudioVAEV2Config& cfg) {
     snake_out = &submodule<nn::SnakeBeta>("snake_out");
     conv_out = &submodule<nn::CausalConv1d>(
         "conv_out", nn::CausalConv1d::fixed_pad, 1, 1, 1, 6);
+    conv_out->conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
 ggml_tensor* AudioVAECausalDecoder::forward(
