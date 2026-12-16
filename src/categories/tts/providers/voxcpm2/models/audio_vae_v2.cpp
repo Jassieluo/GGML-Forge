@@ -322,7 +322,7 @@ std::vector<float> AudioVAEV2::encode(
 
     nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context ctx(16 * 1024 * 1024);
+    nn::Context ctx(16 * 1024 * 1024, b);
     ctx.set_compute_policy(policy);
     ggml_context* gctx = ctx.native_handle();
 
@@ -379,7 +379,7 @@ std::vector<float> AudioVAEV2::decode(
         const int chunk_start = start - ctx_frames;
         const int total_frames = end - chunk_start;
 
-        nn::Context ctx(16 * 1024 * 1024);
+        nn::Context ctx(16 * 1024 * 1024, b);
         ctx.set_compute_policy(policy);
         ggml_context* gctx = ctx.native_handle();
 

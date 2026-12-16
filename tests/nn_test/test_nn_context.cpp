@@ -137,7 +137,7 @@ int main() {
         execution_context.read(output, output_data.data(), output_data.size());
         require_equal(output_data, {5.0f, 5.0f, 5.0f, 5.0f});
 
-        nn::Context conv_context(4 * 1024 * 1024, true);
+        nn::Context conv_context(4 * 1024 * 1024, backend, true);
         std::vector<float> conv_input_data{1.0f, 2.0f, 3.0f, 4.0f};
         std::vector<float> conv_weight_data{2.0f, 3.0f};
         ggml_tensor* conv_input = conv_context.input<float>(
@@ -147,7 +147,7 @@ int main() {
         nn::Conv2d depthwise;
         depthwise.groups = 2;
         depthwise.weight.bind(conv_weight);
-        ggml_tensor* conv_output = depthwise.forward(conv_context, conv_input, backend);
+        ggml_tensor* conv_output = depthwise.forward(conv_context, conv_input);
         require(conv_output != nullptr, "nn::Conv2d rejected depthwise weights");
         ggml_cgraph* conv_graph = conv_context.build(conv_output);
         nn::Executor conv_executor(backend);

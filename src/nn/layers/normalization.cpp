@@ -6,20 +6,18 @@
 
 namespace nn {
 
-ggml_tensor* LayerNorm::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* LayerNorm::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     return functional::layer_norm(
         ctx, input, gamma.local_tensor(), beta.local_tensor(), eps, target);
 }
 
 ggml_tensor* LayerNorm::forward_residual(
-    Context& context, ggml_tensor* input, ggml_tensor* residual, ggml_backend_t selected_backend
+    Context& context, ggml_tensor* input, ggml_tensor* residual
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     ggml_tensor* gamma_t = gamma.local_tensor();
     ggml_tensor* beta_t = beta.local_tensor();
     // The fused builder requires both affine tensors; without them compose the
@@ -34,30 +32,26 @@ ggml_tensor* LayerNorm::forward_residual(
     return functional::layer_norm(ctx, summed, gamma_t, beta_t, eps, target);
 }
 
-ggml_tensor* InstanceNorm::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* InstanceNorm::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     return ggml_ops_instance_norm(
         ctx, input, gamma.local_tensor(), beta.local_tensor(), eps, target);
 }
 
 ggml_tensor* AdaLN::forward(
-    Context& context, ggml_tensor* input, ggml_tensor* scale,
-    ggml_tensor* shift, ggml_backend_t selected_backend
+    Context& context, ggml_tensor* input, ggml_tensor* scale, ggml_tensor* shift
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     return ggml_ops_ada_ln(ctx, input, scale, shift, eps, target);
 }
 
 AdaLayerNormZero::Output AdaLayerNormZero::forward(
-    Context& context, ggml_tensor* input, ggml_tensor* embedding,
-    ggml_backend_t selected_backend
+    Context& context, ggml_tensor* input, ggml_tensor* embedding
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     ggml_tensor* projection = linear.forward(context, ggml_silu(ctx, embedding));
     const int64_t dimension = projection->ne[0] / 6;
     const int64_t batch = projection->ne[1];

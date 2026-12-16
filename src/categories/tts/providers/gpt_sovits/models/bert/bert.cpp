@@ -90,7 +90,7 @@ struct ggml_tensor* BertModel::forward(
         x = ggml_cont(ctx, ggml_cast(ctx, x, GGML_TYPE_F32));
     }
     x = embeddings_ln(context, x);
-    return encoder(context, x, nullptr, backend);
+    return encoder(context, x, nullptr);
 }
 
 struct ggml_tensor* BertRunner::forward(struct ggml_context* ctx_graph, const std::vector<int32_t>& input_ids) {
@@ -101,7 +101,7 @@ struct ggml_tensor* BertRunner::forward(struct ggml_context* ctx_graph, const st
         return output_context.empty<float>("bert.output", {hidden_dim, 0});
     }
 
-    nn::Context execution_context(32 * 1024 * 1024, true);
+    nn::Context execution_context(32 * 1024 * 1024, backend_, true);
     execution_context.set_compute_policy(nn::ComputePolicy::for_backend(backend_));
 
     // Inputs belong to this graph execution, not the shared model replica.

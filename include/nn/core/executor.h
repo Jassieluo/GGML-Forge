@@ -7,6 +7,8 @@
 
 #include <cstddef>
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace nn {
 
@@ -15,6 +17,9 @@ public:
     explicit Executor(
         ggml_backend_t backend,
         Workspace* workspace = nullptr,
+        ComputePolicy policy = ComputePolicy::default_policy());
+    explicit Executor(
+        std::vector<ggml_backend_t> backends,
         ComputePolicy policy = ComputePolicy::default_policy());
     ~Executor();
 
@@ -29,6 +34,8 @@ public:
     const Workspace* workspace() const noexcept { return active_workspace_; }
     const ComputePolicy& compute_policy() const noexcept { return policy_; }
     void set_compute_policy(const ComputePolicy& policy) noexcept { policy_ = policy; }
+    bool is_multi_backend() const noexcept { return sched_ != nullptr; }
+    void set_tensor_backend(ggml_tensor* tensor, ggml_backend_t backend);
 
     void prepare(Context& context, ggml_cgraph* graph);
     void compute(Context& context, ggml_cgraph* graph);
@@ -40,6 +47,9 @@ public:
 
 private:
     ggml_backend_t backend_ = nullptr;
+    std::vector<ggml_backend_t> backends_;
+    ggml_backend_sched_t sched_ = nullptr;
+    std::vector<std::pair<ggml_tensor*, ggml_backend_t>> pinned_backends_;
     std::unique_ptr<Workspace> owned_workspace_;
     Workspace* active_workspace_ = nullptr;
     ComputePolicy policy_{};

@@ -254,9 +254,9 @@ struct VoxCPM2LMModel::DecodeScratch {
     std::unique_ptr<nn::KVCache> base_kv;
     std::unique_ptr<nn::KVCache> residual_kv;
 
-    // Persistent device buffers
-    ggml_context* dev_ctx = nullptr;
-    ggml_backend_buffer_t dev_buffer = nullptr;
+    // Persistent graphs & input handles
+    nn::StaticGraph dit_graph;
+    nn::StaticGraph ar_graph;
 
     ggml_tensor* freq_factors_lm = nullptr;   // F32 [head_dim/2]
     ggml_tensor* freq_factors_enc = nullptr;  // F32 [enc_head_dim/2]
@@ -275,42 +275,11 @@ struct VoxCPM2LMModel::DecodeScratch {
     ggml_tensor* ar_pred_feat = nullptr;      // F32 [feat_dim, patch_size, 1]
     ggml_tensor* ar_ctrl = nullptr;           // I32 [2]: pos_id, valid_len
 
-    // Host-pinned mirrors
-    ggml_context* host_ctx = nullptr;
-    ggml_backend_buffer_t host_buffer = nullptr;
-    float* dit_x_in_host = nullptr;           // [2 * patch_size * feat_dim]
-    float* dit_mu_in_host = nullptr;          // [2 * 2 * dit_hidden]
-    float* dit_cond_in_host = nullptr;        // [2 * patch_size * feat_dim]
-    float* dit_t_sin_host = nullptr;          // [dit_hidden]
-    float* dit_dt_sin_host = nullptr;         // [dit_hidden]
-    float* dit_v_out_host = nullptr;          // [2 * patch_size * feat_dim]
-    float* ar_pred_feat_host = nullptr;       // [patch_size * feat_dim]
-    int32_t* ar_ctrl_host = nullptr;          // [2]
-    float* ar_out_host = nullptr;             // [2 * dit_hidden + 2]
-
-    std::vector<float> fallback_dit_out;
-    std::vector<float> fallback_ar_out;
-
-    struct GraphHolder {
-        std::unique_ptr<nn::Context> ctx;
-        ggml_cgraph* graph = nullptr;
-        ggml_tensor* out = nullptr;
-        std::unique_ptr<nn::Executor> executor;
-    };
-    GraphHolder dit_graph;
-    GraphHolder ar_graph;
-
     ~DecodeScratch() {
-        dit_graph.executor.reset();
-        dit_graph.ctx.reset();
-        ar_graph.executor.reset();
-        ar_graph.ctx.reset();
+        dit_graph.reset();
+        ar_graph.reset();
         base_kv.reset();
         residual_kv.reset();
-        if (host_buffer) ggml_backend_buffer_free(host_buffer);
-        if (host_ctx) ggml_free(host_ctx);
-        if (dev_buffer) ggml_backend_buffer_free(dev_buffer);
-        if (dev_ctx) ggml_free(dev_ctx);
     }
 
     bool init(VoxCPM2LMModel& owner, ggml_backend_t b, int needed_cap) {
@@ -341,137 +310,83 @@ struct VoxCPM2LMModel::DecodeScratch {
             return false;
         }
 
-        ggml_init_params d_init{ggml_tensor_overhead() * 32, nullptr, true};
-        dev_ctx = ggml_init(d_init);
-        if (!dev_ctx) return false;
-
-        freq_factors_lm = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_F32, std::max(1, owner.config.head_dim / 2));
-        freq_factors_enc = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_F32, std::max(1, owner.config.enc_head_dim / 2));
-        freq_factors_dit = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_F32, std::max(1, owner.config.dit_head_dim / 2));
-        pos_enc = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, enc_pos_len);
-        pos_dit = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, dit_seq_len);
-
-        dit_x_in = ggml_new_tensor_3d(dev_ctx, GGML_TYPE_F32, feat_dim, patch_size, 2);
-        dit_mu_in = ggml_new_tensor_3d(dev_ctx, GGML_TYPE_F32, dit_hidden, 2, 2);
-        dit_cond_in = ggml_new_tensor_3d(dev_ctx, GGML_TYPE_F32, feat_dim, patch_size, 2);
-        dit_t_sin = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_F32, dit_hidden);
-        dit_dt_sin = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_F32, dit_hidden);
-
-        ar_pred_feat = ggml_new_tensor_3d(dev_ctx, GGML_TYPE_F32, feat_dim, patch_size, 1);
-        ar_ctrl = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 2);
-
-        dev_buffer = ggml_backend_alloc_ctx_tensors(dev_ctx, b);
-        if (!dev_buffer) return false;
-
-        // Upload static RoPE factors & fixed position IDs
-        {
-            const auto ff_lm = make_short_factors(owner.config, owner.config.head_dim);
-            const auto ff_enc = make_short_factors(owner.config, owner.config.enc_head_dim);
-            const auto ff_dit = make_short_factors(owner.config, owner.config.dit_head_dim);
-            ggml_backend_tensor_set(freq_factors_lm, ff_lm.data(), 0, ff_lm.size() * sizeof(float));
-            ggml_backend_tensor_set(freq_factors_enc, ff_enc.data(), 0, ff_enc.size() * sizeof(float));
-            ggml_backend_tensor_set(freq_factors_dit, ff_dit.data(), 0, ff_dit.size() * sizeof(float));
-
-            std::vector<int32_t> p_enc(static_cast<size_t>(enc_pos_len));
-            std::iota(p_enc.begin(), p_enc.end(), 0);
-            ggml_backend_tensor_set(pos_enc, p_enc.data(), 0, p_enc.size() * sizeof(int32_t));
-
-            std::vector<int32_t> p_dit(static_cast<size_t>(dit_seq_len));
-            std::iota(p_dit.begin(), p_dit.end(), 0);
-            ggml_backend_tensor_set(pos_dit, p_dit.data(), 0, p_dit.size() * sizeof(int32_t));
-        }
-
-        // Allocate pinned host buffers
-        ggml_backend_dev_t dev = ggml_backend_get_device(b);
-        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-        const int patch_elems = patch_size * feat_dim;
-        if (host_buft) {
-            ggml_init_params h_init{ggml_tensor_overhead() * 16, nullptr, true};
-            host_ctx = ggml_init(h_init);
-            if (host_ctx) {
-                ggml_tensor* h_dx = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, 2 * patch_elems);
-                ggml_tensor* h_dmu = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, 4 * dit_hidden);
-                ggml_tensor* h_dcond = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, 2 * patch_elems);
-                ggml_tensor* h_dt = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, dit_hidden);
-                ggml_tensor* h_ddt = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, dit_hidden);
-                ggml_tensor* h_dv = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, 2 * patch_elems);
-                ggml_tensor* h_af = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, patch_elems);
-                ggml_tensor* h_ac = ggml_new_tensor_1d(host_ctx, GGML_TYPE_I32, 2);
-                ggml_tensor* h_ao = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, 2 * dit_hidden + 2);
-                host_buffer = ggml_backend_alloc_ctx_tensors_from_buft(host_ctx, host_buft);
-                if (host_buffer) {
-                    dit_x_in_host = static_cast<float*>(h_dx->data);
-                    dit_mu_in_host = static_cast<float*>(h_dmu->data);
-                    dit_cond_in_host = static_cast<float*>(h_dcond->data);
-                    dit_t_sin_host = static_cast<float*>(h_dt->data);
-                    dit_dt_sin_host = static_cast<float*>(h_ddt->data);
-                    dit_v_out_host = static_cast<float*>(h_dv->data);
-                    ar_pred_feat_host = static_cast<float*>(h_af->data);
-                    ar_ctrl_host = static_cast<int32_t*>(h_ac->data);
-                    ar_out_host = static_cast<float*>(h_ao->data);
-                } else {
-                    ggml_free(host_ctx);
-                    host_ctx = nullptr;
-                }
-            }
-        }
-        fallback_dit_out.resize(static_cast<size_t>(2 * patch_elems));
-        fallback_ar_out.resize(static_cast<size_t>(2 * dit_hidden + 2));
-
         return build_dit_graph(owner) && build_ar_graph(owner);
     }
 
     bool build_dit_graph(VoxCPM2LMModel& owner) {
         const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        dit_graph.ctx = std::make_unique<nn::Context>(16 * 1024 * 1024);
-        dit_graph.ctx->set_compute_policy(policy);
-        dit_graph.out = owner.feat_decoder->forward(
-            *dit_graph.ctx, dit_x_in, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
+        if (!dit_graph.init(backend, policy, 16 * 1024 * 1024)) return false;
+
+        freq_factors_dit = dit_graph.add_input<float>(
+            "dit.freq_factors", {std::max(1, owner.config.dit_head_dim / 2)});
+        pos_dit = dit_graph.add_input<int32_t>("dit.pos", {dit_seq_len});
+        dit_x_in = dit_graph.add_input<float>("dit.x_in", {feat_dim, patch_size, 2});
+        dit_mu_in = dit_graph.add_input<float>("dit.mu_in", {dit_hidden, 2, 2});
+        dit_cond_in = dit_graph.add_input<float>("dit.cond_in", {feat_dim, patch_size, 2});
+        dit_t_sin = dit_graph.add_input<float>("dit.t_sin", {dit_hidden});
+        dit_dt_sin = dit_graph.add_input<float>("dit.dt_sin", {dit_hidden});
+        if (!dit_graph.allocate_inputs()) return false;
+
+        const auto ff_dit = make_short_factors(owner.config, owner.config.dit_head_dim);
+        std::vector<int32_t> p_dit(static_cast<size_t>(dit_seq_len));
+        std::iota(p_dit.begin(), p_dit.end(), 0);
+        dit_graph.set_input(freq_factors_dit, ff_dit.data(), ff_dit.size());
+        dit_graph.set_input(pos_dit, p_dit.data(), p_dit.size());
+
+        ggml_tensor* dit_out = owner.feat_decoder->forward(
+            dit_graph.context(), dit_x_in, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
             pos_dit, freq_factors_dit, backend);
-        dit_graph.graph = dit_graph.ctx->build(dit_graph.out, 4096);
-        ggml_ops_ext::assign_graph_uid(dit_graph.graph);
-        dit_graph.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
-        dit_graph.executor->prepare(*dit_graph.ctx, dit_graph.graph);
-        dit_graph.ctx->materialize();
-        return true;
+        return dit_graph.compile(dit_out, 4096, nullptr, true);
     }
 
     bool build_ar_graph(VoxCPM2LMModel& owner) {
         const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        ar_graph.ctx = std::make_unique<nn::Context>(32 * 1024 * 1024);
-        ar_graph.ctx->set_compute_policy(policy);
-        ggml_context* ctx = ar_graph.ctx->native_handle();
+        if (!ar_graph.init(backend, policy, 32 * 1024 * 1024)) return false;
 
+        freq_factors_lm = ar_graph.add_input<float>(
+            "ar.freq_lm", {std::max(1, owner.config.head_dim / 2)});
+        freq_factors_enc = ar_graph.add_input<float>(
+            "ar.freq_enc", {std::max(1, owner.config.enc_head_dim / 2)});
+        pos_enc = ar_graph.add_input<int32_t>("ar.pos_enc", {enc_pos_len});
+        ar_pred_feat = ar_graph.add_input<float>("ar.pred_feat", {feat_dim, patch_size, 1});
+        ar_ctrl = ar_graph.add_input<int32_t>("ar.ctrl", {2});
+        if (!ar_graph.allocate_inputs()) return false;
+
+        const auto ff_lm = make_short_factors(owner.config, owner.config.head_dim);
+        const auto ff_enc = make_short_factors(owner.config, owner.config.enc_head_dim);
+        std::vector<int32_t> p_enc(static_cast<size_t>(enc_pos_len));
+        std::iota(p_enc.begin(), p_enc.end(), 0);
+        ar_graph.set_input(freq_factors_lm, ff_lm.data(), ff_lm.size());
+        ar_graph.set_input(freq_factors_enc, ff_enc.data(), ff_enc.size());
+        ar_graph.set_input(pos_enc, p_enc.data(), p_enc.size());
+
+        nn::Context& ctx_ref = ar_graph.context();
+        ggml_context* ctx = ctx_ref.native_handle();
         ggml_tensor* pos_view = ggml_view_1d(ctx, ar_ctrl, 1, 0);
         ggml_tensor* len_view = ggml_view_1d(ctx, ar_ctrl, 1, sizeof(int32_t));
 
         ggml_tensor* enc_h = owner.feat_encoder->forward(
-            *ar_graph.ctx, ar_pred_feat, pos_enc, freq_factors_enc, backend); // [enc_hidden, 1]
-        ggml_tensor* curr_emb = owner.enc_to_lm_proj->forward(*ar_graph.ctx, enc_h); // [hidden, 1]
+            ctx_ref, ar_pred_feat, pos_enc, freq_factors_enc, backend); // [enc_hidden, 1]
+        ggml_tensor* curr_emb = owner.enc_to_lm_proj->forward(ctx_ref, enc_h); // [hidden, 1]
 
         ggml_tensor* lm_h = owner.base_lm->forward_decode(
-            *ar_graph.ctx, curr_emb, *base_kv, pos_view, len_view, freq_factors_lm, backend);
-        lm_h = owner.fsq_layer->forward(*ar_graph.ctx, lm_h); // [hidden, 1]
+            ctx_ref, curr_emb, *base_kv, pos_view, len_view, freq_factors_lm, backend);
+        lm_h = owner.fsq_layer->forward(ctx_ref, lm_h); // [hidden, 1]
 
         ggml_tensor* res_cat = ggml_concat(ctx, lm_h, curr_emb, 0); // [2*hidden, 1]
-        ggml_tensor* res_in = owner.fusion_concat_proj->forward(*ar_graph.ctx, res_cat); // [hidden, 1]
+        ggml_tensor* res_in = owner.fusion_concat_proj->forward(ctx_ref, res_cat); // [hidden, 1]
         ggml_tensor* res_h = owner.residual_lm->forward_decode(
-            *ar_graph.ctx, res_in, *residual_kv, pos_view, len_view, nullptr, backend);
+            ctx_ref, res_in, *residual_kv, pos_view, len_view, nullptr, backend);
 
-        ggml_tensor* dit_h1 = owner.lm_to_dit_proj->forward(*ar_graph.ctx, lm_h);  // [dit_hidden, 1]
-        ggml_tensor* dit_h2 = owner.res_to_dit_proj->forward(*ar_graph.ctx, res_h); // [dit_hidden, 1]
+        ggml_tensor* dit_h1 = owner.lm_to_dit_proj->forward(ctx_ref, lm_h);  // [dit_hidden, 1]
+        ggml_tensor* dit_h2 = owner.res_to_dit_proj->forward(ctx_ref, res_h); // [dit_hidden, 1]
         ggml_tensor* stop_logits = owner.stop_head->forward(
-            *ar_graph.ctx, ggml_silu(ctx, owner.stop_proj->forward(*ar_graph.ctx, lm_h))); // [2, 1]
+            ctx_ref, ggml_silu(ctx, owner.stop_proj->forward(ctx_ref, lm_h))); // [2, 1]
 
         ggml_tensor* packed = ggml_concat(ctx, dit_h1, dit_h2, 0);
-        ar_graph.out = ggml_concat(ctx, packed, stop_logits, 0); // [2*dit_hidden + 2, 1]
+        ggml_tensor* ar_out = ggml_concat(ctx, packed, stop_logits, 0); // [2*dit_hidden + 2, 1]
 
-        ar_graph.graph = ar_graph.ctx->build(ar_graph.out, 8192);
-        ggml_ops_ext::assign_graph_uid(ar_graph.graph);
-        ar_graph.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
-        ar_graph.executor->prepare(*ar_graph.ctx, ar_graph.graph);
-        ar_graph.ctx->materialize();
-        return true;
+        return ar_graph.compile(ar_out, 8192, nullptr, true);
     }
 };
 
@@ -768,7 +683,7 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
     std::vector<float> init_out(static_cast<size_t>(2 * DH + 2));
     {
         const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
-        nn::Context ctx(32 * 1024 * 1024);
+        nn::Context ctx(32 * 1024 * 1024, b);
         ctx.set_compute_policy(policy);
         ggml_context* gctx = ctx.native_handle();
 
@@ -854,6 +769,7 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
     std::vector<float> x_cur(static_cast<size_t>(patch_elems), 0.0f);
     std::vector<float> t_sin_buf(static_cast<size_t>(DH), 0.0f);
     std::vector<float> dt_sin_buf(static_cast<size_t>(DH), 0.0f);
+    std::vector<float> v_out_buf(static_cast<size_t>(2 * patch_elems), 0.0f);
     std::normal_distribution<float> std_norm(0.0f, 1.0f);
 
     for (int step_idx = 0; step_idx < max_steps; ++step_idx) {
@@ -867,15 +783,8 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
         std::memcpy(cond_buf.data(), prefix_feat_cond.data(), static_cast<size_t>(patch_elems) * sizeof(float));
         std::memcpy(cond_buf.data() + patch_elems, prefix_feat_cond.data(), static_cast<size_t>(patch_elems) * sizeof(float));
 
-        if (scratch_->dit_mu_in_host && scratch_->dit_cond_in_host) {
-            std::memcpy(scratch_->dit_mu_in_host, mu_buf.data(), mu_buf.size() * sizeof(float));
-            std::memcpy(scratch_->dit_cond_in_host, cond_buf.data(), cond_buf.size() * sizeof(float));
-            ggml_backend_tensor_set(scratch_->dit_mu_in, scratch_->dit_mu_in_host, 0, mu_buf.size() * sizeof(float));
-            ggml_backend_tensor_set(scratch_->dit_cond_in, scratch_->dit_cond_in_host, 0, cond_buf.size() * sizeof(float));
-        } else {
-            ggml_backend_tensor_set(scratch_->dit_mu_in, mu_buf.data(), 0, mu_buf.size() * sizeof(float));
-            ggml_backend_tensor_set(scratch_->dit_cond_in, cond_buf.data(), 0, cond_buf.size() * sizeof(float));
-        }
+        scratch_->dit_graph.set_input(scratch_->dit_mu_in, mu_buf.data(), mu_buf.size());
+        scratch_->dit_graph.set_input(scratch_->dit_cond_in, cond_buf.data(), cond_buf.size());
 
         // Sample initial noise z ~ N(0, I) * temperature (with optional z0.bin override on step 0)
         bool loaded_z0 = false;
@@ -904,29 +813,13 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
                     dt_sin_buf = dt_sin_zero;
                 }
 
-                if (scratch_->dit_x_in_host && scratch_->dit_t_sin_host && scratch_->dit_dt_sin_host) {
-                    std::memcpy(scratch_->dit_x_in_host, x_in_buf.data(), x_in_buf.size() * sizeof(float));
-                    std::memcpy(scratch_->dit_t_sin_host, t_sin_buf.data(), t_sin_buf.size() * sizeof(float));
-                    std::memcpy(scratch_->dit_dt_sin_host, dt_sin_buf.data(), dt_sin_buf.size() * sizeof(float));
-                    ggml_backend_tensor_set(scratch_->dit_x_in, scratch_->dit_x_in_host, 0, x_in_buf.size() * sizeof(float));
-                    ggml_backend_tensor_set(scratch_->dit_t_sin, scratch_->dit_t_sin_host, 0, t_sin_buf.size() * sizeof(float));
-                    ggml_backend_tensor_set(scratch_->dit_dt_sin, scratch_->dit_dt_sin_host, 0, dt_sin_buf.size() * sizeof(float));
-                } else {
-                    ggml_backend_tensor_set(scratch_->dit_x_in, x_in_buf.data(), 0, x_in_buf.size() * sizeof(float));
-                    ggml_backend_tensor_set(scratch_->dit_t_sin, t_sin_buf.data(), 0, t_sin_buf.size() * sizeof(float));
-                    ggml_backend_tensor_set(scratch_->dit_dt_sin, dt_sin_buf.data(), 0, dt_sin_buf.size() * sizeof(float));
-                }
+                scratch_->dit_graph.set_input(scratch_->dit_x_in, x_in_buf.data(), x_in_buf.size());
+                scratch_->dit_graph.set_input(scratch_->dit_t_sin, t_sin_buf.data(), t_sin_buf.size());
+                scratch_->dit_graph.set_input(scratch_->dit_dt_sin, dt_sin_buf.data(), dt_sin_buf.size());
+                scratch_->dit_graph.compute_and_read(v_out_buf.data(), v_out_buf.size());
 
-                scratch_->dit_graph.executor->compute(*scratch_->dit_graph.ctx, scratch_->dit_graph.graph);
-                if (!scratch_->is_cpu) {
-                    scratch_->dit_graph.executor->synchronize();
-                }
-
-                float* v_out = scratch_->dit_v_out_host ? scratch_->dit_v_out_host : scratch_->fallback_dit_out.data();
-                ggml_backend_tensor_get(scratch_->dit_graph.out, v_out, 0, static_cast<size_t>(2 * patch_elems) * sizeof(float));
-
-                const float* v_pos = v_out;
-                const float* v_neg = v_out + patch_elems;
+                const float* v_pos = v_out_buf.data();
+                const float* v_neg = v_out_buf.data() + patch_elems;
                 float st_star = 1.0f;
                 if (params.use_cfg_zero_star) {
                     double dot_pn = 0.0;
@@ -975,26 +868,10 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
         // Advance AR LMs for the next patch step
         const int32_t pos_id = T + step_idx;
         const int32_t valid_len = pos_id + 1;
-        if (scratch_->ar_pred_feat_host && scratch_->ar_ctrl_host) {
-            std::memcpy(scratch_->ar_pred_feat_host, x_cur.data(), static_cast<size_t>(patch_elems) * sizeof(float));
-            scratch_->ar_ctrl_host[0] = pos_id;
-            scratch_->ar_ctrl_host[1] = valid_len;
-            ggml_backend_tensor_set(scratch_->ar_pred_feat, scratch_->ar_pred_feat_host, 0, static_cast<size_t>(patch_elems) * sizeof(float));
-            ggml_backend_tensor_set(scratch_->ar_ctrl, scratch_->ar_ctrl_host, 0, 2 * sizeof(int32_t));
-        } else {
-            const int32_t ctrl[2] = {pos_id, valid_len};
-            ggml_backend_tensor_set(scratch_->ar_pred_feat, x_cur.data(), 0, static_cast<size_t>(patch_elems) * sizeof(float));
-            ggml_backend_tensor_set(scratch_->ar_ctrl, ctrl, 0, sizeof(ctrl));
-        }
-
-        scratch_->ar_graph.executor->compute(*scratch_->ar_graph.ctx, scratch_->ar_graph.graph);
-        if (!scratch_->is_cpu) {
-            scratch_->ar_graph.executor->synchronize();
-        }
-
-        float* ar_out = scratch_->ar_out_host ? scratch_->ar_out_host : scratch_->fallback_ar_out.data();
-        ggml_backend_tensor_get(scratch_->ar_graph.out, ar_out, 0, step_state.size() * sizeof(float));
-        std::memcpy(step_state.data(), ar_out, step_state.size() * sizeof(float));
+        const int32_t ctrl[2] = {pos_id, valid_len};
+        scratch_->ar_graph.set_input(scratch_->ar_pred_feat, x_cur.data(), static_cast<size_t>(patch_elems));
+        scratch_->ar_graph.set_input(scratch_->ar_ctrl, ctrl, 2);
+        scratch_->ar_graph.compute_and_read(step_state.data(), step_state.size());
     }
 
     res.out_frames = static_cast<int>(pred_latents.size()) / D;

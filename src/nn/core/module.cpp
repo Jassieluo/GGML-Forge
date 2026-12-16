@@ -1,4 +1,5 @@
 #include "nn/core/module.h"
+#include "nn/core/context.h"
 #include "nn/schema/model_schema.h"
 
 #include <stdexcept>
@@ -62,6 +63,10 @@ ModelSchema ModuleBase::schema() const {
 void ModuleBase::to(ggml_backend_t target) {
     backend = target;
     for (auto& child : children_) child.second->to(target);
+}
+
+ggml_backend_t ModuleBase::resolve_backend(const Context& context) const noexcept {
+    return backend ? backend : context.backend();
 }
 
 void ModuleBase::attach_state_dict(std::shared_ptr<const StateDict> state) {

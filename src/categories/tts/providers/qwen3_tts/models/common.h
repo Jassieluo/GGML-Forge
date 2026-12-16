@@ -320,11 +320,11 @@ struct Qwen3Attention : public nn::Module<Qwen3Attention> {
         ggml_tensor* mask,
         ggml_backend_t selected_backend = nullptr
     ) {
-        ggml_backend_t target = selected_backend ? selected_backend : backend;
+        (void)selected_backend;
         ggml_tensor *q = nullptr, *k = nullptr, *v = nullptr;
         project_qkv(context, x, pos_tensor, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        ggml_tensor* attn_out = kv_cache.prefill_attention(context, layer, q, k, v, scale, target, mask);
+        ggml_tensor* attn_out = kv_cache.prefill_attention(context, layer, q, k, v, scale, mask);
         return finish_output(context, attn_out, x->ne[1]);
     }
 
@@ -339,14 +339,14 @@ struct Qwen3Attention : public nn::Module<Qwen3Attention> {
         ggml_tensor* mask = nullptr,
         ggml_tensor* kv_position_tensor = nullptr
     ) {
-        ggml_backend_t target = selected_backend ? selected_backend : backend;
+        (void)selected_backend;
         ggml_tensor *q = nullptr, *k = nullptr, *v = nullptr;
         project_qkv(context, x, position_tensor, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         ggml_tensor* attn_out = kv_cache.decode_attention(
             context, layer, q, k, v,
             kv_position_tensor ? kv_position_tensor : position_tensor,
-            valid_length_tensor, scale, target, mask);
+            valid_length_tensor, scale, mask);
         return finish_output(context, attn_out, x->ne[1]);
     }
 

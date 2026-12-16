@@ -5,9 +5,9 @@
 
 namespace nn {
 
-struct ggml_tensor* FeedForward::forward(Context& context, struct ggml_tensor* x, ggml_backend_t backend) {
+struct ggml_tensor* FeedForward::forward(Context& context, struct ggml_tensor* x) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t b = backend ? backend : this->backend;
+    ggml_backend_t b = resolve_backend(context);
     struct ggml_tensor* h = w1.forward(context, x);
     switch (act_type) {
         case ActivationType::GELU:

@@ -58,7 +58,7 @@ std::vector<float> IndexSemanticCodecModel::decode(
 
     nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context context(32 * 1024 * 1024);
+    nn::Context context(32 * 1024 * 1024, target);
     context.set_compute_policy(policy);
     ggml_context* ctx = context.native_handle();
 
@@ -74,11 +74,11 @@ std::vector<float> IndexSemanticCodecModel::decode(
     // VocosBackbone
     ggml_tensor* h_lc = conv1d_lcn_forward(context, self->dec_emb, q_lc, target); // [T, 384]
     ggml_tensor* h_cl = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [384, T]
-    h_cl = self->dec_n.forward(context, h_cl, target);
+    h_cl = self->dec_n.forward(context, h_cl);
     for (size_t i = 0; i < self->dec_b.size(); ++i) {
         h_cl = self->dec_b[i].forward(context, h_cl, target);
     }
-    h_cl = self->dec_fn.forward(context, h_cl, target);
+    h_cl = self->dec_fn.forward(context, h_cl);
     h_cl = indextts_linear_forward(context, self->dec_proj, h_cl); // [1024, T]
 
     // 2x nearest upsample along length (ne[1]) + Conv1d(k=3, p=1)

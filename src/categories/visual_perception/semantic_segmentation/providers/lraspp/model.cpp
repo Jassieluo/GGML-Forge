@@ -16,7 +16,7 @@ ConvAct::ConvAct(int kernel, int stride, int padding, int dilation, int groups,
 
 ggml_tensor* ConvAct::forward(nn::Context& context, ggml_tensor* input,
                               ggml_backend_t backend) {
-    ggml_tensor* value = conv_.forward(context, input, backend);
+    ggml_tensor* value = conv_.forward(context, input);
     if (!value) throw std::runtime_error("LR-ASPP convolution layout rejected");
     if (activation_ == Activation::relu) return ggml_relu(context.native_handle(), value);
     if (activation_ == Activation::hardswish) return ggml_hardswish(context.native_handle(), value);
@@ -32,8 +32,8 @@ ggml_tensor* SqueezeExcitation::forward(nn::Context& context, ggml_tensor* input
     ggml_context* ctx = context.native_handle();
     ggml_tensor* scale = ggml_pool_2d(ctx, input, GGML_OP_POOL_AVG,
                                      input->ne[0], input->ne[1], 1, 1, 0, 0);
-    scale = ggml_relu(ctx, fc1_.forward(context, scale, backend));
-    scale = ggml_hardsigmoid(ctx, fc2_.forward(context, scale, backend));
+    scale = ggml_relu(ctx, fc1_.forward(context, scale));
+    scale = ggml_hardsigmoid(ctx, fc2_.forward(context, scale));
     return ggml_mul(ctx, input, ggml_repeat(ctx, scale, input));
 }
 
@@ -106,10 +106,10 @@ ggml_tensor* Head::forward(nn::Context& context, ggml_tensor* low,
     ggml_context* ctx = context.native_handle();
     ggml_tensor* pooled = ggml_pool_2d(ctx, high, GGML_OP_POOL_AVG,
                                       high->ne[0], high->ne[1], 1, 1, 0, 0);
-    ggml_tensor* scale = ggml_sigmoid(ctx, scale_.forward(context, pooled, backend));
+    ggml_tensor* scale = ggml_sigmoid(ctx, scale_.forward(context, pooled));
     ggml_tensor* value = cbr_.forward(context, high, backend);
     value = ggml_mul(ctx, value, ggml_repeat(ctx, scale, value));
-    value = high_classifier_.forward(context, value, backend);
+    value = high_classifier_.forward(context, value);
     ggml_ops_ext::ops_resize_nd_config resize;
     resize.input_size[0] = static_cast<int32_t>(value->ne[0]);
     resize.input_size[1] = static_cast<int32_t>(value->ne[1]);
@@ -118,7 +118,7 @@ ggml_tensor* Head::forward(nn::Context& context, ggml_tensor* low,
     resize.mode = ggml_ops_ext::ops_resize_mode::linear;
     resize.align_corners = false;
     value = nn::functional::resize2d(ctx, value, resize, backend);
-    return ggml_add(ctx, low_classifier_.forward(context, low, backend), value);
+    return ggml_add(ctx, low_classifier_.forward(context, low), value);
 }
 
 Model::Model(int class_count)

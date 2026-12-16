@@ -87,7 +87,7 @@ struct IndexTTSSharedState {
     ggml_backend_t s2mel_backend = nullptr;
     ggml_backend_t bigvgan_backend = nullptr;
 
-    std::unique_ptr<nn::Workspace> workspace;
+    nn::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
 
@@ -96,7 +96,7 @@ struct IndexTTSSharedState {
     }
 
     ~IndexTTSSharedState() {
-        workspace.reset();
+        workspaces.clear();
         for (ggml_backend_t b : owned_backends) {
             if (b) ggml_backend_free(b);
         }
@@ -190,7 +190,7 @@ private:
         if (w2v_feats.empty() || w2v_in_frames <= 0) return false;
 
         spk_cond_emb_ = shared_->w2v_bert.encode(
-            w2v_feats.data(), w2v_in_frames, shared_->w2v_backend, shared_->workspace.get());
+            w2v_feats.data(), w2v_in_frames, shared_->w2v_backend, shared_->workspaces.get(shared_->w2v_backend));
         spk_cond_frames_ = w2v_in_frames;
         if (spk_cond_emb_.empty()) return false;
 
@@ -204,12 +204,12 @@ private:
         if (kaldi.empty() || kaldi_frames <= 0) return false;
 
         style_192_ = shared_->campplus.encode(
-            kaldi.data(), kaldi_frames, shared_->camp_backend, shared_->workspace.get());
+            kaldi.data(), kaldi_frames, shared_->camp_backend, shared_->workspaces.get(shared_->camp_backend));
         if (style_192_.size() != 192) return false;
 
         prompt_cond_ = shared_->s2mel.regulate_length(
             spk_cond_emb_.data(), spk_cond_frames_, prompt_mel_frames_,
-            shared_->s2mel_backend, shared_->workspace.get());
+            shared_->s2mel_backend, shared_->workspaces.get(shared_->s2mel_backend));
         if (prompt_cond_.empty()) return false;
 
         spk_prepared_ = true;
@@ -236,7 +236,7 @@ private:
         const auto f = indextts::dsp::extract_seamless_fbank(emo_16k.data(), emo_16k.size(), n_frames);
         if (f.empty() || n_frames <= 0) return false;
         emo_cond_emb_ = shared_->w2v_bert.encode(
-            f.data(), n_frames, shared_->w2v_backend, shared_->workspace.get());
+            f.data(), n_frames, shared_->w2v_backend, shared_->workspaces.get(shared_->w2v_backend));
         emo_cond_frames_ = n_frames;
         cached_emo_path_ = emo_path;
         return !emo_cond_emb_.empty();
@@ -288,7 +288,7 @@ private:
 
         // Emotion conditioning vector
         std::vector<float> base_emovec = shared_->gpt.compute_emovec(
-            spk_cond_emb_.data(), spk_cond_frames_, shared_->gpt_backend, shared_->workspace.get());
+            spk_cond_emb_.data(), spk_cond_frames_, shared_->gpt_backend, shared_->workspaces.get(shared_->gpt_backend));
         if (base_emovec.empty()) return false;
 
         std::vector<float> emovec = base_emovec;
@@ -297,7 +297,7 @@ private:
                 style_192_, base_emovec, emo_vec_w, emo_alpha, true, false, &rng_);
         } else if (!emo_audio_path.empty() && ensure_emo_audio_prepared(emo_audio_path)) {
             std::vector<float> ext_emovec = shared_->gpt.compute_emovec(
-                emo_cond_emb_.data(), emo_cond_frames_, shared_->gpt_backend, shared_->workspace.get());
+                emo_cond_emb_.data(), emo_cond_frames_, shared_->gpt_backend, shared_->workspaces.get(shared_->gpt_backend));
             if (ext_emovec.size() == base_emovec.size()) {
                 for (size_t i = 0; i < emovec.size(); ++i) {
                     emovec[i] = base_emovec[i] + emo_alpha * (ext_emovec[i] - base_emovec[i]);
@@ -332,7 +332,7 @@ private:
             }
             const auto gpt_res = shared_->gpt.generate(
                 style_192_, emovec, seg_ids, lang_id, seg_gpt_params,
-                shared_->gpt_backend, rng_, shared_->workspace.get());
+                shared_->gpt_backend, rng_, shared_->workspaces.get(shared_->gpt_backend));
             if (gpt_res.mel_codes.empty()) return false;
 
             const auto clean_codes = remove_long_silence(gpt_res.mel_codes, shared_->gpt.config().stop_mel_token);
@@ -341,14 +341,14 @@ private:
             // SemanticCodec decode -> [2*T, 1024]
             const int n_codes = static_cast<int>(clean_codes.size());
             const auto s_infer = shared_->codec.decode(
-                clean_codes.data(), n_codes, shared_->codec_backend, shared_->workspace.get());
+                clean_codes.data(), n_codes, shared_->codec_backend, shared_->workspaces.get(shared_->codec_backend));
             if (s_infer.empty()) return false;
             const int s_frames = n_codes * 2;
             const int target_len = std::max(1, static_cast<int>(static_cast<double>(s_frames) * 1.72 * duration_factor));
 
             // S2Mel LengthRegulator + CFM
             const auto gen_cond = shared_->s2mel.regulate_length(
-                s_infer.data(), s_frames, target_len, shared_->s2mel_backend, shared_->workspace.get());
+                s_infer.data(), s_frames, target_len, shared_->s2mel_backend, shared_->workspaces.get(shared_->s2mel_backend));
             if (gen_cond.empty()) return false;
 
             const auto mel_gen = shared_->s2mel.infer_cfm(
@@ -356,13 +356,13 @@ private:
                 gen_cond.data(), target_len,
                 ref_mel_.data(), style_192_,
                 diffusion_steps, cfg_rate, rng_,
-                shared_->s2mel_backend, shared_->workspace.get(),
+                shared_->s2mel_backend, shared_->workspaces.get(shared_->s2mel_backend),
                 seg_gpt_params.dump_dir);
             if (mel_gen.empty()) return false;
 
             // BigVGAN vocoder -> 22.05 kHz waveform
             std::vector<float> wav = shared_->bigvgan.decode(
-                mel_gen.data(), target_len, shared_->bigvgan_backend, shared_->workspace.get());
+                mel_gen.data(), target_len, shared_->bigvgan_backend, shared_->workspaces.get(shared_->bigvgan_backend));
             if (wav.empty()) return false;
 
             // Clamp matching PCM16_MAX range behavior
@@ -455,7 +455,6 @@ std::shared_ptr<ITTSModel> load_model(const ModelConfig& config, const ::runtime
         return nullptr;
     }
 
-    shared->workspace = std::make_unique<nn::Workspace>(shared->gpt_backend);
     shared->caps.streaming = true;
     shared->caps.voice_cloning = true;
     shared->caps.emotion = true;

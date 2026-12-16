@@ -462,7 +462,7 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
 
     bool build_talker_decode_graph(Qwen3TTSTalkerModel& owner) {
         const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        talker_decode.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024);
+        talker_decode.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024, backend);
         talker_decode.ctx->set_compute_policy(policy);
         ggml_context* dctx = talker_decode.ctx->native_handle();
         ggml_tensor* t_ctrl = talker_ctrl;
@@ -508,7 +508,7 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
         // Step 0: prefill 2 tokens [past_hidden, talker.codec_embedding(c0)]
         {
             auto& step = cp_graphs[0];
-            step.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024);
+            step.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024, backend);
             step.ctx->set_compute_policy(policy);
             ggml_context* ctx = step.ctx->native_handle();
 
@@ -535,7 +535,7 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
         // Steps 1..14: single-token decode predicting codebook i+1 from codebook i
         for (int i = 1; i < n_steps; ++i) {
             auto& step = cp_graphs[static_cast<size_t>(i)];
-            step.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024);
+            step.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024, backend);
             step.ctx->set_compute_policy(policy);
             ggml_context* ctx = step.ctx->native_handle();
 
@@ -873,7 +873,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     // ------------------------------------------------------------------------
     // Stage 1: Build prompt embeddings + trailing table + prefill graph on GPU
     // ------------------------------------------------------------------------
-    nn::Context prefill_ctx(16 * 1024 * 1024);
+    nn::Context prefill_ctx(16 * 1024 * 1024, backend);
     prefill_ctx.set_compute_policy(compute_policy);
     ggml_context* pctx = prefill_ctx.native_handle();
 

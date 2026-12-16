@@ -161,10 +161,10 @@ bool test_gpu_f16_compute_policy(ggml_backend_t cpu) {
 
     std::vector<float> in_data(32 * 24, 0.25f);
     auto run_conv = [&](const nn::ComputePolicy& policy, bool expect_f16_node, std::vector<float>& out) -> bool {
-        nn::Context ctx(8 * 1024 * 1024, true);
+        nn::Context ctx(8 * 1024 * 1024, gpu, true);
         ctx.set_compute_policy(policy);
         ggml_tensor* x = ctx.input<float>("x", {32, 24, 1}, nn::data::borrow(in_data));
-        ggml_tensor* y = model.conv(ctx, x, gpu);
+        ggml_tensor* y = model.conv(ctx, x);
         TEST_CHECK(y != nullptr && y->type == GGML_TYPE_F32);
         nn::Workspace ws(gpu);
         nn::Executor exec(gpu, &ws, policy);
@@ -404,10 +404,10 @@ bool test_forge_quantize_roundtrip(const fs::path& exe_dir, ggml_backend_t cpu) 
         TEST_CHECK(q_model.table.storage_type() == GGML_TYPE_F32);
 
         // Run forward pass on quantized Conv1d via nn::Executor (input [C_in, L_in, B]).
-        nn::Context run_ctx(16 * 1024 * 1024, true);
+        nn::Context run_ctx(16 * 1024 * 1024, cpu, true);
         std::vector<float> conv_in(256 * 6, 0.1f);
         ggml_tensor* cx = run_ctx.input<float>("cx", {256, 6, 1}, nn::data::borrow(conv_in));
-        ggml_tensor* cy = q_model.conv(run_ctx, cx, cpu);
+        ggml_tensor* cy = q_model.conv(run_ctx, cx);
         TEST_CHECK(cy != nullptr && cy->ne[0] == 64 && cy->ne[1] == 4);
 
         nn::Workspace ws(cpu);

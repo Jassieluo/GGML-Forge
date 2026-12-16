@@ -5,19 +5,14 @@
 
 namespace nn {
 
-ggml_tensor* Snake::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* Snake::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     return ggml_ops_snake(ctx, input, alpha, target);
 }
 
-ggml_tensor* PReLU::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* PReLU::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    (void)selected_backend;
     ggml_tensor* parameter = weight.local_tensor();
     if (!parameter) return ggml_relu(ctx, input);
 
@@ -33,11 +28,9 @@ ggml_tensor* PReLU::forward(
     return ggml_add(ctx, positive, ggml_mul(ctx, slope, negative));
 }
 
-ggml_tensor* GLU::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* GLU::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     return ggml_ops_glu(ctx, input, target);
 }
 

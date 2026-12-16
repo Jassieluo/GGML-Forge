@@ -61,8 +61,7 @@ struct VoxCPM2SharedState {
     voxcpm2::AudioVAEV2 audio_vae;
     ggml_backend_t lm_backend = nullptr;
     ggml_backend_t vae_backend = nullptr;
-    std::unique_ptr<nn::Workspace> lm_workspace;
-    std::unique_ptr<nn::Workspace> vae_workspace;
+    nn::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
 
@@ -71,8 +70,7 @@ struct VoxCPM2SharedState {
     }
 
     ~VoxCPM2SharedState() {
-        lm_workspace.reset();
-        vae_workspace.reset();
+        workspaces.clear();
         if (vae_backend && vae_backend != lm_backend) {
             ggml_backend_free(vae_backend);
         }
@@ -136,7 +134,7 @@ public:
             rng_.seed(seed + static_cast<uint64_t>(attempt));
             if (request.progress) request.progress(0.05f);
             gen_res = shared_->lm.generate(
-                prompt, gen_params, shared_->lm_backend, rng_, shared_->lm_workspace.get(), nullptr);
+                prompt, gen_params, shared_->lm_backend, rng_, shared_->workspaces.get(shared_->lm_backend), nullptr);
             if (gen_res.latents.empty() || gen_res.out_frames <= 0) return {};
 
             if (retry_badcase && target_text_len > 0 &&
@@ -154,7 +152,7 @@ public:
             gen_res.out_frames,
             shared_->audio_vae.config.out_sample_rate,
             shared_->vae_backend,
-            shared_->vae_workspace.get());
+            shared_->workspaces.get(shared_->vae_backend));
 
         const size_t patch_samples = static_cast<size_t>(shared_->lm.config.patch_size) *
                                      static_cast<size_t>(shared_->audio_vae.config.decode_hop_length);
@@ -224,7 +222,7 @@ public:
             gen_params,
             shared_->lm_backend,
             rng_,
-            shared_->lm_workspace.get(),
+            shared_->workspaces.get(shared_->lm_backend),
             [&](const float* patch_data, int patch_idx, int) {
                 all_latents.insert(all_latents.end(), patch_data, patch_data + patch_elems);
                 const int total_frames = static_cast<int>(all_latents.size()) / D;
@@ -237,7 +235,7 @@ public:
                     slice_frames,
                     out_sr,
                     shared_->vae_backend,
-                    shared_->vae_workspace.get(),
+                    shared_->workspaces.get(shared_->vae_backend),
                     slice_frames + 1,
                     0);
                 const size_t skip = static_cast<size_t>(ctx_frames) * hop;
@@ -292,7 +290,7 @@ private:
         int n_frames = 0;
         out_feat = shared_->audio_vae.encode(
             padded.data(), padded.size(), n_frames, static_cast<int>(patch_len),
-            shared_->vae_backend, shared_->vae_workspace.get());
+            shared_->vae_backend, shared_->workspaces.get(shared_->vae_backend));
         out_patches = n_frames / P;
         return !out_feat.empty() && out_patches > 0;
     }
@@ -581,9 +579,6 @@ std::shared_ptr<ITTSModel> load_model(
     if (!shared->audio_vae.load(vae_path, shared->vae_backend)) {
         return nullptr;
     }
-
-    shared->lm_workspace = std::make_unique<nn::Workspace>(shared->lm_backend);
-    shared->vae_workspace = std::make_unique<nn::Workspace>(shared->vae_backend);
 
     shared->caps.streaming = true;
     shared->caps.voice_cloning = true;

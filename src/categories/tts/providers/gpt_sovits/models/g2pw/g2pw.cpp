@@ -191,7 +191,7 @@ std::pair<struct ggml_tensor*, struct ggml_tensor*> G2pWModel::forward_queries(
         x = ggml_cont(ctx, ggml_cast(ctx, x, GGML_TYPE_F32));
     }
     x = embeddings_ln(context, x);
-    struct ggml_tensor* seq_out = encoder(context, x, nullptr, backend);
+    struct ggml_tensor* seq_out = encoder(context, x, nullptr);
     struct ggml_tensor* h = ggml_get_rows(ctx, seq_out, query_positions);
     struct ggml_tensor* pos_logits = pos_classifier(context, h);
     struct ggml_tensor* phoneme_logits = classifier(context, h);
@@ -226,7 +226,7 @@ std::vector<std::string> G2pWRunner::predict(
     }
     std::vector<int32_t> token_type_ids(seq_len, 0);
 
-    nn::Context execution_context(64 * 1024 * 1024, true);
+    nn::Context execution_context(64 * 1024 * 1024, backend_, true);
     struct ggml_tensor* input_ids_t = execution_context.input<int32_t>(
         "g2pw.input_ids", {seq_len}, nn::data::borrow(input_ids));
     struct ggml_tensor* position_ids_t = execution_context.input<int32_t>(

@@ -1,10 +1,15 @@
 add_executable(test_nn_context test_nn_context.cpp)
+add_executable(test_nn_execution test_nn_execution.cpp)
 add_executable(test_nn_loading test_nn_loading.cpp)
 add_executable(test_nn_kv_cache test_nn_kv_cache.cpp)
 add_executable(test_nn_mha test_nn_mha.cpp)
 add_executable(test_quantize_and_workspace test_quantize_and_workspace.cpp)
 
 target_include_directories(test_nn_context PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/ggml/include
+)
+target_include_directories(test_nn_execution PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/ggml/include
 )
@@ -21,6 +26,15 @@ target_include_directories(test_nn_mha PRIVATE
     ${CMAKE_SOURCE_DIR}/ggml/include
 )
 target_link_libraries(test_nn_context PRIVATE ggml_nn_ext ggml_ops_ext ggml_ops_ext_cpu ggml)
+target_link_libraries(test_nn_execution PRIVATE ggml_nn_ext ggml_ops_ext ggml_ops_ext_cpu ggml)
+if (GGML_CUDA)
+    target_link_libraries(test_nn_execution PRIVATE ggml_ops_ext_cuda)
+    target_compile_definitions(test_nn_execution PRIVATE NN_EXEC_TEST_CUDA=1)
+endif()
+if (GGML_SYCL)
+    target_link_libraries(test_nn_execution PRIVATE ggml_ops_ext_sycl)
+    target_compile_definitions(test_nn_execution PRIVATE NN_EXEC_TEST_SYCL=1)
+endif()
 target_link_libraries(test_nn_loading PRIVATE ggml_nn_ext ggml)
 target_link_libraries(test_nn_kv_cache PRIVATE ggml_nn_ext ggml_ops_ext ggml_ops_ext_cpu ggml)
 target_link_libraries(test_nn_mha PRIVATE ggml_nn_ext ggml_ops_ext ggml_ops_ext_cpu ggml)
@@ -40,11 +54,12 @@ endif()
 add_dependencies(test_quantize_and_workspace forge-quantize)
 
 add_test(NAME nn.context COMMAND test_nn_context)
+add_test(NAME nn.execution COMMAND test_nn_execution)
 add_test(NAME nn.loading COMMAND test_nn_loading)
 add_test(NAME nn.kv_cache COMMAND test_nn_kv_cache)
 add_test(NAME nn.mha COMMAND test_nn_mha)
 add_test(NAME nn.quantize_workspace COMMAND test_quantize_and_workspace)
-set_tests_properties(nn.context nn.loading nn.kv_cache nn.mha nn.quantize_workspace PROPERTIES LABELS "nn;unit")
+set_tests_properties(nn.context nn.execution nn.loading nn.kv_cache nn.mha nn.quantize_workspace PROPERTIES LABELS "nn;unit")
 
 if (INFERENCE_BUILD_TTS)
     add_executable(test_t2s_sampling test_t2s_sampling.cpp)
@@ -135,6 +150,7 @@ endif()
 
 if (MSVC)
     target_compile_options(test_nn_context PRIVATE /EHsc /utf-8)
+    target_compile_options(test_nn_execution PRIVATE /EHsc /utf-8)
     target_compile_options(test_nn_loading PRIVATE /EHsc /utf-8)
     target_compile_options(test_nn_kv_cache PRIVATE /EHsc /utf-8)
     target_compile_options(test_nn_mha PRIVATE /EHsc /utf-8)
@@ -149,6 +165,7 @@ if (MSVC)
     endif()
 else()
     target_compile_options(test_nn_context PRIVATE -Wall -Wextra)
+    target_compile_options(test_nn_execution PRIVATE -Wall -Wextra)
     target_compile_options(test_nn_loading PRIVATE -Wall -Wextra)
     target_compile_options(test_nn_kv_cache PRIVATE -Wall -Wextra)
     target_compile_options(test_nn_mha PRIVATE -Wall -Wextra)

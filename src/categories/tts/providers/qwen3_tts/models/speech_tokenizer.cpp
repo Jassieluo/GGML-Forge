@@ -195,7 +195,7 @@ ggml_tensor* DecoderConvNeXtBlock::forward(
     ggml_context* ctx = context.native_handle();
     ggml_tensor* h = dwconv.forward(context, input, selected_backend); // [L, 1024]
     h = ggml_cont(ctx, ggml_transpose(ctx, h));                        // [1024, L]
-    h = norm.forward(context, h, selected_backend);
+    h = norm.forward(context, h);
     h = pwconv1.forward(context, h);                                   // [4096, L]
     h = ggml_gelu_erf(ctx, h);
     h = pwconv2.forward(context, h);                                   // [1024, L]
@@ -327,12 +327,12 @@ ggml_tensor* MimiTransformerLayer::forward(
     ggml_backend_t selected_backend
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* h = input_layernorm.forward(context, x, selected_backend);
+    ggml_tensor* h = input_layernorm.forward(context, x);
     h = self_attn.forward_full(context, h, pos_tensor, mask, selected_backend);
     h = self_attn_layer_scale.forward(context, h);
     x = ggml_add(ctx, x, h);
 
-    h = post_attention_layernorm.forward(context, x, selected_backend);
+    h = post_attention_layernorm.forward(context, x);
     h = mlp.forward(context, h);
     h = mlp_layer_scale.forward(context, h);
     return ggml_add(ctx, x, h);
@@ -523,7 +523,7 @@ std::vector<float> Qwen3TTSSpeechTokenizer12Hz::decode(
         const int chunk_start = start_index - context_size;
         const int chunk_frames = end_index - chunk_start;
 
-        nn::Context ctx(16 * 1024 * 1024);
+        nn::Context ctx(16 * 1024 * 1024, b);
         ctx.set_compute_policy(policy);
         std::vector<ggml_tensor*> q_tensors(static_cast<size_t>(G), nullptr);
         std::vector<int32_t> col(static_cast<size_t>(chunk_frames));
@@ -577,7 +577,7 @@ std::vector<int32_t> Qwen3TTSSpeechTokenizer12Hz::encode(
 
     nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context ctx(16 * 1024 * 1024);
+    nn::Context ctx(16 * 1024 * 1024, b);
     ctx.set_compute_policy(policy);
     ggml_context* gctx = ctx.native_handle();
 

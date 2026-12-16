@@ -22,8 +22,7 @@ public:
     ggml_tensor* forward(
         Context& context,
         ggml_tensor* input,
-        ggml_tensor* mask,
-        ggml_backend_t backend = nullptr,
+        ggml_tensor* mask = nullptr,
         ggml_tensor* position = nullptr);
 };
 
@@ -49,16 +48,14 @@ public:
         Context& context,
         ggml_tensor* input,
         KVCache& cache,
-        ggml_tensor* mask = nullptr,
-        ggml_backend_t backend = nullptr);
+        ggml_tensor* mask = nullptr);
 
     ggml_tensor* decode(
         Context& context,
         ggml_tensor* input,
         KVCache& cache,
         ggml_tensor* position,
-        ggml_tensor* valid_length,
-        ggml_backend_t backend = nullptr);
+        ggml_tensor* valid_length);
 
 private:
     PackedMode packed_mode_ = PackedMode::None;

@@ -160,7 +160,7 @@ bool ERes2NetV2Runner::encode(
 ) {
     if (!backend_ || frame_count <= 0 ||
         fbank.size() != static_cast<size_t>(frame_count) * 80) return false;
-    nn::Context context(16 * 1024 * 1024, true);
+    nn::Context context(16 * 1024 * 1024, backend_, true);
     context.set_compute_policy(nn::ComputePolicy::for_backend(backend_));
     ggml_tensor* input = context.input<float>(
         "speaker_encoder.fbank", {frame_count, 80, 1, 1}, nn::data::borrow(fbank));

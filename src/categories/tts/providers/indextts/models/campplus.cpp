@@ -110,7 +110,7 @@ std::vector<float> IndexCAMPPlusModel::encode(
     // Input [80, T] -> transpose to [T, 80] -> view [T, 80, 1, 1] for Conv2d
     nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context context(16 * 1024 * 1024);
+    nn::Context context(16 * 1024 * 1024, target);
     context.set_compute_policy(policy);
     ggml_context* ctx = context.native_handle();
 

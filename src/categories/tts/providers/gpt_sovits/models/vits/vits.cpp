@@ -343,7 +343,7 @@ VITSModel::EncodeResult VITSModel::encode_semantic_base(
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 2 interpolation done." << std::endl;
 
     // Step 3: SSL Projection - 768 -> 192 channels via enc_p.ssl_proj
-    struct ggml_tensor* y = semantic.ssl_projection.forward(context, interp, backend);
+    struct ggml_tensor* y = semantic.ssl_projection.forward(context, interp);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 3 SSL Projection done." << std::endl;
 
     // Step 4: Load speaker embedding (ge)

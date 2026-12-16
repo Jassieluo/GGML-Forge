@@ -141,8 +141,7 @@ struct FishSpeechSharedState {
     fish_speech::DACCodec dac;
     ggml_backend_t lm_backend = nullptr;
     ggml_backend_t dac_backend = nullptr;
-    std::unique_ptr<nn::Workspace> lm_workspace;
-    std::unique_ptr<nn::Workspace> dac_workspace;
+    nn::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
 
@@ -151,8 +150,7 @@ struct FishSpeechSharedState {
     }
 
     ~FishSpeechSharedState() {
-        lm_workspace.reset();
-        dac_workspace.reset();
+        workspaces.clear();
         if (dac_backend && dac_backend != lm_backend) {
             ggml_backend_free(dac_backend);
         }
@@ -226,7 +224,7 @@ public:
 
             const auto gen = shared_->lm.generate(
                 prompt_mat, prompt_len, batch_params, shared_->lm_backend, rng_,
-                shared_->lm_workspace.get(), nullptr);
+                shared_->workspaces.get(shared_->lm_backend), nullptr);
             if (gen.generated_frames <= 0 || gen.codes.empty()) return {};
 
             all_codes.insert(all_codes.end(), gen.codes.begin(), gen.codes.end());
@@ -235,7 +233,7 @@ public:
 
         if (request.progress) request.progress(0.85f);
         std::vector<float> wav = shared_->dac.decode(
-            all_codes.data(), total_frames, shared_->dac_backend, shared_->dac_workspace.get());
+            all_codes.data(), total_frames, shared_->dac_backend, shared_->workspaces.get(shared_->dac_backend));
         (void)C;
         if (request.progress) request.progress(1.0f);
         return wav;
@@ -287,7 +285,7 @@ public:
                     batch_codes.data() + static_cast<size_t>(start_frame) * C,
                     slice_frames,
                     shared_->dac_backend,
-                    shared_->dac_workspace.get(),
+                    shared_->workspaces.get(shared_->dac_backend),
                     slice_frames + 1,
                     0);
                 const size_t skip = static_cast<size_t>(ctx_frames) * flen;
@@ -303,7 +301,7 @@ public:
                 params,
                 shared_->lm_backend,
                 rng_,
-                shared_->lm_workspace.get(),
+                shared_->workspaces.get(shared_->lm_backend),
                 [&](const int32_t* frame_codes, int num_codebooks, int frame_idx) {
                     batch_codes.insert(batch_codes.end(), frame_codes, frame_codes + num_codebooks);
                     if ((frame_idx + 1) % stream_step == 0) {
@@ -361,7 +359,7 @@ private:
 
         ref_codes_ = shared_->dac.encode(
             ref_audio_44k_.data(), ref_audio_44k_.size(), ref_frames_,
-            shared_->dac_backend, shared_->dac_workspace.get());
+            shared_->dac_backend, shared_->workspaces.get(shared_->dac_backend));
         if (ref_codes_.empty() || ref_frames_ <= 0) return false;
         ref_prepared_ = true;
 
@@ -515,9 +513,6 @@ std::shared_ptr<ITTSModel> load_model(
     if (!shared->dac.load(dac_path, shared->dac_backend)) {
         return nullptr;
     }
-
-    shared->lm_workspace = std::make_unique<nn::Workspace>(shared->lm_backend);
-    shared->dac_workspace = std::make_unique<nn::Workspace>(shared->dac_backend);
 
     shared->caps.streaming = true;
     shared->caps.voice_cloning = true;

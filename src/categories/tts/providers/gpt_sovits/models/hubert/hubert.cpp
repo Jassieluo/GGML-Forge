@@ -50,11 +50,11 @@ bool HubertModel::load(const std::string& path, ggml_backend_t backend) {
 struct ggml_tensor* HubertFeatureExtractor::forward(nn::Context& context, struct ggml_tensor* x, ggml_backend_t backend) {
     struct ggml_context* ctx = context.native_handle();
     // Layer 0: Conv1D (kernel=10, stride=5, no-padding)
-    x = layers[0].forward(context, x, backend);
+    x = layers[0].forward(context, x);
     
     // Layer 0 GroupNorm (groups=512, channels=512) -> represented as nn::InstanceNorm
     x = ggml_cont(ctx, ggml_transpose(ctx, x));
-    x = first_norm.forward(context, x, backend);
+    x = first_norm.forward(context, x);
     x = ggml_gelu_erf(ctx, x);
     
     // Transpose back to [512, seq_len_0] for subsequent nn::Conv1d layers
@@ -62,14 +62,15 @@ struct ggml_tensor* HubertFeatureExtractor::forward(nn::Context& context, struct
     
     // Layer 1 to 6: Conv1D + GELU
     for (int i = 1; i < 7; ++i) {
-        x = layers[i].forward(context, x, backend);
+        x = layers[i].forward(context, x);
         x = ggml_gelu_erf(ctx, x);
     }
     return x;
 }
 
 struct ggml_tensor* HubertFeatureProjection::forward(nn::Context& context, struct ggml_tensor* x, ggml_backend_t backend) {
-    struct ggml_tensor* x_proj = norm(context, x, backend);
+    (void)backend;
+    struct ggml_tensor* x_proj = norm(context, x);
     x_proj = projection(context, x_proj);
     return x_proj;
 }
@@ -108,8 +109,8 @@ struct ggml_tensor* HubertModel::forward(
     struct ggml_tensor* position = position_encoder.forward(context, projected, backend);
     if (!position) return nullptr;
     struct ggml_tensor* hidden = ggml_cont(ctx, ggml_add(ctx, projected, position));
-    hidden = encoder_ln(context, hidden, backend);
-    return encoder(context, hidden, nullptr, backend);
+    hidden = encoder_ln(context, hidden);
+    return encoder(context, hidden, nullptr);
 }
 
 struct ggml_tensor* HubertRunner::forward(struct ggml_context* ctx_graph, const float* audio_data, int audio_len) {
@@ -118,7 +119,7 @@ struct ggml_tensor* HubertRunner::forward(struct ggml_context* ctx_graph, const 
         return output_context.empty<float>("hubert.output", {768, 0});
     }
 
-    nn::Context execution_context(24 * 1024 * 1024, true);
+    nn::Context execution_context(24 * 1024 * 1024, backend_, true);
     execution_context.set_compute_policy(nn::ComputePolicy::for_backend(backend_));
 
     struct ggml_tensor* input_audio_tensor = execution_context.input<float>(

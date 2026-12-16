@@ -27,11 +27,9 @@ static bool should_use_f16_gpu_conv(
     return device && ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
-ggml_tensor* Conv1d::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* Conv1d::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     const bool use_f16 = should_use_f16_gpu_conv(context, target, input);
     ggml_tensor* conv_input = use_f16 ? ggml_cast(ctx, input, GGML_TYPE_F16) : input;
     ggml_tensor* out = functional::conv1d(
@@ -42,11 +40,9 @@ ggml_tensor* Conv1d::forward(
         : out;
 }
 
-ggml_tensor* ConvTranspose1d::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* ConvTranspose1d::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     const bool use_f16 = should_use_f16_gpu_conv(context, target, input);
     ggml_tensor* conv_input = use_f16 ? ggml_cast(ctx, input, GGML_TYPE_F16) : input;
     ggml_tensor* out = functional::conv_transpose1d(
@@ -56,11 +52,9 @@ ggml_tensor* ConvTranspose1d::forward(
         : out;
 }
 
-ggml_tensor* Conv2d::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* Conv2d::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     const Shape& shape = weight.logical_shape();
     check_weight_rank(shape, 4, "Conv2d");
     const bool use_f16 = should_use_f16_gpu_conv(context, target, input);
@@ -74,11 +68,9 @@ ggml_tensor* Conv2d::forward(
         : out;
 }
 
-ggml_tensor* ConvTranspose2d::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* ConvTranspose2d::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_backend_t target = resolve_backend(context);
     const Shape& shape = weight.logical_shape();
     check_weight_rank(shape, 4, "ConvTranspose2d");
     ggml_ops_ext::ops_conv_nd_config config;
@@ -129,9 +121,7 @@ static ggml_ops_ext::ops_conv_nd_config make_conv3d_config(
     return config;
 }
 
-ggml_tensor* Conv3d::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* Conv3d::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
     const Shape& shape = weight.logical_shape();
     check_weight_rank(shape, 5, "Conv3d");
@@ -140,13 +130,10 @@ ggml_tensor* Conv3d::forward(
         config.weight_layout = ggml_ops_ext::ops_weight_layout::flattened_rows;
     }
     return functional::conv3d(
-        ctx, input, weight.tensor(), config, bias.local_tensor(),
-        selected_backend ? selected_backend : backend);
+        ctx, input, weight.tensor(), config, bias.local_tensor(), resolve_backend(context));
 }
 
-ggml_tensor* ConvTranspose3d::forward(
-    Context& context, ggml_tensor* input, ggml_backend_t selected_backend
-) {
+ggml_tensor* ConvTranspose3d::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
     const Shape& shape = weight.logical_shape();
     check_weight_rank(shape, 5, "ConvTranspose3d");
@@ -155,8 +142,7 @@ ggml_tensor* ConvTranspose3d::forward(
         config.weight_layout = ggml_ops_ext::ops_weight_layout::flattened_rows;
     }
     return functional::conv_transpose3d(
-        ctx, input, weight.tensor(), config, bias.local_tensor(),
-        selected_backend ? selected_backend : backend);
+        ctx, input, weight.tensor(), config, bias.local_tensor(), resolve_backend(context));
 }
 
 } // namespace nn

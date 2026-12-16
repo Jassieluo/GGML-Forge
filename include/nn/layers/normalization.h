@@ -19,13 +19,12 @@ public:
         if (beta_value) beta.bind(beta_value);
     }
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input, ggml_backend_t backend = nullptr);
+    ggml_tensor* forward(Context& context, ggml_tensor* input);
 
     // LayerNorm(input + residual) as one node where the backend supports the
     // fused kernel; composes add + layer_norm otherwise. Same semantics.
     ggml_tensor* forward_residual(
-        Context& context, ggml_tensor* input, ggml_tensor* residual,
-        ggml_backend_t backend = nullptr);
+        Context& context, ggml_tensor* input, ggml_tensor* residual);
 };
 
 class InstanceNorm : public Module<InstanceNorm> {
@@ -43,7 +42,7 @@ public:
         if (beta_value) beta.bind(beta_value);
     }
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input, ggml_backend_t backend = nullptr);
+    ggml_tensor* forward(Context& context, ggml_tensor* input);
 };
 
 class AdaLN : public Module<AdaLN> {
@@ -54,8 +53,7 @@ public:
     explicit AdaLN(float epsilon) : eps(epsilon) {}
 
     ggml_tensor* forward(
-        Context& context, ggml_tensor* input, ggml_tensor* scale, ggml_tensor* shift,
-        ggml_backend_t backend = nullptr);
+        Context& context, ggml_tensor* input, ggml_tensor* scale, ggml_tensor* shift);
 };
 
 class AdaLayerNormZero : public Module<AdaLayerNormZero> {
@@ -79,8 +77,7 @@ public:
     };
 
     Output forward(
-        Context& context, ggml_tensor* input, ggml_tensor* embedding,
-        ggml_backend_t backend = nullptr);
+        Context& context, ggml_tensor* input, ggml_tensor* embedding);
 };
 
 } // namespace nn

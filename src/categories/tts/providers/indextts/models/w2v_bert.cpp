@@ -155,7 +155,7 @@ std::vector<float> IndexW2VBertModel::encode(
 
     nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context context(32 * 1024 * 1024);
+    nn::Context context(32 * 1024 * 1024, target);
     context.set_compute_policy(policy);
     ggml_context* ctx = context.native_handle();
 

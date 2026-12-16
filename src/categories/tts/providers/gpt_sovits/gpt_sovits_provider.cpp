@@ -920,7 +920,7 @@ static void gpt_sovits_get_or_create_prompt_cache(
             std::vector<float> ref_enc_input = dsp::compute_stft_spectrogram(
                 ref_audio_model.data(), ref_audio_model.size(), n_ref_enc, n_frames);
             if (n_frames > 0) {
-                nn::Context ge_context(16 * 1024 * 1024, true);
+                nn::Context ge_context(16 * 1024 * 1024, impl->vits_target_backend, true);
                 ge_context.set_compute_policy(nn::ComputePolicy::for_backend(impl->vits_target_backend));
                 struct ggml_tensor* mel_spec_tensor = ge_context.input<float>(
                     "vits.reference_spectrogram", {n_ref_enc, n_frames}, nn::data::borrow(ref_enc_input));
@@ -1013,7 +1013,7 @@ static void gpt_sovits_get_or_create_prompt_cache(
                         std::min(cache.speaker_embedding.size(), prompt_ge.size()), prompt_ge.data());
             
             // 5.2 Build graph
-            nn::Context prompt_vits_context(24 * 1024 * 1024);
+            nn::Context prompt_vits_context(24 * 1024 * 1024, impl->vits_target_backend);
             prompt_vits_context.set_compute_policy(
                 nn::ComputePolicy::for_backend(impl->vits_target_backend));
             struct ggml_context* ctx_prompt_vits = prompt_vits_context.native_handle();
@@ -1411,7 +1411,7 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
         }
         out_samples = static_cast<int>(impl->last_synthesized_audio.size());
     } else {
-        nn::Context vits_context(uses_cfm ? 256 * 1024 * 1024 : 32 * 1024 * 1024);
+        nn::Context vits_context(uses_cfm ? 256 * 1024 * 1024 : 32 * 1024 * 1024, impl->vits_target_backend);
         vits_context.set_compute_policy(nn::ComputePolicy::for_backend(impl->vits_target_backend));
         struct ggml_context* ctx_vits = vits_context.native_handle();
 

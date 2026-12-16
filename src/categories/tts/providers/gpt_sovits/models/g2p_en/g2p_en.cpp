@@ -188,7 +188,7 @@ std::vector<std::string> G2pEnRunner::predict(const std::string& word) {
     const int hidden_dim = model_.hidden_dim;
     std::vector<float> h0_buf(static_cast<size_t>(hidden_dim), 0.0f);
 
-    nn::Context enc_context(32 * 1024 * 1024, true);
+    nn::Context enc_context(32 * 1024 * 1024, backend_, true);
     struct ggml_tensor* ids_tensor = enc_context.input<int32_t>(
         "g2p_en.enc_ids", {static_cast<int64_t>(input_ids.size())}, nn::data::borrow(input_ids));
     struct ggml_tensor* h0_tensor = enc_context.input<float>(

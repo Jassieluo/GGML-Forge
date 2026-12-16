@@ -363,7 +363,7 @@ std::vector<int32_t> T2SModel::forward(
     const nn::ComputePolicy compute_policy = nn::ComputePolicy::for_backend(backend);
 
     // Context size 4MB, allocated once and reset per step to stabilize graph keys
-    nn::Context step_context(4 * 1024 * 1024);
+    nn::Context step_context(4 * 1024 * 1024, backend);
     step_context.set_compute_policy(compute_policy);
 
     std::vector<float> temp_bert;
@@ -449,7 +449,7 @@ std::vector<int32_t> T2SModel::forward(
     }
 
     if (total_decoded < max_len && text_len + static_cast<int>(current_audio_ids.size()) < max_total_tokens) {
-        nn::Context decode_context(4 * 1024 * 1024);
+        nn::Context decode_context(4 * 1024 * 1024, backend);
         decode_context.set_compute_policy(compute_policy);
         ggml_context* ctx_decode = decode_context.native_handle();
         ggml_tensor* ctrl = decode_scratch->decode_ctrl;
@@ -462,7 +462,7 @@ std::vector<int32_t> T2SModel::forward(
         ggml_tensor* x = audio_embeddings(decode_context, token_view);
         x = ggml_add(ctx_decode, x, position_embedding);
         x = decoder.decode(
-            decode_context, x, attention_cache, position_tensor, length_tensor, backend);
+            decode_context, x, attention_cache, position_tensor, length_tensor);
         ggml_tensor* logits = predict(decode_context, x);
         ggml_cgraph* decode_graph = decode_context.build(logits);
         ggml_ops_ext::assign_graph_uid(decode_graph);
@@ -592,7 +592,7 @@ struct ggml_tensor* T2SModel::prefill(
     int q_len = total_len;
  
     // Execute decoder stack
-    x = decoder.prefill(step_context, x, attention_cache, mask, backend);
+    x = decoder.prefill(step_context, x, attention_cache, mask);
 
     // Predict logits
     struct ggml_tensor* last_token_rep = ggml_view_2d(ctx_step, x, hidden_dim, 1, x->nb[1], (q_len - 1) * x->nb[1]);

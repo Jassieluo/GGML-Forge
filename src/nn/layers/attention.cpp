@@ -2,7 +2,7 @@
 
 #include "nn/functional/attention.h"
 #include "nn/functional/linear.h"
-#include "nn/runtime/kv_cache.h"
+#include "nn/execution/kv_cache.h"
 #include "ops/ops.h"
 
 #include <cstring>
@@ -14,11 +14,10 @@ struct ggml_tensor* MultiHeadAttention::forward(
     Context& context,
     struct ggml_tensor* x,
     struct ggml_tensor* mask,
-    ggml_backend_t backend,
     struct ggml_tensor* pos_tensor
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t b = backend ? backend : this->backend;
+    ggml_backend_t b = resolve_backend(context);
     struct ggml_tensor* q = q_proj.forward(context, x);
     struct ggml_tensor* k = k_proj.forward(context, x);
     struct ggml_tensor* v = v_proj.forward(context, x);
@@ -186,11 +185,10 @@ struct ggml_tensor* KVHeadAttention::decode(
     struct ggml_tensor* x,
     KVCache& cache,
     struct ggml_tensor* position,
-    struct ggml_tensor* valid_length,
-    ggml_backend_t backend
+    struct ggml_tensor* valid_length
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t b = backend ? backend : this->backend;
+    ggml_backend_t b = resolve_backend(context);
     const int64_t seq_q = x->ne[1];
     const int64_t dim = static_cast<int64_t>(n_heads) * head_dim;
 
@@ -231,7 +229,7 @@ struct ggml_tensor* KVHeadAttention::decode(
     if (Q->type != GGML_TYPE_F32) Q = ggml_cont(ctx, ggml_cast(ctx, Q, GGML_TYPE_F32));
     ggml_tensor* attended = cache.decode_attention(
         context, layer_idx, Q, K, V, position, valid_length,
-        1.0f / std::sqrt(static_cast<float>(head_dim)), b);
+        1.0f / std::sqrt(static_cast<float>(head_dim)));
     if (seq_q == 1 && attended->ne[1] == 1 && ggml_is_contiguous(attended)) {
         attended = ggml_reshape_2d(ctx, attended, dim, 1);
     } else {
@@ -245,11 +243,9 @@ struct ggml_tensor* KVHeadAttention::prefill(
     Context& context,
     struct ggml_tensor* x,
     KVCache& cache,
-    struct ggml_tensor* mask,
-    ggml_backend_t backend
+    struct ggml_tensor* mask
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t b = backend ? backend : this->backend;
     const int q_len = static_cast<int>(x->ne[1]);
     struct ggml_tensor* Q = q_proj.forward(context, x);
     struct ggml_tensor* K = k_proj.forward(context, x);
@@ -270,7 +266,7 @@ struct ggml_tensor* KVHeadAttention::prefill(
     }
     struct ggml_tensor* kqv = cache.prefill_attention(
         context, layer_idx, Q_cont, K_perm, V_perm,
-        1.0f / std::sqrt((float)head_dim), b, mask);
+        1.0f / std::sqrt((float)head_dim), mask);
     kqv = ggml_permute(ctx, kqv, 0, 2, 1, 3);
     kqv = ggml_cont(ctx, kqv);
     kqv = ggml_reshape_2d(ctx, kqv, n_heads * head_dim, q_len);

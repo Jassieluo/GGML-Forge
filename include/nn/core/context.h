@@ -80,8 +80,9 @@ Copied<T> copy(const std::vector<T, Allocator>& data) {
 class Context {
 public:
     explicit Context(size_t memory_size, bool no_alloc = true);
+    Context(size_t memory_size, ggml_backend_t backend, bool no_alloc = true);
     Context(void* memory_buffer, size_t memory_size, bool no_alloc = true);
-    static Context borrow(ggml_context* context);
+    static Context borrow(ggml_context* context, ggml_backend_t backend = nullptr);
     ~Context();
 
     Context(const Context&) = delete;
@@ -91,6 +92,8 @@ public:
 
     ggml_context* native_handle() noexcept { return context_; }
     const ggml_context* native_handle() const noexcept { return context_; }
+    ggml_backend_t backend() const noexcept { return backend_; }
+    void set_backend(ggml_backend_t backend) noexcept { backend_ = backend; }
     const ComputePolicy& compute_policy() const noexcept { return compute_policy_; }
     void set_compute_policy(const ComputePolicy& policy) noexcept { compute_policy_ = policy; }
 
@@ -245,6 +248,7 @@ private:
 
     ggml_context* context_ = nullptr;
     bool owns_context_ = true;
+    ggml_backend_t backend_ = nullptr;
     ComputePolicy compute_policy_{};
     std::unordered_set<ggml_tensor*> tensors_;
     std::unordered_map<ggml_tensor*, Binding> bindings_;

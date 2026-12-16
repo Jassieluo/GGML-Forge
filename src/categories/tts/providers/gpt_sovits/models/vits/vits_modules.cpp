@@ -26,7 +26,7 @@ ggml_tensor* VITSModel::compute_speaker_embedding(
         }
 
         ge = ggml_add(ctx, ge, sv_proj);
-        ge = speaker->activation.forward(context, ge, backend);
+        ge = speaker->activation.forward(context, ge);
     }
     return ge;
 }
@@ -45,7 +45,7 @@ ggml_tensor* WN::forward(
     output = ggml_fill(ctx, output, 0.0f);
 
     for (int i = 0; i < n_layers; ++i) {
-        ggml_tensor* x_in = in_layers[i].forward(context, x, selected_backend);
+        ggml_tensor* x_in = in_layers[i].forward(context, x);
         if (g) {
             const int cond_offset = i * 2 * hidden_channels;
             ggml_tensor* g_l = ggml_view_2d(
@@ -57,7 +57,7 @@ ggml_tensor* WN::forward(
         ggml_tensor* acts = nn::F::gated_tanh_sigmoid(
             ctx, x_in, hidden_channels, selected_backend);
         ggml_tensor* res_skip = res_skip_layers[i].forward(
-            context, acts, selected_backend);
+            context, acts);
 
         if (i < n_layers - 1) {
             const size_t stride = res_skip->ne[0] * sizeof(float);
@@ -93,16 +93,16 @@ ggml_tensor* ResidualCouplingLayer::forward(
     ggml_tensor* x1 = ggml_view_2d(
         ctx, x, half_channels, x->ne[1], stride, half_channels * sizeof(float));
 
-    ggml_tensor* h = pre.forward(context, x0, selected_backend);
+    ggml_tensor* h = pre.forward(context, x0);
     if (x_mask) h = ggml_mul(ctx, h, ggml_repeat(ctx, x_mask, h));
 
     ggml_tensor* projected_condition = nullptr;
     if (wn.cond_layer.weight.is_bound() && g) {
-        projected_condition = wn.cond_layer.forward(context, g, selected_backend);
+        projected_condition = wn.cond_layer.forward(context, g);
     }
     h = wn.forward(context, h, x_mask, projected_condition, selected_backend);
 
-    ggml_tensor* mean = post.forward(context, h, selected_backend);
+    ggml_tensor* mean = post.forward(context, h);
     if (x_mask) mean = ggml_mul(ctx, mean, ggml_repeat(ctx, x_mask, mean));
     ggml_tensor* new_x1 = ggml_sub(ctx, ggml_cont(ctx, x1), mean);
     return ggml_cont(ctx, ggml_concat(ctx, x0, new_x1, 0));
@@ -115,13 +115,13 @@ ggml_tensor* WNEncoder::forward(
     ggml_backend_t backend
 ) {
     ggml_backend_t selected_backend = backend ? backend : this->backend;
-    ggml_tensor* h = pre.forward(context, x, selected_backend);
+    ggml_tensor* h = pre.forward(context, x);
     ggml_tensor* projected_condition = g
-        ? wn.cond_layer.forward(context, g, selected_backend)
+        ? wn.cond_layer.forward(context, g)
         : nullptr;
     ggml_tensor* encoded = wn.forward(
         context, h, nullptr, projected_condition, selected_backend);
-    return proj.forward(context, encoded, selected_backend);
+    return proj.forward(context, encoded);
 }
 
 } // namespace gpt_sovits

@@ -265,7 +265,7 @@ ggml_tensor* DACConvNeXtBlock::forward(
     ggml_context* ctx = context.native_handle();
     ggml_tensor* h = dwconv->forward(context, input_lcn, target); // [L, C]
     h = ggml_cont(ctx, ggml_transpose(ctx, h));                  // [C, L]
-    h = norm->forward(context, h, target);
+    h = norm->forward(context, h);
     h = ggml_gelu(ctx, pwconv1->forward(context, h));
     h = pwconv2->forward(context, h);
     if (gamma && gamma->is_bound()) {
@@ -543,7 +543,7 @@ std::vector<int32_t> DACCodec::encode(
 
         nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
         policy.activation_type = GGML_TYPE_F32;
-        nn::Context ctx(32 * 1024 * 1024);
+        nn::Context ctx(32 * 1024 * 1024, b);
         ctx.set_compute_policy(policy);
         ggml_context* gctx = ctx.native_handle();
 
@@ -628,7 +628,7 @@ std::vector<float> DACCodec::decode(
             const int chunk_start = start - ctx_frames;
             const int total_frames = end - chunk_start;
 
-            nn::Context ctx(32 * 1024 * 1024);
+            nn::Context ctx(32 * 1024 * 1024, b);
             ctx.set_compute_policy(policy);
             ggml_context* gctx = ctx.native_handle();
 

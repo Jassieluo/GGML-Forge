@@ -136,7 +136,7 @@ Conv::Conv(int, int, int kernel, int stride)
 
 ggml_tensor* Conv::forward(nn::Context& context, ggml_tensor* input,
                            ggml_backend_t backend) {
-    return ggml_silu(context.native_handle(), conv_.forward(context, input, backend));
+    return ggml_silu(context.native_handle(), conv_.forward(context, input));
 }
 
 Bottleneck::Bottleneck(int channels, bool shortcut)
@@ -219,7 +219,7 @@ Proto::Proto(const Config& config)
 ggml_tensor* Proto::forward(nn::Context& context, ggml_tensor* input,
                             ggml_backend_t backend) {
     input = cv1_.forward(context, input, backend);
-    input = upsample_.forward(context, input, backend);
+    input = upsample_.forward(context, input);
     input = cv2_.forward(context, input, backend);
     return cv3_.forward(context, input, backend);
 }
@@ -227,8 +227,7 @@ ggml_tensor* Proto::forward(nn::Context& context, ggml_tensor* input,
 ggml_tensor* HeadBranch::forward(nn::Context& context, ggml_tensor* input,
                                  ggml_backend_t backend) {
     return output_.forward(
-        context, second_.forward(context, first_.forward(context, input, backend), backend),
-        backend);
+        context, second_.forward(context, first_.forward(context, input, backend), backend));
 }
 
 Detect::Detect(const Config& config)

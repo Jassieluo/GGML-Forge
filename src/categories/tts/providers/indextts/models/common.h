@@ -204,7 +204,7 @@ struct IndexConvNeXtBlock : public nn::Module<IndexConvNeXtBlock> {
         ggml_tensor* x_td = ggml_cont(ctx, ggml_transpose(ctx, x_dt));
         ggml_tensor* h_td = conv1d_lcn_forward(context, dwconv, x_td, backend);
         ggml_tensor* h_dt = ggml_cont(ctx, ggml_transpose(ctx, h_td));
-        h_dt = norm.forward(context, h_dt, backend);
+        h_dt = norm.forward(context, h_dt);
         h_dt = indextts_linear_forward(context, pwconv1, h_dt);
         h_dt = ggml_gelu_erf(ctx, h_dt);
         h_dt = indextts_linear_forward(context, pwconv2, h_dt);

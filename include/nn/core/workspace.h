@@ -5,7 +5,9 @@
 #include "ggml-backend.h"
 
 #include <cstddef>
+#include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace nn {
@@ -110,6 +112,36 @@ public:
 private:
     ggml_backend_buffer_type_t buffer_type_ = nullptr;
     ggml_gallocr_t allocator_ = nullptr;
+};
+
+// Shared transient workspace pool keyed by backend buffer type so sequential
+// modules on the same device reuse one gallocr allocation instead of each
+// allocating separate scratch VRAM.
+class WorkspacePool {
+public:
+    WorkspacePool() = default;
+    WorkspacePool(const WorkspacePool&) = delete;
+    WorkspacePool& operator=(const WorkspacePool&) = delete;
+    WorkspacePool(WorkspacePool&&) noexcept = default;
+    WorkspacePool& operator=(WorkspacePool&&) noexcept = default;
+
+    Workspace* get(ggml_backend_t backend) {
+        if (!backend) return nullptr;
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+        if (!buft) return nullptr;
+        auto it = pools_.find(buft);
+        if (it == pools_.end()) {
+            auto ws = std::make_unique<Workspace>(buft);
+            it = pools_.emplace(buft, std::move(ws)).first;
+        }
+        return it->second.get();
+    }
+
+    void clear() noexcept { pools_.clear(); }
+    size_t size() const noexcept { return pools_.size(); }
+
+private:
+    std::unordered_map<ggml_backend_buffer_type_t, std::unique_ptr<Workspace>> pools_;
 };
 
 } // namespace nn

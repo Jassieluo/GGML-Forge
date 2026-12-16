@@ -330,7 +330,7 @@ bool Qwen3TTSSpeakerEncoder::extract_embedding(
     }
 
     ggml_backend_t target = selected_backend ? selected_backend : backend;
-    nn::Context ctx(8 * 1024 * 1024);
+    nn::Context ctx(8 * 1024 * 1024, target);
     ctx.set_compute_policy(nn::ComputePolicy::for_backend(target));
     ggml_tensor* mel_tensor = ctx.input<float>("mel", {n_frames, 128}, nn::data::borrow(mel));
     ggml_tensor* emb_tensor = forward(ctx, mel_tensor, target);

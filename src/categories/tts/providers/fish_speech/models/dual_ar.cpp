@@ -162,45 +162,18 @@ struct DualARModel::DecodeScratch {
     std::unique_ptr<nn::KVCache> slow_kv;
     std::unique_ptr<nn::KVCache> fast_kv;
 
-    ggml_context* dev_ctx = nullptr;
-    ggml_backend_buffer_t dev_buf = nullptr;
+    nn::StaticGraph slow_graph;
+    nn::StaticGraph fast_graph;
     ggml_tensor* slow_in = nullptr;   // F32 [dim, 1]
     ggml_tensor* slow_ctrl = nullptr; // I32 [2]: pos_id, valid_len
     ggml_tensor* fast_in = nullptr;   // F32 [fast_dim, 1]
     ggml_tensor* fast_ctrl = nullptr; // I32 [2]: pos_id, valid_len
 
-    ggml_context* host_ctx = nullptr;
-    ggml_backend_buffer_t host_buf = nullptr;
-    float* slow_in_host = nullptr;
-    int32_t* slow_ctrl_host = nullptr;
-    float* slow_packed_out_host = nullptr; // [dim + active_vocab]
-    float* fast_in_host = nullptr;
-    int32_t* fast_ctrl_host = nullptr;
-    float* fast_out_host = nullptr;        // [codebook_size]
-
-    std::vector<float> fallback_slow_out;
-    std::vector<float> fallback_fast_out;
-
-    struct GraphHolder {
-        std::unique_ptr<nn::Context> ctx;
-        ggml_cgraph* graph = nullptr;
-        ggml_tensor* out = nullptr;
-        std::unique_ptr<nn::Executor> executor;
-    };
-    GraphHolder slow_graph;
-    GraphHolder fast_graph;
-
     ~DecodeScratch() {
-        slow_graph.executor.reset();
-        slow_graph.ctx.reset();
-        fast_graph.executor.reset();
-        fast_graph.ctx.reset();
+        slow_graph.reset();
+        fast_graph.reset();
         slow_kv.reset();
         fast_kv.reset();
-        if (host_buf) ggml_backend_buffer_free(host_buf);
-        if (host_ctx) ggml_free(host_ctx);
-        if (dev_buf) ggml_backend_buffer_free(dev_buf);
-        if (dev_ctx) ggml_free(dev_ctx);
     }
 
     bool init(DualARModel& owner, ggml_backend_t b, int needed_cap) {
@@ -228,102 +201,59 @@ struct DualARModel::DecodeScratch {
             return false;
         }
 
-        ggml_init_params d_init{ggml_tensor_overhead() * 16, nullptr, true};
-        dev_ctx = ggml_init(d_init);
-        if (!dev_ctx) return false;
-        slow_in = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, dim, 1);
-        slow_ctrl = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 2);
-        fast_in = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, fast_dim, 1);
-        fast_ctrl = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 2);
-        dev_buf = ggml_backend_alloc_ctx_tensors(dev_ctx, b);
-        if (!dev_buf) return false;
-
-        ggml_backend_dev_t dev = ggml_backend_get_device(b);
-        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-        if (host_buft) {
-            ggml_init_params h_init{ggml_tensor_overhead() * 16, nullptr, true};
-            host_ctx = ggml_init(h_init);
-            if (host_ctx) {
-                ggml_tensor* h_si = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, dim);
-                ggml_tensor* h_sc = ggml_new_tensor_1d(host_ctx, GGML_TYPE_I32, 2);
-                ggml_tensor* h_so = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, fast_dim + active_vocab);
-                ggml_tensor* h_fi = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, fast_dim);
-                ggml_tensor* h_fc = ggml_new_tensor_1d(host_ctx, GGML_TYPE_I32, 2);
-                ggml_tensor* h_fo = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, codebook_size);
-                host_buf = ggml_backend_alloc_ctx_tensors_from_buft(host_ctx, host_buft);
-                if (host_buf) {
-                    slow_in_host = static_cast<float*>(h_si->data);
-                    slow_ctrl_host = static_cast<int32_t*>(h_sc->data);
-                    slow_packed_out_host = static_cast<float*>(h_so->data);
-                    fast_in_host = static_cast<float*>(h_fi->data);
-                    fast_ctrl_host = static_cast<int32_t*>(h_fc->data);
-                    fast_out_host = static_cast<float*>(h_fo->data);
-                } else {
-                    ggml_free(host_ctx);
-                    host_ctx = nullptr;
-                }
-            }
-        }
-        fallback_slow_out.resize(static_cast<size_t>(fast_dim + active_vocab));
-        fallback_fast_out.resize(static_cast<size_t>(codebook_size));
-
         return build_slow_graph(owner) && build_fast_graph(owner);
     }
 
     bool build_slow_graph(DualARModel& owner) {
         const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        slow_graph.ctx = std::make_unique<nn::Context>(32 * 1024 * 1024);
-        slow_graph.ctx->set_compute_policy(policy);
-        ggml_context* gctx = slow_graph.ctx->native_handle();
+        if (!slow_graph.init(backend, policy, 32 * 1024 * 1024)) return false;
+        slow_in = slow_graph.add_input<float>("ar.slow_in", {dim, 1});
+        slow_ctrl = slow_graph.add_input<int32_t>("ar.slow_ctrl", {2});
+        if (!slow_graph.allocate_inputs()) return false;
 
+        nn::Context& ctx = slow_graph.context();
+        ggml_context* gctx = ctx.native_handle();
         ggml_tensor* pos_view = ggml_view_1d(gctx, slow_ctrl, 1, 0);
         ggml_tensor* len_view = ggml_view_1d(gctx, slow_ctrl, 1, sizeof(int32_t));
 
         ggml_tensor* h = slow_in;
         for (size_t i = 0; i < owner.layers->size(); ++i) {
             h = (*owner.layers)[i].forward_decode(
-                *slow_graph.ctx, h, *slow_kv, static_cast<int>(i), pos_view, len_view, backend);
+                ctx, h, *slow_kv, static_cast<int>(i), pos_view, len_view, backend);
         }
-        ggml_tensor* slow_norm_out = owner.norm->forward(*slow_graph.ctx, h); // [dim, 1]
+        ggml_tensor* slow_norm_out = owner.norm->forward(ctx, h); // [dim, 1]
         ggml_tensor* active_logits = nn::functional::linear(
             gctx, slow_norm_out, owner.active_lm_head_, nullptr, backend, policy); // [active_vocab, 1]
 
         ggml_tensor* fast_hid = owner.config.norm_fastlayer_input ? slow_norm_out : h;
         if (owner.fast_project_in) {
-            fast_hid = owner.fast_project_in->forward(*slow_graph.ctx, fast_hid);
+            fast_hid = owner.fast_project_in->forward(ctx, fast_hid);
         }
 
-        slow_graph.out = ggml_concat(gctx, fast_hid, active_logits, 0); // [fast_dim + active_vocab, 1]
-        slow_graph.graph = slow_graph.ctx->build(slow_graph.out, 8192);
-        ggml_ops_ext::assign_graph_uid(slow_graph.graph);
-        slow_graph.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
-        slow_graph.executor->prepare(*slow_graph.ctx, slow_graph.graph);
-        slow_graph.ctx->materialize();
-        return true;
+        ggml_tensor* slow_out = ggml_concat(gctx, fast_hid, active_logits, 0); // [fast_dim + active_vocab, 1]
+        return slow_graph.compile(slow_out, 8192, nullptr, true);
     }
 
     bool build_fast_graph(DualARModel& owner) {
         const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        fast_graph.ctx = std::make_unique<nn::Context>(8 * 1024 * 1024);
-        fast_graph.ctx->set_compute_policy(policy);
-        ggml_context* gctx = fast_graph.ctx->native_handle();
+        if (!fast_graph.init(backend, policy, 8 * 1024 * 1024)) return false;
+        fast_in = fast_graph.add_input<float>("ar.fast_in", {fast_dim, 1});
+        fast_ctrl = fast_graph.add_input<int32_t>("ar.fast_ctrl", {2});
+        if (!fast_graph.allocate_inputs()) return false;
 
+        nn::Context& ctx = fast_graph.context();
+        ggml_context* gctx = ctx.native_handle();
         ggml_tensor* pos_view = ggml_view_1d(gctx, fast_ctrl, 1, 0);
         ggml_tensor* len_view = ggml_view_1d(gctx, fast_ctrl, 1, sizeof(int32_t));
 
         ggml_tensor* h = fast_in;
         for (size_t i = 0; i < owner.fast_layers->size(); ++i) {
             h = (*owner.fast_layers)[i].forward_decode(
-                *fast_graph.ctx, h, *fast_kv, static_cast<int>(i), pos_view, len_view, backend);
+                ctx, h, *fast_kv, static_cast<int>(i), pos_view, len_view, backend);
         }
-        h = owner.fast_norm->forward(*fast_graph.ctx, h);
-        fast_graph.out = owner.fast_output->forward(*fast_graph.ctx, h); // [codebook_size, 1]
-        fast_graph.graph = fast_graph.ctx->build(fast_graph.out, 2048);
-        ggml_ops_ext::assign_graph_uid(fast_graph.graph);
-        fast_graph.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
-        fast_graph.executor->prepare(*fast_graph.ctx, fast_graph.graph);
-        fast_graph.ctx->materialize();
-        return true;
+        h = owner.fast_norm->forward(ctx, h);
+        ggml_tensor* fast_out = owner.fast_output->forward(ctx, h); // [codebook_size, 1]
+        return fast_graph.compile(fast_out, 2048, nullptr, true);
     }
 };
 
@@ -637,7 +567,7 @@ DualARGenerateResult DualARModel::generate(
         std::vector<float> slow_packed(static_cast<size_t>(FD + active_V), 0.0f);
         {
             const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
-            nn::Context ctx(32 * 1024 * 1024);
+            nn::Context ctx(32 * 1024 * 1024, b);
             ctx.set_compute_policy(policy);
             ggml_context* gctx = ctx.native_handle();
 
@@ -725,46 +655,26 @@ DualARGenerateResult DualARModel::generate(
             }
 
             // Fast transformer step 0: feed slow hidden state at pos=0, len=1
-            if (scratch_->fast_in_host && scratch_->fast_ctrl_host) {
-                std::memcpy(scratch_->fast_in_host, fast_hid_cur, static_cast<size_t>(FD) * sizeof(float));
-                scratch_->fast_ctrl_host[0] = 0;
-                scratch_->fast_ctrl_host[1] = 1;
-                ggml_backend_tensor_set(scratch_->fast_in, scratch_->fast_in_host, 0, static_cast<size_t>(FD) * sizeof(float));
-                ggml_backend_tensor_set(scratch_->fast_ctrl, scratch_->fast_ctrl_host, 0, 2 * sizeof(int32_t));
-            } else {
-                const int32_t fctrl[2] = {0, 1};
-                ggml_backend_tensor_set(scratch_->fast_in, fast_hid_cur, 0, static_cast<size_t>(FD) * sizeof(float));
-                ggml_backend_tensor_set(scratch_->fast_ctrl, fctrl, 0, sizeof(fctrl));
-            }
-            scratch_->fast_graph.executor->compute(*scratch_->fast_graph.ctx, scratch_->fast_graph.graph);
-            if (!scratch_->is_cpu) scratch_->fast_graph.executor->synchronize();
+            const int32_t fctrl0[2] = {0, 1};
+            scratch_->fast_graph.set_input(scratch_->fast_in, fast_hid_cur, static_cast<size_t>(FD));
+            scratch_->fast_graph.set_input(scratch_->fast_ctrl, fctrl0, 2);
+            scratch_->fast_graph.compute();
+            scratch_->fast_graph.synchronize();
 
             int32_t prev_code = std::clamp(main_tok - config.semantic_begin_id, 0, cb_vocab - 1);
             cur_frame[1] = prev_code;
 
             for (int cb = 1; cb < C; ++cb) {
                 fast_emb_store_->decode_row_f32(prev_code, next_fast_in.data());
-                if (scratch_->fast_in_host && scratch_->fast_ctrl_host) {
-                    std::memcpy(scratch_->fast_in_host, next_fast_in.data(), static_cast<size_t>(FD) * sizeof(float));
-                    scratch_->fast_ctrl_host[0] = cb;
-                    scratch_->fast_ctrl_host[1] = cb + 1;
-                    ggml_backend_tensor_set(scratch_->fast_in, scratch_->fast_in_host, 0, static_cast<size_t>(FD) * sizeof(float));
-                    ggml_backend_tensor_set(scratch_->fast_ctrl, scratch_->fast_ctrl_host, 0, 2 * sizeof(int32_t));
-                } else {
-                    const int32_t fctrl[2] = {cb, cb + 1};
-                    ggml_backend_tensor_set(scratch_->fast_in, next_fast_in.data(), 0, static_cast<size_t>(FD) * sizeof(float));
-                    ggml_backend_tensor_set(scratch_->fast_ctrl, fctrl, 0, sizeof(fctrl));
-                }
-                scratch_->fast_graph.executor->compute(*scratch_->fast_graph.ctx, scratch_->fast_graph.graph);
-                if (!scratch_->is_cpu) scratch_->fast_graph.executor->synchronize();
-
-                float* fout = scratch_->fast_out_host ? scratch_->fast_out_host : scratch_->fallback_fast_out.data();
-                ggml_backend_tensor_get(scratch_->fast_graph.out, fout, 0, static_cast<size_t>(cb_vocab) * sizeof(float));
+                const int32_t fctrl[2] = {cb, cb + 1};
+                scratch_->fast_graph.set_input(scratch_->fast_in, next_fast_in.data(), static_cast<size_t>(FD));
+                scratch_->fast_graph.set_input(scratch_->fast_ctrl, fctrl, 2);
+                scratch_->fast_graph.compute_and_read(cb_logits.data(), cb_logits.size());
                 if (step_idx == 0 && cb == 1 && !params.dump_dir.empty()) {
-                    dump_f32(params.dump_dir, "step0_fast_cb1_logits.bin", fout, static_cast<size_t>(cb_vocab));
+                    dump_f32(params.dump_dir, "step0_fast_cb1_logits.bin", cb_logits.data(), static_cast<size_t>(cb_vocab));
                 }
                 prev_code = sample_top_k_top_p(
-                    fout, cb_vocab, params.temperature, params.top_p, params.top_k, rng, sort_buf);
+                    cb_logits.data(), cb_vocab, params.temperature, params.top_p, params.top_k, rng, sort_buf);
                 cur_frame[static_cast<size_t>(1 + cb)] = prev_code;
             }
 
@@ -785,23 +695,10 @@ DualARGenerateResult DualARModel::generate(
             }
             const int32_t pos_id = T + step_idx;
             const int32_t valid_len = pos_id + 1;
-            if (scratch_->slow_in_host && scratch_->slow_ctrl_host) {
-                std::memcpy(scratch_->slow_in_host, next_slow_in.data(), static_cast<size_t>(D) * sizeof(float));
-                scratch_->slow_ctrl_host[0] = pos_id;
-                scratch_->slow_ctrl_host[1] = valid_len;
-                ggml_backend_tensor_set(scratch_->slow_in, scratch_->slow_in_host, 0, static_cast<size_t>(D) * sizeof(float));
-                ggml_backend_tensor_set(scratch_->slow_ctrl, scratch_->slow_ctrl_host, 0, 2 * sizeof(int32_t));
-            } else {
-                const int32_t sctrl[2] = {pos_id, valid_len};
-                ggml_backend_tensor_set(scratch_->slow_in, next_slow_in.data(), 0, static_cast<size_t>(D) * sizeof(float));
-                ggml_backend_tensor_set(scratch_->slow_ctrl, sctrl, 0, sizeof(sctrl));
-            }
-            scratch_->slow_graph.executor->compute(*scratch_->slow_graph.ctx, scratch_->slow_graph.graph);
-            if (!scratch_->is_cpu) scratch_->slow_graph.executor->synchronize();
-
-            float* sout = scratch_->slow_packed_out_host ? scratch_->slow_packed_out_host : scratch_->fallback_slow_out.data();
-            ggml_backend_tensor_get(scratch_->slow_graph.out, sout, 0, slow_packed.size() * sizeof(float));
-            std::memcpy(slow_packed.data(), sout, slow_packed.size() * sizeof(float));
+            const int32_t sctrl[2] = {pos_id, valid_len};
+            scratch_->slow_graph.set_input(scratch_->slow_in, next_slow_in.data(), static_cast<size_t>(D));
+            scratch_->slow_graph.set_input(scratch_->slow_ctrl, sctrl, 2);
+            scratch_->slow_graph.compute_and_read(slow_packed.data(), slow_packed.size());
         }
 
         return res;

@@ -193,31 +193,13 @@ struct IndexUnifiedVoiceModel::DecodeScratch {
     int vocab_mel = 8194;
     std::unique_ptr<nn::KVCache> kv;
 
-    ggml_context* dev_ctx = nullptr;
-    ggml_backend_buffer_t dev_buf = nullptr;
+    nn::StaticGraph graph;
     ggml_tensor* in_x = nullptr;   // F32 [dim, 1]
     ggml_tensor* ctrl = nullptr;   // I32 [2]: pos_id, valid_len
 
-    ggml_context* host_ctx = nullptr;
-    ggml_backend_buffer_t host_buf = nullptr;
-    float* in_host = nullptr;
-    int32_t* ctrl_host = nullptr;
-    float* out_host = nullptr;
-    std::vector<float> fallback_out;
-
-    std::unique_ptr<nn::Context> graph_ctx;
-    ggml_cgraph* graph = nullptr;
-    ggml_tensor* out_logits = nullptr;
-    std::unique_ptr<nn::Executor> executor;
-
     ~DecodeScratch() {
-        executor.reset();
-        graph_ctx.reset();
+        graph.reset();
         kv.reset();
-        if (host_buf) ggml_backend_buffer_free(host_buf);
-        if (host_ctx) ggml_free(host_ctx);
-        if (dev_buf) ggml_backend_buffer_free(dev_buf);
-        if (dev_ctx) ggml_free(dev_ctx);
     }
 
     bool init(IndexUnifiedVoiceModel& owner, ggml_backend_t b, int needed_cap) {
@@ -235,80 +217,34 @@ struct IndexUnifiedVoiceModel::DecodeScratch {
             return false;
         }
 
-        ggml_init_params d_init{ggml_tensor_overhead() * 8, nullptr, true};
-        dev_ctx = ggml_init(d_init);
-        if (!dev_ctx) return false;
-        in_x = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, dim, 1);
-        ctrl = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 2);
-        dev_buf = ggml_backend_alloc_ctx_tensors(dev_ctx, b);
-        if (!dev_buf) return false;
-
-        ggml_backend_dev_t dev = ggml_backend_get_device(b);
-        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-        if (host_buft) {
-            ggml_init_params h_init{ggml_tensor_overhead() * 8, nullptr, true};
-            host_ctx = ggml_init(h_init);
-            if (host_ctx) {
-                ggml_tensor* hi = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, dim);
-                ggml_tensor* hc = ggml_new_tensor_1d(host_ctx, GGML_TYPE_I32, 2);
-                ggml_tensor* ho = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, vocab_mel);
-                host_buf = ggml_backend_alloc_ctx_tensors_from_buft(host_ctx, host_buft);
-                if (host_buf) {
-                    in_host = static_cast<float*>(hi->data);
-                    ctrl_host = static_cast<int32_t*>(hc->data);
-                    out_host = static_cast<float*>(ho->data);
-                } else {
-                    ggml_free(host_ctx);
-                    host_ctx = nullptr;
-                }
-            }
-        }
-        fallback_out.resize(static_cast<size_t>(vocab_mel));
-
         const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        graph_ctx = std::make_unique<nn::Context>(32 * 1024 * 1024);
-        graph_ctx->set_compute_policy(policy);
-        ggml_context* gctx = graph_ctx->native_handle();
+        if (!graph.init(b, policy, 32 * 1024 * 1024)) return false;
+        in_x = graph.add_input<float>("uv.in_x", {dim, 1});
+        ctrl = graph.add_input<int32_t>("uv.ctrl", {2});
+        if (!graph.allocate_inputs()) return false;
+
+        nn::Context& ctx = graph.context();
+        ggml_context* gctx = ctx.native_handle();
         ggml_tensor* pos_view = ggml_view_1d(gctx, ctrl, 1, 0);
         ggml_tensor* len_view = ggml_view_1d(gctx, ctrl, 1, sizeof(int32_t));
 
         ggml_tensor* h = in_x;
         for (size_t i = 0; i < owner.blocks.size(); ++i) {
             h = owner.blocks[i].forward_decode(
-                *graph_ctx, h, *kv, static_cast<int>(i), pos_view, len_view, backend);
+                ctx, h, *kv, static_cast<int>(i), pos_view, len_view, backend);
         }
-        h = owner.ln_f.forward(*graph_ctx, h);
-        h = owner.final_norm.forward(*graph_ctx, h);
-        out_logits = owner.mel_head.forward(*graph_ctx, h);
+        h = owner.ln_f.forward(ctx, h);
+        h = owner.final_norm.forward(ctx, h);
+        ggml_tensor* out_logits = owner.mel_head.forward(ctx, h);
 
-        graph = graph_ctx->build(out_logits, 8192);
-        ggml_ops_ext::assign_graph_uid(graph);
-        executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
-        executor->prepare(*graph_ctx, graph);
-        graph_ctx->materialize();
-        return true;
+        return graph.compile(out_logits, 8192, nullptr, true);
     }
 
     void run_step(const float* emb_f32, int pos_id, int valid_len, float* dst_logits) {
-        const float* in_ptr = emb_f32;
-        if (in_host) {
-            std::memcpy(in_host, emb_f32, static_cast<size_t>(dim) * sizeof(float));
-            in_ptr = in_host;
-        }
-        int32_t cvals[2] = {pos_id, valid_len};
-        const int32_t* ctrl_ptr = cvals;
-        if (ctrl_host) {
-            ctrl_host[0] = pos_id;
-            ctrl_host[1] = valid_len;
-            ctrl_ptr = ctrl_host;
-        }
-        ggml_backend_tensor_set_async(backend, in_x, in_ptr, 0, static_cast<size_t>(dim) * sizeof(float));
-        ggml_backend_tensor_set_async(backend, ctrl, ctrl_ptr, 0, 2 * sizeof(int32_t));
-        executor->compute(*graph_ctx, graph);
-        float* out_ptr = out_host ? out_host : fallback_out.data();
-        ggml_backend_tensor_get_async(backend, out_logits, out_ptr, 0, static_cast<size_t>(vocab_mel) * sizeof(float));
-        executor->synchronize();
-        std::memcpy(dst_logits, out_ptr, static_cast<size_t>(vocab_mel) * sizeof(float));
+        const int32_t cvals[2] = {pos_id, valid_len};
+        graph.set_input(in_x, emb_f32, static_cast<size_t>(dim));
+        graph.set_input(ctrl, cvals, 2);
+        graph.compute_and_read(dst_logits, static_cast<size_t>(vocab_mel));
     }
 };
 
@@ -421,7 +357,7 @@ ggml_tensor* GPT2Block::forward_full(
     ggml_tensor* V = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v_raw, head_dim, n_head, S), 0, 2, 1, 3));
 
     ggml_tensor* att = kv
-        ? kv->prefill_attention(context, layer_idx, Q, K, V, scale, backend, mask)
+        ? kv->prefill_attention(context, layer_idx, Q, K, V, scale, mask)
         : ggml_ops_attention(ctx, Q, K, V, mask, nullptr, scale, -1, backend);
     att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim, S);
     x = ggml_add(ctx, x, indextts_linear_forward(context, c_proj, att));
@@ -449,7 +385,7 @@ ggml_tensor* GPT2Block::forward_decode(
     ggml_tensor* V = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v_raw, head_dim, n_head, 1), 0, 2, 1, 3));
 
     ggml_tensor* att = kv.decode_attention(
-        context, layer_idx, Q, K, V, pos_tensor, valid_len_tensor, scale, backend, nullptr);
+        context, layer_idx, Q, K, V, pos_tensor, valid_len_tensor, scale, nullptr);
     att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim, 1);
     x = ggml_add(ctx, x, indextts_linear_forward(context, c_proj, att));
 
@@ -549,7 +485,7 @@ std::vector<float> IndexUnifiedVoiceModel::compute_emovec(
 
     nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context context(32 * 1024 * 1024);
+    nn::Context context(32 * 1024 * 1024, target);
     context.set_compute_policy(policy);
     ggml_context* ctx = context.native_handle();
 
@@ -559,7 +495,7 @@ std::vector<float> IndexUnifiedVoiceModel::compute_emovec(
         nn::data::copy(w2v_feat_1024, static_cast<size_t>(n_frames) * 1024));
 
     auto* self = const_cast<IndexUnifiedVoiceModel*>(this);
-    ggml_tensor* c = ggml_relu(ctx, self->ec_conv.forward(context, feat, target)); // [511, t', 512, 1]
+    ggml_tensor* c = ggml_relu(ctx, self->ec_conv.forward(context, feat)); // [511, t', 512, 1]
     const int64_t tp = c->ne[1];
     // Permute [511, t', 512, 1] -> [511, 512, t', 1] -> [261632, t']
     ggml_tensor* flat = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, c, 0, 2, 1, 3)), c->ne[0] * c->ne[2], tp);
@@ -730,7 +666,7 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
     {
         nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
         policy.activation_type = GGML_TYPE_F32;
-        nn::Context ctx(4 * 1024 * 1024);
+        nn::Context ctx(4 * 1024 * 1024, b);
         ctx.set_compute_policy(policy);
         ggml_tensor* st = ctx.constant<float>("spk.in", {192, 1}, nn::data::copy(style_192));
         ggml_tensor* out = spk_proj.forward(ctx, st);
@@ -774,7 +710,7 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
     std::vector<float> logits(static_cast<size_t>(V_mel), 0.0f);
     {
         const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
-        nn::Context ctx(32 * 1024 * 1024);
+        nn::Context ctx(32 * 1024 * 1024, b);
         ctx.set_compute_policy(policy);
         ggml_context* gctx = ctx.native_handle();
 

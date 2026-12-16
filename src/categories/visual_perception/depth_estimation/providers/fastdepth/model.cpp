@@ -12,7 +12,7 @@ ConvAct::ConvAct(int kernel, int stride, int padding, int groups, Activation act
 
 ggml_tensor* ConvAct::forward(nn::Context& context, ggml_tensor* input,
                               ggml_backend_t backend) {
-    ggml_tensor* value = conv_.forward(context, input, backend);
+    ggml_tensor* value = conv_.forward(context, input);
     if (!value) throw std::runtime_error("FastDepth convolution layout rejected");
     if (activation_ == Activation::relu) return ggml_relu(context.native_handle(), value);
     if (activation_ == Activation::relu6) return ggml_clamp(context.native_handle(), value, 0.0f, 6.0f);

@@ -149,7 +149,7 @@ bool run_kv_cache(ggml_backend_t backend, ggml_type cache_type, const char* type
     bool passed = true;
     // --- Prefill: write [prefill_len] tokens and attend over them.
     {
-        nn::Context context(16 * 1024 * 1024);
+        nn::Context context(16 * 1024 * 1024, backend);
         nn::Executor executor(backend);
         ggml_tensor* q = context.input<float>(
             "q", {head_dim, prefill_len, heads}, nn::data::borrow(q_data));
@@ -158,7 +158,7 @@ bool run_kv_cache(ggml_backend_t backend, ggml_type cache_type, const char* type
         ggml_tensor* new_v = context.input<float>(
             "v", {head_dim, prefill_len, heads}, nn::data::borrow(v_data));
         ggml_tensor* out = cache.prefill_attention(
-            context, 0, q, new_k, new_v, scale, backend);
+            context, 0, q, new_k, new_v, scale);
         ggml_cgraph* graph = context.build(out);
         executor.prepare(context, graph);
         executor.compute(context, graph);
@@ -182,7 +182,7 @@ bool run_kv_cache(ggml_backend_t backend, ggml_type cache_type, const char* type
         const int32_t position_value = prefill_len;
         const int32_t valid_value = prefill_len + 1;
 
-        nn::Context context(16 * 1024 * 1024);
+        nn::Context context(16 * 1024 * 1024, backend);
         nn::Executor executor(backend);
         ggml_tensor* q = context.input<float>(
             "q1", {head_dim, 1, heads}, nn::data::borrow(q1));
@@ -195,7 +195,7 @@ bool run_kv_cache(ggml_backend_t backend, ggml_type cache_type, const char* type
         ggml_tensor* valid_length = context.input<int32_t>(
             "valid_length", {1}, nn::data::borrow(&valid_value, 1));
         ggml_tensor* out = cache.decode_attention(
-            context, 0, q, new_k, new_v, position, valid_length, scale, backend);
+            context, 0, q, new_k, new_v, position, valid_length, scale);
         ggml_cgraph* graph = context.build(out);
         executor.prepare(context, graph);
         executor.compute(context, graph);
@@ -242,7 +242,7 @@ bool run_layer_norm_residual(ggml_backend_t backend, bool with_affine) {
     const auto gamma_data = random_values(static_cast<size_t>(width), 99);
     const auto beta_data = random_values(static_cast<size_t>(width), 111);
 
-    nn::Context context(4 * 1024 * 1024);
+    nn::Context context(4 * 1024 * 1024, backend);
     nn::Executor executor(backend);
     ggml_tensor* x = context.input<float>("x", {width, rows}, nn::data::borrow(x_data));
     ggml_tensor* residual =
@@ -253,7 +253,7 @@ bool run_layer_norm_residual(ggml_backend_t backend, bool with_affine) {
         ? context.input<float>("beta", {width}, nn::data::borrow(beta_data)) : nullptr;
 
     nn::LayerNorm norm(gamma, beta, eps);
-    ggml_tensor* out = norm.forward_residual(context, x, residual, backend);
+    ggml_tensor* out = norm.forward_residual(context, x, residual);
     ggml_cgraph* graph = context.build(out);
     executor.prepare(context, graph);
     executor.compute(context, graph);

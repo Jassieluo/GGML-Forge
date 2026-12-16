@@ -140,8 +140,7 @@ struct Qwen3SharedState {
 
     ggml_backend_t talker_backend = nullptr;
     ggml_backend_t speech_backend = nullptr;
-    std::unique_ptr<nn::Workspace> talker_workspace;
-    std::unique_ptr<nn::Workspace> speech_workspace;
+    nn::WorkspacePool workspaces;
     std::mutex mutex;
     TTSCapabilities caps;
 
@@ -150,8 +149,7 @@ struct Qwen3SharedState {
     }
 
     ~Qwen3SharedState() {
-        talker_workspace.reset();
-        speech_workspace.reset();
+        workspaces.clear();
         if (speech_backend && speech_backend != talker_backend) {
             ggml_backend_free(speech_backend);
         }
@@ -271,7 +269,7 @@ private:
 
         if (request.progress) request.progress(0.05f);
         const std::vector<int32_t> codes = shared_->talker.generate(
-            prompt, sampling, shared_->talker_backend, rng_, shared_->talker_workspace.get(), nullptr);
+            prompt, sampling, shared_->talker_backend, rng_, shared_->workspaces.get(shared_->talker_backend), nullptr);
         if (codes.empty()) return {};
 
         if (request.progress) request.progress(0.85f);
@@ -288,7 +286,7 @@ private:
             codes_for_decode.insert(codes_for_decode.end(), codes.begin(), codes.end());
             const int total_frames = prompt.ref_code_frames + n_frames;
             wav = shared_->speech_tokenizer.decode(
-                codes_for_decode.data(), total_frames, shared_->speech_backend, shared_->speech_workspace.get());
+                codes_for_decode.data(), total_frames, shared_->speech_backend, shared_->workspaces.get(shared_->speech_backend));
             const size_t cut = static_cast<size_t>(
                 static_cast<double>(prompt.ref_code_frames) /
                 static_cast<double>(std::max(total_frames, 1)) *
@@ -300,7 +298,7 @@ private:
             }
         } else {
             wav = shared_->speech_tokenizer.decode(
-                codes.data(), n_frames, shared_->speech_backend, shared_->speech_workspace.get());
+                codes.data(), n_frames, shared_->speech_backend, shared_->workspaces.get(shared_->speech_backend));
         }
         if (request.progress) request.progress(1.0f);
         return wav;
@@ -338,7 +336,7 @@ private:
                 all_codes.data() + static_cast<size_t>(start_frame) * G,
                 slice_frames,
                 shared_->speech_backend,
-                shared_->speech_workspace.get(),
+                shared_->workspaces.get(shared_->speech_backend),
                 slice_frames + 1,
                 0);
             const size_t skip = static_cast<size_t>(ctx_frames) * upsample_rate;
@@ -353,7 +351,7 @@ private:
             sampling,
             shared_->talker_backend,
             rng_,
-            shared_->talker_workspace.get(),
+            shared_->workspaces.get(shared_->talker_backend),
             [&](const int32_t* frame_codes, int frame_idx) {
                 all_codes.insert(all_codes.end(), frame_codes, frame_codes + G);
                 const int total_frames = static_cast<int>(all_codes.size()) / G;
@@ -424,7 +422,7 @@ private:
         if (shared_->talker.config.has_speaker_encoder) {
             if (!shared_->talker.extract_speaker_embedding(
                     ref_audio_24k_.data(), ref_audio_24k_.size(),
-                    shared_->talker_backend, shared_->talker_workspace.get(), ref_speaker_emb_)) {
+                    shared_->talker_backend, shared_->workspaces.get(shared_->talker_backend), ref_speaker_emb_)) {
                 return false;
             }
         }
@@ -432,7 +430,7 @@ private:
         if (!ref_text_.empty()) {
             ref_codes_ = shared_->speech_tokenizer.encode(
                 ref_audio_24k_.data(), ref_audio_24k_.size(),
-                ref_code_frames_, shared_->speech_backend, shared_->speech_workspace.get());
+                ref_code_frames_, shared_->speech_backend, shared_->workspaces.get(shared_->speech_backend));
             if (ref_codes_.empty() || ref_code_frames_ <= 0) return false;
         }
 
@@ -605,9 +603,6 @@ std::shared_ptr<ITTSModel> load_model(
     if (!shared->speech_tokenizer.load(st_path, shared->speech_backend)) {
         return nullptr;
     }
-
-    shared->talker_workspace = std::make_unique<nn::Workspace>(shared->talker_backend);
-    shared->speech_workspace = std::make_unique<nn::Workspace>(shared->speech_backend);
 
     shared->caps.streaming = true;
     shared->caps.voice_cloning = shared->talker.config.has_speaker_encoder;

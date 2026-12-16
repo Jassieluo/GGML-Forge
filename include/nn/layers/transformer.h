@@ -4,7 +4,7 @@
 #include "nn/layers/attention.h"
 #include "nn/layers/feedforward.h"
 #include "nn/layers/normalization.h"
-#include "nn/runtime/kv_cache.h"
+#include "nn/execution/kv_cache.h"
 
 namespace nn {
 
@@ -29,8 +29,7 @@ public:
     }
 
     ggml_tensor* forward(
-        Context& context, ggml_tensor* input, ggml_tensor* mask,
-        ggml_backend_t backend = nullptr);
+        Context& context, ggml_tensor* input, ggml_tensor* mask = nullptr);
 };
 
 class DiTBlock : public Module<DiTBlock> {
@@ -42,8 +41,7 @@ public:
 
     ggml_tensor* forward(
         Context& context, ggml_tensor* input, ggml_tensor* timestep,
-        ggml_tensor* mask = nullptr, ggml_backend_t backend = nullptr,
-        ggml_tensor* position = nullptr);
+        ggml_tensor* mask = nullptr, ggml_tensor* position = nullptr);
 };
 
 class TransformerDecoderLayer : public Module<TransformerDecoderLayer> {
@@ -55,11 +53,10 @@ public:
 
     ggml_tensor* prefill(
         Context& context, ggml_tensor* input, KVCache& cache,
-        ggml_tensor* mask = nullptr, ggml_backend_t backend = nullptr);
+        ggml_tensor* mask = nullptr);
     ggml_tensor* decode(
         Context& context, ggml_tensor* input, KVCache& cache,
-        ggml_tensor* position, ggml_tensor* valid_length,
-        ggml_backend_t backend = nullptr);
+        ggml_tensor* position, ggml_tensor* valid_length);
 };
 
 class TransformerEncoder : public Module<TransformerEncoder> {
@@ -77,8 +74,7 @@ public:
     }
 
     ggml_tensor* forward(
-        Context& context, ggml_tensor* input, ggml_tensor* mask,
-        ggml_backend_t backend = nullptr);
+        Context& context, ggml_tensor* input, ggml_tensor* mask = nullptr);
 };
 
 class TransformerDecoder : public Module<TransformerDecoder> {
@@ -110,11 +106,10 @@ public:
 
     ggml_tensor* prefill(
         Context& context, ggml_tensor* input, KVCache& cache,
-        ggml_tensor* mask = nullptr, ggml_backend_t backend = nullptr);
+        ggml_tensor* mask = nullptr);
     ggml_tensor* decode(
         Context& context, ggml_tensor* input, KVCache& cache,
-        ggml_tensor* position, ggml_tensor* valid_length,
-        ggml_backend_t backend = nullptr);
+        ggml_tensor* position, ggml_tensor* valid_length);
 };
 
 } // namespace nn

@@ -113,7 +113,7 @@ bool run_mha(ggml_backend_t backend) {
     const auto bv = random_values(static_cast<size_t>(hidden), 77);
     const auto bo = random_values(static_cast<size_t>(hidden), 87);
 
-    nn::Context context(16 * 1024 * 1024);
+    nn::Context context(16 * 1024 * 1024, backend);
     nn::Executor executor(backend);
 
     nn::MultiHeadAttention mha(heads, head_dim);
@@ -127,7 +127,7 @@ bool run_mha(ggml_backend_t backend) {
     mha.out_proj.bias.bind(context.input<float>("bo", {hidden}, nn::data::borrow(bo)));
 
     ggml_tensor* x = context.input<float>("x", {hidden, tokens}, nn::data::borrow(x_data));
-    ggml_tensor* out = mha.forward(context, x, nullptr, backend);
+    ggml_tensor* out = mha.forward(context, x, nullptr);
     ggml_cgraph* graph = context.build(out);
     executor.prepare(context, graph);
     executor.compute(context, graph);

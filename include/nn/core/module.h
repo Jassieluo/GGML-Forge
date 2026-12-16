@@ -37,6 +37,7 @@ public:
     ModelSchema schema() const;
 
     void to(ggml_backend_t backend);
+    ggml_backend_t resolve_backend(const Context& context) const noexcept;
     ggml_backend_t backend = nullptr;
 
     std::shared_ptr<const StateDict> state_dict() const noexcept { return state_dict_; }

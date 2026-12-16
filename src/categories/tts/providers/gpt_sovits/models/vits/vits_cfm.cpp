@@ -180,7 +180,7 @@ struct ggml_tensor* VITSModelCFM::condition_features(
 ) {
     if (!semantic_features) return nullptr;
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* features = bridge_projection.forward(context, semantic_features, backend);
+    ggml_tensor* features = bridge_projection.forward(context, semantic_features);
     features = ggml_leaky_relu(ctx, features, 0.01f, false);
     const double scale = profile.feature_rate_scale;
     const int64_t target_length = static_cast<int64_t>(semantic_features->ne[1] * scale);
@@ -492,7 +492,7 @@ bool VITSModelCFM::synthesize_staged(
     int64_t ge_ne0 = 0;
     int64_t ge_ne1 = 0;
     {
-        nn::Context stage1_ctx(32 * 1024 * 1024);
+        nn::Context stage1_ctx(32 * 1024 * 1024, backend);
         stage1_ctx.set_compute_policy(compute_policy);
         auto* phone_tensor = stage1_ctx.input<int32_t>(
             "target_phone_ids", {static_cast<int64_t>(target_phone_ids.size())},
@@ -664,7 +664,7 @@ bool VITSModelCFM::synthesize_staged(
         int64_t tc_ne0 = 0;
         int64_t tc_ne1 = 0;
         {
-            nn::Context prep_ctx(16 * 1024 * 1024);
+            nn::Context prep_ctx(16 * 1024 * 1024, backend);
             prep_ctx.set_compute_policy(compute_policy);
             auto* cond_in = prep_ctx.input<float>(
                 "vits.cfm.cond_padded", {cond_dim, T_mel}, nn::data::borrow(cond_padded_host));
@@ -858,7 +858,7 @@ bool VITSModelCFM::synthesize_staged(
 
         if (dbcache_fn == 0 && !use_cfg) {
             // Fast path A: 1-step graph replayed across all steps.
-            nn::Context step_ctx(24 * 1024 * 1024);
+            nn::Context step_ctx(24 * 1024 * 1024, backend);
             step_ctx.set_compute_policy(compute_policy);
             ggml_context* ctx_step = step_ctx.native_handle();
             ggml_tensor* v_pred = estimator.velocity(
@@ -888,7 +888,7 @@ bool VITSModelCFM::synthesize_staged(
             }
         } else if (dbcache_fn == 0 && use_cfg) {
             // Path B: CFG velocity graph + Euler update graph (disjoint allocators for CUDA Graph reuse).
-            nn::Context vel_ctx(24 * 1024 * 1024);
+            nn::Context vel_ctx(24 * 1024 * 1024, backend);
             vel_ctx.set_compute_policy(compute_policy);
             ggml_tensor* vel_out = estimator.velocity(
                 vel_ctx, x_in, cond_mel_in, t_cond_in, text_embed_in, pos_in, backend);
@@ -901,7 +901,7 @@ bool VITSModelCFM::synthesize_staged(
             vel_exec.prepare(vel_ctx, gf_vel);
             vel_ctx.materialize();
 
-            nn::Context euler_ctx(4 * 1024 * 1024);
+            nn::Context euler_ctx(4 * 1024 * 1024, backend);
             euler_ctx.set_compute_policy(compute_policy);
             ggml_context* ctx_euler = euler_ctx.native_handle();
             ggml_tensor* v_diff = ggml_sub(ctx_euler, v_pos_in, v_neg_in);
@@ -939,7 +939,7 @@ bool VITSModelCFM::synthesize_staged(
             // Path C: cache-dit (DBCache) 3-segment DiT graphs with separate CFG branch states.
             const int depth = estimator.num_blocks();
 
-            nn::Context front_ctx(16 * 1024 * 1024);
+            nn::Context front_ctx(16 * 1024 * 1024, backend);
             front_ctx.set_compute_policy(compute_policy);
             ggml_context* ctx_front = front_ctx.native_handle();
             ggml_tensor* trunk_out = estimator.trunk(
@@ -975,7 +975,7 @@ bool VITSModelCFM::synthesize_staged(
             front_exec.prepare(front_ctx, gf_front);
             front_ctx.materialize();
 
-            nn::Context mid_ctx(20 * 1024 * 1024);
+            nn::Context mid_ctx(20 * 1024 * 1024, backend);
             mid_ctx.set_compute_policy(compute_policy);
             ggml_context* ctx_mid = mid_ctx.native_handle();
             ggml_tensor* x_m = estimator.run_blocks(
@@ -994,7 +994,7 @@ bool VITSModelCFM::synthesize_staged(
             mid_exec.prepare(mid_ctx, gf_mid);
             mid_ctx.materialize();
 
-            nn::Context hit_ctx(4 * 1024 * 1024);
+            nn::Context hit_ctx(4 * 1024 * 1024, backend);
             hit_ctx.set_compute_policy(compute_policy);
             ggml_context* ctx_hit = hit_ctx.native_handle();
             ggml_tensor* x_mid = ggml_add(ctx_hit, x_f_in, m_res_in);
@@ -1008,7 +1008,7 @@ bool VITSModelCFM::synthesize_staged(
             hit_exec.prepare(hit_ctx, gf_hit);
             hit_ctx.materialize();
 
-            nn::Context euler_ctx(4 * 1024 * 1024);
+            nn::Context euler_ctx(4 * 1024 * 1024, backend);
             euler_ctx.set_compute_policy(compute_policy);
             ggml_context* ctx_euler = euler_ctx.native_handle();
             ggml_tensor* v_final = use_cfg
@@ -1103,7 +1103,7 @@ bool VITSModelCFM::synthesize_staged(
 
     // Stage 3: Denormalize target Mel and run BigVGAN / HiFi-GAN vocoder.
     {
-        nn::Context stage3_ctx(32 * 1024 * 1024);
+        nn::Context stage3_ctx(32 * 1024 * 1024, backend);
         stage3_ctx.set_compute_policy(compute_policy);
         ggml_context* ctx3 = stage3_ctx.native_handle();
         auto* chunks_in = stage3_ctx.input<float>(

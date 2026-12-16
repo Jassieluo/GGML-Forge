@@ -271,7 +271,7 @@ struct VoxCPMAttention : public nn::Module<VoxCPMAttention> {
         project_qkv(context, x, pos_tensor, freq_factors, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         ggml_tensor* attn_out = kv_cache
-            ? kv_cache->prefill_attention(context, layer_idx, q, k, v, scale, target, mask)
+            ? kv_cache->prefill_attention(context, layer_idx, q, k, v, scale, mask)
             : ggml_ops_attention(context.native_handle(), q, k, v, mask, nullptr, scale, -1, target);
         return finish_output(context, attn_out, S, B, is_2d);
     }
@@ -287,7 +287,7 @@ struct VoxCPMAttention : public nn::Module<VoxCPMAttention> {
         ggml_backend_t selected_backend = nullptr,
         ggml_tensor* mask = nullptr
     ) {
-        ggml_backend_t target = selected_backend ? selected_backend : backend;
+        (void)selected_backend;
         const int64_t S = x->ne[1];
         const int64_t B = x->ne[2];
         const bool is_2d = (ggml_n_dims(x) <= 2);
@@ -295,7 +295,7 @@ struct VoxCPMAttention : public nn::Module<VoxCPMAttention> {
         project_qkv(context, x, position_tensor, freq_factors, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         ggml_tensor* attn_out = kv_cache.decode_attention(
-            context, layer_idx, q, k, v, position_tensor, valid_length_tensor, scale, target, mask);
+            context, layer_idx, q, k, v, position_tensor, valid_length_tensor, scale, mask);
         return finish_output(context, attn_out, S, B, is_2d);
     }
 };

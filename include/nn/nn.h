@@ -33,7 +33,9 @@
 #include "nn/layers/feedforward.h"
 #include "nn/layers/attention.h"
 #include "nn/layers/transformer.h"
-#include "nn/runtime/kv_cache.h"
+#include "nn/execution/debug_dump.h"
+#include "nn/execution/kv_cache.h"
+#include "nn/execution/static_graph.h"
 #include "nn/schema/model_schema.h"
 
 namespace nn {

@@ -1,0 +1,229 @@
+#include "nn/execution/static_graph.h"
+#include "ops/ops.h"
+
+#include <cstring>
+#include <utility>
+
+namespace nn {
+
+StaticGraph::StaticGraph(ggml_backend_t backend, ComputePolicy policy, size_t graph_mem_bytes) {
+    if (!init(backend, policy, graph_mem_bytes)) {
+        throw std::runtime_error("failed to initialize nn::StaticGraph");
+    }
+}
+
+StaticGraph::~StaticGraph() {
+    reset();
+}
+
+StaticGraph::StaticGraph(StaticGraph&& other) noexcept
+    : backend_(std::exchange(other.backend_, nullptr)),
+      policy_(other.policy_),
+      dev_ctx_(std::exchange(other.dev_ctx_, nullptr)),
+      dev_buf_(std::exchange(other.dev_buf_, nullptr)),
+      inputs_(std::move(other.inputs_)),
+      host_ctx_(std::exchange(other.host_ctx_, nullptr)),
+      host_buf_(std::exchange(other.host_buf_, nullptr)),
+      host_ptrs_(std::move(other.host_ptrs_)),
+      host_out_(std::exchange(other.host_out_, nullptr)),
+      graph_ctx_(std::move(other.graph_ctx_)),
+      graph_(std::exchange(other.graph_, nullptr)),
+      graph_uid_(std::exchange(other.graph_uid_, 0)),
+      output_(std::exchange(other.output_, nullptr)),
+      executor_(std::move(other.executor_)) {}
+
+StaticGraph& StaticGraph::operator=(StaticGraph&& other) noexcept {
+    if (this == &other) return *this;
+    reset();
+    backend_ = std::exchange(other.backend_, nullptr);
+    policy_ = other.policy_;
+    dev_ctx_ = std::exchange(other.dev_ctx_, nullptr);
+    dev_buf_ = std::exchange(other.dev_buf_, nullptr);
+    inputs_ = std::move(other.inputs_);
+    host_ctx_ = std::exchange(other.host_ctx_, nullptr);
+    host_buf_ = std::exchange(other.host_buf_, nullptr);
+    host_ptrs_ = std::move(other.host_ptrs_);
+    host_out_ = std::exchange(other.host_out_, nullptr);
+    graph_ctx_ = std::move(other.graph_ctx_);
+    graph_ = std::exchange(other.graph_, nullptr);
+    graph_uid_ = std::exchange(other.graph_uid_, 0);
+    output_ = std::exchange(other.output_, nullptr);
+    executor_ = std::move(other.executor_);
+    return *this;
+}
+
+void StaticGraph::reset() noexcept {
+    executor_.reset();
+    graph_ = nullptr;
+    graph_uid_ = 0;
+    output_ = nullptr;
+    graph_ctx_.reset();
+    host_ptrs_.clear();
+    host_out_ = nullptr;
+    if (host_buf_) {
+        ggml_backend_buffer_free(host_buf_);
+        host_buf_ = nullptr;
+    }
+    if (host_ctx_) {
+        ggml_free(host_ctx_);
+        host_ctx_ = nullptr;
+    }
+    inputs_.clear();
+    if (dev_buf_) {
+        ggml_backend_buffer_free(dev_buf_);
+        dev_buf_ = nullptr;
+    }
+    if (dev_ctx_) {
+        ggml_free(dev_ctx_);
+        dev_ctx_ = nullptr;
+    }
+    backend_ = nullptr;
+}
+
+bool StaticGraph::init(ggml_backend_t backend, ComputePolicy policy, size_t graph_mem_bytes) {
+    reset();
+    if (!backend) return false;
+    backend_ = backend;
+    policy_ = policy;
+
+    ggml_init_params d_init{ggml_tensor_overhead() * 32, nullptr, true};
+    dev_ctx_ = ggml_init(d_init);
+    if (!dev_ctx_) {
+        reset();
+        return false;
+    }
+    graph_ctx_ = std::make_unique<Context>(graph_mem_bytes, backend_, true);
+    graph_ctx_->set_compute_policy(policy_);
+    return true;
+}
+
+ggml_tensor* StaticGraph::add_input(const std::string& name, const Shape& shape, ggml_type type) {
+    if (!dev_ctx_ || dev_buf_) {
+        throw std::logic_error("cannot add_input after allocate_inputs() or before init()");
+    }
+    Shape normalized = shape.empty() ? Shape{1} : shape;
+    if (normalized.size() > GGML_MAX_DIMS) {
+        throw std::invalid_argument("StaticGraph input shape exceeds GGML_MAX_DIMS");
+    }
+    ggml_tensor* t = ggml_new_tensor(dev_ctx_, type, static_cast<int>(normalized.size()), normalized.data());
+    if (!t) {
+        throw std::runtime_error("failed to create StaticGraph input tensor");
+    }
+    if (!name.empty()) {
+        ggml_set_name(t, name.c_str());
+    }
+    inputs_.push_back(t);
+    return t;
+}
+
+bool StaticGraph::allocate_inputs() {
+    if (!dev_ctx_ || !backend_) return false;
+    if (dev_buf_) return true;
+    if (inputs_.empty()) return true;
+    dev_buf_ = ggml_backend_alloc_ctx_tensors(dev_ctx_, backend_);
+    return dev_buf_ != nullptr;
+}
+
+Context& StaticGraph::context() {
+    if (!graph_ctx_) throw std::logic_error("StaticGraph is not initialized");
+    return *graph_ctx_;
+}
+
+const Context& StaticGraph::context() const {
+    if (!graph_ctx_) throw std::logic_error("StaticGraph is not initialized");
+    return *graph_ctx_;
+}
+
+bool StaticGraph::compile(
+    ggml_tensor* output,
+    size_t max_nodes,
+    Workspace* shared_workspace,
+    bool enable_pinned_staging
+) {
+    if (!graph_ctx_ || !backend_ || !output) return false;
+    if (!inputs_.empty() && !dev_buf_ && !allocate_inputs()) return false;
+
+    output_ = output;
+    ggml_set_output(output_);
+    graph_ = graph_ctx_->build(output_, max_nodes);
+    if (!graph_) return false;
+    graph_uid_ = ggml_ops_ext::assign_graph_uid(graph_);
+
+    executor_ = std::make_unique<Executor>(backend_, shared_workspace, policy_);
+    executor_->prepare(*graph_ctx_, graph_);
+    graph_ctx_->materialize();
+
+    if (enable_pinned_staging) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_);
+        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host_buft) {
+            const size_t n_tensors = inputs_.size() + 1;
+            ggml_init_params h_init{ggml_tensor_overhead() * (n_tensors + 4), nullptr, true};
+            host_ctx_ = ggml_init(h_init);
+            if (host_ctx_) {
+                std::vector<std::pair<ggml_tensor*, ggml_tensor*>> pairs;
+                pairs.reserve(inputs_.size());
+                for (ggml_tensor* in_t : inputs_) {
+                    ggml_tensor* h_t = ggml_new_tensor(
+                        host_ctx_, in_t->type, ggml_n_dims(in_t), in_t->ne);
+                    pairs.emplace_back(in_t, h_t);
+                }
+                ggml_tensor* h_out = ggml_new_tensor(
+                    host_ctx_, output_->type, ggml_n_dims(output_), output_->ne);
+                host_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(host_ctx_, host_buft);
+                if (host_buf_) {
+                    for (const auto& p : pairs) {
+                        host_ptrs_[p.first] = p.second->data;
+                    }
+                    host_out_ = h_out->data;
+                } else {
+                    ggml_free(host_ctx_);
+                    host_ctx_ = nullptr;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void StaticGraph::set_input(ggml_tensor* input, const void* data, size_t nbytes) {
+    if (!input || !data || nbytes == 0) return;
+    if (auto it = host_ptrs_.find(input); it != host_ptrs_.end() && it->second != nullptr) {
+        std::memcpy(it->second, data, nbytes);
+        ggml_backend_tensor_set(input, it->second, 0, nbytes);
+    } else {
+        ggml_backend_tensor_set(input, data, 0, nbytes);
+    }
+}
+
+void StaticGraph::compute() {
+    if (!executor_ || !graph_ctx_ || !graph_) {
+        throw std::logic_error("StaticGraph must be compiled before compute()");
+    }
+    executor_->compute(*graph_ctx_, graph_);
+}
+
+void StaticGraph::synchronize() {
+    if (!executor_) {
+        throw std::logic_error("StaticGraph must be compiled before synchronize()");
+    }
+    executor_->synchronize();
+}
+
+void StaticGraph::read_output(void* dst, size_t nbytes) {
+    if (!output_ || !dst || nbytes == 0) return;
+    if (host_out_) {
+        ggml_backend_tensor_get(output_, host_out_, 0, nbytes);
+        std::memcpy(dst, host_out_, nbytes);
+    } else {
+        ggml_backend_tensor_get(output_, dst, 0, nbytes);
+    }
+}
+
+void StaticGraph::compute_and_read(void* dst, size_t nbytes) {
+    compute();
+    synchronize();
+    read_output(dst, nbytes);
+}
+
+} // namespace nn

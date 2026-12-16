@@ -24,7 +24,8 @@ add_library(ggml_nn_ext STATIC
     layers/normalization.cpp
     layers/feedforward.cpp
     layers/attention.cpp
-    runtime/kv_cache.cpp
+    execution/kv_cache.cpp
+    execution/static_graph.cpp
     layers/transformer.cpp
     functional/positional.cpp
     functional/elementwise.cpp

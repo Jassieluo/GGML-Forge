@@ -35,8 +35,8 @@ ResidualBlock::ResidualBlock(int dilation)
 ggml_tensor* ResidualBlock::forward(nn::Context& context, ggml_tensor* input,
                                     ggml_backend_t backend) {
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* value = leaky(ctx, first_.forward(context, input, backend));
-    return leaky(ctx, ggml_add(ctx, second_.forward(context, value, backend), input));
+    ggml_tensor* value = leaky(ctx, first_.forward(context, input));
+    return leaky(ctx, ggml_add(ctx, second_.forward(context, value), input));
 }
 
 FeatureExtractor::FeatureExtractor()
@@ -50,9 +50,9 @@ FeatureExtractor::FeatureExtractor()
 ggml_tensor* FeatureExtractor::forward(nn::Context& context, ggml_tensor* input,
                                        ggml_backend_t backend) {
     ggml_tensor* value = input;
-    for (auto& layer : downsample_) value = layer.forward(context, value, backend);
+    for (auto& layer : downsample_) value = layer.forward(context, value);
     for (auto& block : residual_) value = block.forward(context, value, backend);
-    return output_.forward(context, value, backend);
+    return output_.forward(context, value);
 }
 
 CostVolume::CostVolume()
@@ -101,12 +101,12 @@ ggml_tensor* CostVolume::forward(nn::Context& context, ggml_tensor* reference,
         layer.input_size[0] = static_cast<int>(width);
         layer.input_size[1] = static_cast<int>(height);
         layer.input_size[2] = disparities;
-        value = leaky(ctx, layer.forward(context, value, backend));
+        value = leaky(ctx, layer.forward(context, value));
     }
     output_.input_size[0] = static_cast<int>(width);
     output_.input_size[1] = static_cast<int>(height);
     output_.input_size[2] = disparities;
-    value = output_.forward(context, value, backend);
+    value = output_.forward(context, value);
 
     ggml_tensor* cost = ggml_reshape_4d(ctx, value, width, height, disparities, 1);
     cost = ggml_cont(ctx, ggml_permute(ctx, ggml_scale(ctx, cost, -1.0f), 1, 2, 0, 3));
@@ -135,9 +135,9 @@ ggml_tensor* Refiner::forward(nn::Context& context, ggml_tensor* reference,
     ggml_tensor* reference_scaled = resize(context, reference, width, height, backend);
     ggml_tensor* disparity_scaled = resize(context, disparity, width, height, backend);
     ggml_tensor* value = input_.forward(
-        context, ggml_concat(ctx, reference_scaled, disparity_scaled, 2), backend);
+        context, ggml_concat(ctx, reference_scaled, disparity_scaled, 2));
     for (auto& block : residual_) value = block.forward(context, value, backend);
-    return ggml_relu(ctx, ggml_add(ctx, output_.forward(context, value, backend), disparity_scaled));
+    return ggml_relu(ctx, ggml_add(ctx, output_.forward(context, value), disparity_scaled));
 }
 
 Model::Model()

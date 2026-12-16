@@ -49,7 +49,7 @@ ggml_tensor* ConvNeXtV2Block::forward(
         1, 3, 1, depthwise.groups, backend);
     if (!value) return nullptr;
     value = ggml_cont(ctx, ggml_transpose(ctx, value));
-    value = norm.forward(context, value, backend);
+    value = norm.forward(context, value);
     value = pointwise_in.forward(context, value);
     value = ggml_gelu_erf(ctx, value);
 
@@ -179,7 +179,7 @@ ggml_tensor* FlowMatchingEstimator::run_blocks(
     const int end = std::min(n_blocks, end_block);
     for (int i = begin; i < end; ++i) {
         hidden = transformer_blocks[static_cast<size_t>(i)].forward(
-            context, hidden, condition, nullptr, backend, positions);
+            context, hidden, condition, nullptr, positions);
     }
     return hidden;
 }

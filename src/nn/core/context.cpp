@@ -37,6 +37,11 @@ size_t checked_bytes(size_t count, size_t element_size) {
 Context::Context(size_t memory_size, bool no_alloc)
     : Context(nullptr, memory_size, no_alloc) {}
 
+Context::Context(size_t memory_size, ggml_backend_t backend, bool no_alloc)
+    : Context(nullptr, memory_size, no_alloc) {
+    backend_ = backend;
+}
+
 Context::Context(void* memory_buffer, size_t memory_size, bool no_alloc) {
     if (memory_size == 0) {
         throw std::invalid_argument("nn::Context memory size must be greater than zero");
@@ -54,8 +59,10 @@ Context::Context(ggml_context* context, bool owns_context)
     }
 }
 
-Context Context::borrow(ggml_context* context) {
-    return Context(context, false);
+Context Context::borrow(ggml_context* context, ggml_backend_t backend) {
+    Context result(context, false);
+    result.backend_ = backend;
+    return result;
 }
 
 Context::~Context() {
@@ -67,6 +74,7 @@ Context::~Context() {
 Context::Context(Context&& other) noexcept
     : context_(std::exchange(other.context_, nullptr)),
       owns_context_(std::exchange(other.owns_context_, false)),
+      backend_(std::exchange(other.backend_, nullptr)),
       compute_policy_(other.compute_policy_),
       tensors_(std::move(other.tensors_)),
       bindings_(std::move(other.bindings_)) {}
@@ -80,6 +88,7 @@ Context& Context::operator=(Context&& other) noexcept {
     }
     context_ = std::exchange(other.context_, nullptr);
     owns_context_ = std::exchange(other.owns_context_, false);
+    backend_ = std::exchange(other.backend_, nullptr);
     compute_policy_ = other.compute_policy_;
     tensors_ = std::move(other.tensors_);
     bindings_ = std::move(other.bindings_);
