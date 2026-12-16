@@ -617,7 +617,6 @@ DualARGenerateResult DualARModel::generate(
             scratch_->fast_graph.set_input(scratch_->fast_in, fast_hid_cur, static_cast<size_t>(FD));
             scratch_->fast_graph.set_input(scratch_->fast_ctrl, fctrl0, 2);
             scratch_->fast_graph.compute();
-            scratch_->fast_graph.synchronize();
 
             int32_t prev_code = std::clamp(main_tok - config.semantic_begin_id, 0, cb_vocab - 1);
             cur_frame[1] = prev_code;

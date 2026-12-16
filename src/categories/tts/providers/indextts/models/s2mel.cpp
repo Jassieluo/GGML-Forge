@@ -80,7 +80,7 @@ ggml_tensor* DiTAdaNorm::forward(nn::Context& context, ggml_tensor* x, ggml_tens
     const int64_t B = wb->ne[2];
     ggml_tensor* w = ggml_cont(ctx, ggml_view_3d(ctx, wb, dim, 1, B, wb->nb[1], wb->nb[2], 0));
     ggml_tensor* b = ggml_cont(ctx, ggml_view_3d(ctx, wb, dim, 1, B, wb->nb[1], wb->nb[2],
-                                                 static_cast<size_t>(dim) * sizeof(float)));
+                                                 static_cast<size_t>(dim) * wb->nb[0]));
     ggml_tensor* n = nn::functional::rms_norm(ctx, x, nw.tensor(), eps);
     return ggml_add(ctx, ggml_mul(ctx, n, ggml_repeat(ctx, w, n)), ggml_repeat(ctx, b, n));
 }
@@ -106,9 +106,9 @@ ggml_tensor* DiTBlock::forward(
     ggml_tensor* qkv = wqkv.forward(context, hn); // [3*dim, S, B]
     ggml_tensor* q_raw = ggml_cont(ctx, ggml_view_3d(ctx, qkv, dim, S, B, qkv->nb[1], qkv->nb[2], 0));
     ggml_tensor* k_raw = ggml_cont(ctx, ggml_view_3d(ctx, qkv, dim, S, B, qkv->nb[1], qkv->nb[2],
-                                                     static_cast<size_t>(dim) * sizeof(float)));
+                                                     static_cast<size_t>(dim) * qkv->nb[0]));
     ggml_tensor* v_raw = ggml_cont(ctx, ggml_view_3d(ctx, qkv, dim, S, B, qkv->nb[1], qkv->nb[2],
-                                                     static_cast<size_t>(2) * dim * sizeof(float)));
+                                                     static_cast<size_t>(2) * dim * qkv->nb[0]));
 
     ggml_tensor* q4 = ggml_reshape_4d(ctx, q_raw, head_dim, n_head, S, B);
     ggml_tensor* k4 = ggml_reshape_4d(ctx, k_raw, head_dim, n_head, S, B);
@@ -305,7 +305,7 @@ std::vector<float> IndexS2MelModel::infer_cfm(
         dump_s2mel_bin(dump_dir, "cfm_z_init.bin", x_cur.data(), x_cur.size());
     }
 
-    // Build reusable CFG estimator graph for (B=2, T)
+    // Build reusable GPU-resident CFM + CFG Euler step graph
     nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
     policy.activation_type = GGML_TYPE_F32;
     nn::StaticGraph cfm_graph;
@@ -313,23 +313,33 @@ std::vector<float> IndexS2MelModel::infer_cfm(
     nn::Context& context = cfm_graph.context();
     ggml_context* ctx = context.native_handle();
 
-    ggml_tensor* x_in_t = cfm_graph.add_input<float>("cfm.x_in", {C_mel, T, 2});
+    ggml_tensor* x_in_t = cfm_graph.add_input<float>("cfm.x_in", {C_mel, T, 1});
     ggml_tensor* t_freq_t = cfm_graph.add_input<float>("cfm.t_freq", {256, 1, 2});
     ggml_tensor* px_t = cfm_graph.add_input<float>("cfm.px", {C_mel, T, 2});
     ggml_tensor* cond_raw_t = cfm_graph.add_input<float>("cfm.cond_raw", {D_c, T, 2});
     ggml_tensor* style_t = cfm_graph.add_input<float>("cfm.style", {D_s, 1, 2});
     ggml_tensor* pos_t = cfm_graph.add_input<int32_t>("cfm.pos", {T});
     ggml_tensor* style_rep_target = cfm_graph.add_input<float>("cfm.style_rep", {D_s, T, 2});
+    ggml_tensor* gen_mask_t = cfm_graph.add_input<float>("cfm.gen_mask", {1, T, 1});
     if (!cfm_graph.allocate_inputs()) return {};
 
+    const float dt = 1.0f / static_cast<float>(steps);
     std::vector<int32_t> pos_vals(static_cast<size_t>(T));
     std::iota(pos_vals.begin(), pos_vals.end(), 0);
     std::vector<float> sr_zeros(static_cast<size_t>(D_s) * T * 2, 0.0f);
+    std::vector<float> gen_mask(static_cast<size_t>(T), 0.0f);
+    for (int t = prompt_len; t < T; ++t) {
+        gen_mask[static_cast<size_t>(t)] = dt;
+    }
+    cfm_graph.set_input(x_in_t, x_cur.data(), x_cur.size());
     cfm_graph.set_input(px_t, px_b2.data(), px_b2.size());
     cfm_graph.set_input(cond_raw_t, cond_b2.data(), cond_b2.size());
     cfm_graph.set_input(style_t, style_b2.data(), style_b2.size());
     cfm_graph.set_input(pos_t, pos_vals.data(), pos_vals.size());
     cfm_graph.set_input(style_rep_target, sr_zeros.data(), sr_zeros.size());
+    cfm_graph.set_input(gen_mask_t, gen_mask.data(), gen_mask.size());
+
+    ggml_tensor* x_in_b2 = ggml_repeat(ctx, x_in_t, px_t); // [80, T, 2]
 
     auto* self = const_cast<IndexS2MelModel*>(this);
     ggml_tensor* emb_t1 = self->t1.forward(context, t_freq_t); // [512, 1, 2]
@@ -337,7 +347,7 @@ std::vector<float> IndexS2MelModel::infer_cfm(
     ggml_tensor* cond_p = self->cond_proj.forward(context, cond_raw_t); // [512, T, 2]
     ggml_tensor* style_rep = ggml_repeat(ctx, style_t, style_rep_target);
 
-    ggml_tensor* x_merged = ggml_concat(ctx, ggml_concat(ctx, x_in_t, px_t, 0), ggml_concat(ctx, cond_p, style_rep, 0), 0); // [864, T, 2]
+    ggml_tensor* x_merged = ggml_concat(ctx, ggml_concat(ctx, x_in_b2, px_t, 0), ggml_concat(ctx, cond_p, style_rep, 0), 0); // [864, T, 2]
     ggml_tensor* h = self->merge.forward(context, x_merged); // [512, T, 2]
 
     // 13-layer UViT Transformer
@@ -355,7 +365,7 @@ std::vector<float> IndexS2MelModel::infer_cfm(
         }
     }
     ggml_tensor* x_res = self->tr_norm.forward(context, h, emb_t1); // [512, T, 2]
-    x_res = self->skip_lin.forward(context, ggml_concat(ctx, x_res, x_in_t, 0)); // [512, T, 2]
+    x_res = self->skip_lin.forward(context, ggml_concat(ctx, x_res, x_in_b2, 0)); // [512, T, 2]
 
     // WaveNet post-net: convert [D, T, B] -> [T, D, B]
     ggml_tensor* wn_in_cl = self->conv1.forward(context, x_res); // [512, T, 2]
@@ -369,7 +379,7 @@ std::vector<float> IndexS2MelModel::infer_cfm(
     ggml_tensor* fl_ss = self->fl_mod.forward(context, ggml_silu(ctx, emb_t1)); // [1024, 1, 2]
     ggml_tensor* shift = ggml_cont(ctx, ggml_view_3d(ctx, fl_ss, D_c, 1, 2, fl_ss->nb[1], fl_ss->nb[2], 0));
     ggml_tensor* scale_p = ggml_cont(ctx, ggml_view_3d(ctx, fl_ss, D_c, 1, 2, fl_ss->nb[1], fl_ss->nb[2],
-                                                       static_cast<size_t>(D_c) * sizeof(float)));
+                                                       static_cast<size_t>(D_c) * fl_ss->nb[0]));
     ggml_tensor* normed = ggml_norm(ctx, x_post, 1e-6f);
     ggml_tensor* scale_1 = nn::functional::add_scalar(ctx, scale_p, 1.0f);
     ggml_tensor* mod_x = ggml_add(ctx, ggml_mul(ctx, normed, ggml_repeat(ctx, scale_1, normed)),
@@ -378,41 +388,35 @@ std::vector<float> IndexS2MelModel::infer_cfm(
     ggml_tensor* out_lc = self->conv2.forward_lcn(
         context, ggml_cont(ctx, ggml_permute(ctx, fl_out, 1, 0, 2, 3))); // [T, 80, 2]
     ggml_tensor* out_cl = ggml_cont(ctx, ggml_permute(ctx, out_lc, 1, 0, 2, 3)); // [80, T, 2]
+    ggml_tensor* out_f32 = (out_cl->type == GGML_TYPE_F32) ? out_cl : ggml_cast(ctx, out_cl, GGML_TYPE_F32);
+    ggml_tensor* d0 = ggml_cont(ctx, ggml_view_3d(ctx, out_f32, C_mel, T, 1, out_f32->nb[1], out_f32->nb[2], 0));
+    ggml_tensor* d1 = ggml_cont(ctx, ggml_view_3d(ctx, out_f32, C_mel, T, 1, out_f32->nb[1], out_f32->nb[2], out_f32->nb[2]));
+    ggml_tensor* cfg_v = ggml_sub(ctx, ggml_scale(ctx, d0, 1.0f + cfg_rate), ggml_scale(ctx, d1, cfg_rate));
+    ggml_tensor* delta = ggml_mul(ctx, cfg_v, ggml_repeat(ctx, gen_mask_t, cfg_v));
+    ggml_tensor* x_next = ggml_add(ctx, x_in_t, delta); // [80, T, 1]
+
     nn::Workspace local_ws(target);
     nn::Workspace* ws = workspace ? workspace : &local_ws;
-    if (!cfm_graph.compile(out_cl, 8192, ws, true)) return {};
+    if (!cfm_graph.compile(x_next, 8192, ws, true)) return {};
 
-    // Note style_rep needs zeros for repeat shape target? Actually ggml_repeat only inspects target shape!
-    // Wait: make sure all inputs (x_in_t, t_freq_t) are uploaded before each step:
-    std::vector<float> x_b2(static_cast<size_t>(2) * T * C_mel);
-    std::vector<float> tf_b2(2 * 256);
-    std::vector<float> dphi_b2(static_cast<size_t>(2) * T * C_mel);
-
-    const float dt = 1.0f / static_cast<float>(steps);
+    // Precompute all sinusoidal timestep pairs before stepping on GPU.
+    std::vector<std::vector<float>> tf_table(static_cast<size_t>(steps), std::vector<float>(512));
     for (int step = 0; step < steps; ++step) {
         const float t_val = static_cast<float>(step) * dt;
         const auto tf = make_sinusoidal_t(t_val);
-        std::memcpy(tf_b2.data(), tf.data(), 256 * sizeof(float));
-        std::memcpy(tf_b2.data() + 256, tf.data(), 256 * sizeof(float));
+        std::memcpy(tf_table[static_cast<size_t>(step)].data(), tf.data(), 256 * sizeof(float));
+        std::memcpy(tf_table[static_cast<size_t>(step)].data() + 256, tf.data(), 256 * sizeof(float));
+    }
 
-        const size_t half_sz = static_cast<size_t>(T) * C_mel;
-        std::memcpy(x_b2.data(), x_cur.data(), half_sz * sizeof(float));
-        std::memcpy(x_b2.data() + half_sz, x_cur.data(), half_sz * sizeof(float));
-
-        cfm_graph.set_input(x_in_t, x_b2.data(), x_b2.size());
-        cfm_graph.set_input(t_freq_t, tf_b2.data(), tf_b2.size());
-        cfm_graph.compute_and_read(dphi_b2.data(), dphi_b2.size());
-
-        const float* d0 = dphi_b2.data();
-        const float* d1 = dphi_b2.data() + half_sz;
-        for (int t = prompt_len; t < T; ++t) {
-            for (int m = 0; m < C_mel; ++m) {
-                const size_t idx = static_cast<size_t>(t) * C_mel + m;
-                const float cfg_v = (1.0f + cfg_rate) * d0[idx] - cfg_rate * d1[idx];
-                x_cur[idx] += dt * cfg_v;
-            }
+    for (int step = 0; step < steps; ++step) {
+        cfm_graph.set_input(t_freq_t, tf_table[static_cast<size_t>(step)].data(), 512);
+        cfm_graph.compute();
+        if (step + 1 < steps) {
+            ggml_backend_tensor_copy_async(target, target, cfm_graph.output(), x_in_t);
         }
     }
+    cfm_graph.synchronize();
+    cfm_graph.read_output(x_cur.data(), x_cur.size());
 
     // Transpose generated slice [gen_len, 80] (C_mel fastest) -> [gen_len, 80] with gen_len fastest for BigVGAN ([L, 80])!
     std::vector<float> mel_gen(static_cast<size_t>(gen_len) * C_mel);

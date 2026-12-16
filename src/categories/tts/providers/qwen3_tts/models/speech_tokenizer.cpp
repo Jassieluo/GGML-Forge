@@ -510,7 +510,8 @@ std::vector<float> Qwen3TTSSpeechTokenizer12Hz::decode(
     if (!b || !codes || n_frames <= 0) return {};
 
     const int G = config.dec_num_quantizers;
-    const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
+    nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
+    policy.activation_type = GGML_TYPE_F32;
 
     std::vector<float> all_wav;
     all_wav.reserve(static_cast<size_t>(n_frames) * config.decode_upsample_rate);

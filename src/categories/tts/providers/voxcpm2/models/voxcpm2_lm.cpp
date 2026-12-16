@@ -7,6 +7,7 @@
 #include "ops/ops.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -256,12 +257,13 @@ struct VoxCPM2LMModel::DecodeScratch {
     ggml_tensor* pos_enc = nullptr;           // I32 [patch_size + 1] = {0..4}
     ggml_tensor* pos_dit = nullptr;           // I32 [dit_seq_len] = {0..10}
 
-    // DiT step buffers (static B = 2)
-    ggml_tensor* dit_x_in = nullptr;          // F32 [feat_dim, patch_size, 2]
+    // DiT step buffers (x_in is single-batch and broadcast to B=2 inside dit_graph)
+    ggml_tensor* dit_x_in = nullptr;          // F32 [feat_dim, patch_size, 1]
     ggml_tensor* dit_mu_in = nullptr;         // F32 [dit_hidden, 2, 2]
     ggml_tensor* dit_cond_in = nullptr;       // F32 [feat_dim, patch_size, 2]
     ggml_tensor* dit_t_sin = nullptr;         // F32 [dit_hidden]
     ggml_tensor* dit_dt_sin = nullptr;        // F32 [dit_hidden]
+    ggml_tensor* dit_ode_cfg = nullptr;       // F32 [4]: {dt, cfg, zstar_on, zstar_off}
 
     // AR step buffers (single-patch)
     ggml_tensor* ar_pred_feat = nullptr;      // F32 [feat_dim, patch_size, 1]
@@ -312,11 +314,12 @@ struct VoxCPM2LMModel::DecodeScratch {
         freq_factors_dit = dit_graph.add_input<float>(
             "dit.freq_factors", {std::max(1, owner.config.dit_head_dim / 2)});
         pos_dit = dit_graph.add_input<int32_t>("dit.pos", {dit_seq_len});
-        dit_x_in = dit_graph.add_input<float>("dit.x_in", {feat_dim, patch_size, 2});
+        dit_x_in = dit_graph.add_input<float>("dit.x_in", {feat_dim, patch_size, 1});
         dit_mu_in = dit_graph.add_input<float>("dit.mu_in", {dit_hidden, 2, 2});
         dit_cond_in = dit_graph.add_input<float>("dit.cond_in", {feat_dim, patch_size, 2});
         dit_t_sin = dit_graph.add_input<float>("dit.t_sin", {dit_hidden});
         dit_dt_sin = dit_graph.add_input<float>("dit.dt_sin", {dit_hidden});
+        dit_ode_cfg = dit_graph.add_input<float>("dit.ode_cfg", {4});
         if (!dit_graph.allocate_inputs()) return false;
 
         const auto ff_dit = make_short_factors(owner.config, owner.config.dit_head_dim);
@@ -325,10 +328,39 @@ struct VoxCPM2LMModel::DecodeScratch {
         dit_graph.set_input(freq_factors_dit, ff_dit.data(), ff_dit.size());
         dit_graph.set_input(pos_dit, p_dit.data(), p_dit.size());
 
+        nn::Context& ctx_ref = dit_graph.context();
+        ggml_context* ctx = ctx_ref.native_handle();
+        ggml_tensor* x_in_b2 = ggml_repeat(ctx, dit_x_in, dit_cond_in);
         ggml_tensor* dit_out = owner.feat_decoder->forward(
-            dit_graph.context(), dit_x_in, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
+            ctx_ref, x_in_b2, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
             pos_dit, freq_factors_dit, backend);
-        return dit_graph.compile(dit_out, 4096, nullptr, true);
+        ggml_tensor* dit_out_f32 = (dit_out->type == GGML_TYPE_F32)
+            ? dit_out
+            : ggml_cast(ctx, dit_out, GGML_TYPE_F32);
+
+        const int64_t patch_elems = static_cast<int64_t>(feat_dim) * patch_size;
+        ggml_tensor* v_pos = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_3d(
+            ctx, dit_out_f32, feat_dim, patch_size, 1, dit_out_f32->nb[1], dit_out_f32->nb[2], 0)), patch_elems);
+        ggml_tensor* v_neg = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_3d(
+            ctx, dit_out_f32, feat_dim, patch_size, 1, dit_out_f32->nb[1], dit_out_f32->nb[2], dit_out_f32->nb[2])), patch_elems);
+
+        ggml_tensor* dt_t = ggml_view_1d(ctx, dit_ode_cfg, 1, 0);
+        ggml_tensor* cfg_t = ggml_view_1d(ctx, dit_ode_cfg, 1, sizeof(float));
+        ggml_tensor* zstar_on = ggml_view_1d(ctx, dit_ode_cfg, 1, 2 * sizeof(float));
+        ggml_tensor* zstar_off = ggml_view_1d(ctx, dit_ode_cfg, 1, 3 * sizeof(float));
+
+        ggml_tensor* dot_pn = ggml_sum(ctx, ggml_mul(ctx, v_pos, v_neg));
+        ggml_tensor* norm_nn = ggml_sum(ctx, ggml_mul(ctx, v_neg, v_neg));
+        ggml_tensor* st_raw = ggml_div(ctx, dot_pn, nn::functional::add_scalar(ctx, norm_nn, 1e-8f));
+        ggml_tensor* st_star = ggml_add(ctx, ggml_mul(ctx, st_raw, zstar_on), zstar_off);
+        ggml_tensor* vn_scaled = ggml_mul(ctx, v_neg, ggml_repeat(ctx, st_star, v_neg));
+        ggml_tensor* dphi = ggml_add(
+            ctx, vn_scaled, ggml_mul(ctx, ggml_sub(ctx, v_pos, vn_scaled), ggml_repeat(ctx, cfg_t, v_pos)));
+
+        ggml_tensor* x_flat = ggml_reshape_1d(ctx, dit_x_in, patch_elems);
+        ggml_tensor* x_next_flat = ggml_sub(ctx, x_flat, ggml_mul(ctx, dphi, ggml_repeat(ctx, dt_t, dphi)));
+        ggml_tensor* x_next = ggml_reshape_3d(ctx, x_next_flat, feat_dim, patch_size, 1);
+        return dit_graph.compile(x_next, 4096, nullptr, true);
     }
 
     bool build_ar_graph(VoxCPM2LMModel& owner) {
@@ -701,16 +733,47 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
     const int n_t = static_cast<int>(t_span.size());
     const int zero_init_steps = std::max(1, static_cast<int>(static_cast<double>(n_t) * 0.04));
 
+    // Precompute Euler schedule & sinusoidal timestep embeddings once per utterance.
+    struct ActiveEulerStep {
+        std::array<float, 4> ode_cfg{};
+        std::vector<float> t_sin;
+        std::vector<float> dt_sin;
+    };
     std::vector<float> dt_sin_zero;
     compute_sinusoidal_pos_emb(0.0f, DH, 1000.0f, dt_sin_zero);
 
+    std::vector<ActiveEulerStep> active_euler_steps;
+    active_euler_steps.reserve(static_cast<size_t>(std::max(0, n_t - 1)));
+    {
+        float t_cur = t_span[0];
+        float dt_cur = t_span[0] - t_span[1];
+        for (int euler_step = 1; euler_step < n_t; ++euler_step) {
+            if (!params.use_cfg_zero_star || euler_step > zero_init_steps) {
+                ActiveEulerStep st;
+                st.ode_cfg = {
+                    dt_cur,
+                    params.cfg_value,
+                    params.use_cfg_zero_star ? 1.0f : 0.0f,
+                    params.use_cfg_zero_star ? 0.0f : 1.0f,
+                };
+                compute_sinusoidal_pos_emb(t_cur, DH, 1000.0f, st.t_sin);
+                if (config.dit_mean_mode) {
+                    compute_sinusoidal_pos_emb(dt_cur, DH, 1000.0f, st.dt_sin);
+                } else {
+                    st.dt_sin = dt_sin_zero;
+                }
+                active_euler_steps.push_back(std::move(st));
+            }
+            t_cur -= dt_cur;
+            if (euler_step < n_t - 1) {
+                dt_cur = t_cur - t_span[static_cast<size_t>(euler_step + 1)];
+            }
+        }
+    }
+
     std::vector<float> mu_buf(static_cast<size_t>(4 * DH), 0.0f);
     std::vector<float> cond_buf(static_cast<size_t>(2 * patch_elems), 0.0f);
-    std::vector<float> x_in_buf(static_cast<size_t>(2 * patch_elems), 0.0f);
     std::vector<float> x_cur(static_cast<size_t>(patch_elems), 0.0f);
-    std::vector<float> t_sin_buf(static_cast<size_t>(DH), 0.0f);
-    std::vector<float> dt_sin_buf(static_cast<size_t>(DH), 0.0f);
-    std::vector<float> v_out_buf(static_cast<size_t>(2 * patch_elems), 0.0f);
     std::normal_distribution<float> std_norm(0.0f, 1.0f);
 
     for (int step_idx = 0; step_idx < max_steps; ++step_idx) {
@@ -739,51 +802,22 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
             }
         }
 
-        // Solve Euler ODE (UnifiedCFM::solve_euler)
-        float t_cur = t_span[0];
-        float dt_cur = t_span[0] - t_span[1];
-        for (int euler_step = 1; euler_step < n_t; ++euler_step) {
-            if (!params.use_cfg_zero_star || euler_step > zero_init_steps) {
-                std::memcpy(x_in_buf.data(), x_cur.data(), static_cast<size_t>(patch_elems) * sizeof(float));
-                std::memcpy(x_in_buf.data() + patch_elems, x_cur.data(), static_cast<size_t>(patch_elems) * sizeof(float));
-
-                compute_sinusoidal_pos_emb(t_cur, DH, 1000.0f, t_sin_buf);
-                if (config.dit_mean_mode) {
-                    compute_sinusoidal_pos_emb(dt_cur, DH, 1000.0f, dt_sin_buf);
-                } else {
-                    dt_sin_buf = dt_sin_zero;
-                }
-
-                scratch_->dit_graph.set_input(scratch_->dit_x_in, x_in_buf.data(), x_in_buf.size());
-                scratch_->dit_graph.set_input(scratch_->dit_t_sin, t_sin_buf.data(), t_sin_buf.size());
-                scratch_->dit_graph.set_input(scratch_->dit_dt_sin, dt_sin_buf.data(), dt_sin_buf.size());
-                scratch_->dit_graph.compute_and_read(v_out_buf.data(), v_out_buf.size());
-
-                const float* v_pos = v_out_buf.data();
-                const float* v_neg = v_out_buf.data() + patch_elems;
-                float st_star = 1.0f;
-                if (params.use_cfg_zero_star) {
-                    double dot_pn = 0.0;
-                    double norm_nn = 0.0;
-                    for (int k = 0; k < patch_elems; ++k) {
-                        const double vp = v_pos[k];
-                        const double vn = v_neg[k];
-                        dot_pn += vp * vn;
-                        norm_nn += vn * vn;
-                    }
-                    st_star = static_cast<float>(dot_pn / (norm_nn + 1e-8));
-                }
-
-                for (int k = 0; k < patch_elems; ++k) {
-                    const float vn_scaled = v_neg[k] * st_star;
-                    const float dphi = vn_scaled + params.cfg_value * (v_pos[k] - vn_scaled);
-                    x_cur[static_cast<size_t>(k)] -= dt_cur * dphi;
+        // Solve Euler ODE on GPU (zero intermediate D2H syncs)
+        if (!active_euler_steps.empty()) {
+            scratch_->dit_graph.set_input(scratch_->dit_x_in, x_cur.data(), x_cur.size());
+            const size_t n_act = active_euler_steps.size();
+            for (size_t si = 0; si < n_act; ++si) {
+                const auto& st = active_euler_steps[si];
+                scratch_->dit_graph.set_input(scratch_->dit_t_sin, st.t_sin.data(), st.t_sin.size());
+                scratch_->dit_graph.set_input(scratch_->dit_dt_sin, st.dt_sin.data(), st.dt_sin.size());
+                scratch_->dit_graph.set_input(scratch_->dit_ode_cfg, st.ode_cfg.data(), st.ode_cfg.size());
+                scratch_->dit_graph.compute();
+                if (si + 1 < n_act) {
+                    ggml_backend_tensor_copy_async(b, b, scratch_->dit_graph.output(), scratch_->dit_x_in);
                 }
             }
-            t_cur -= dt_cur;
-            if (euler_step < n_t - 1) {
-                dt_cur = t_cur - t_span[static_cast<size_t>(euler_step + 1)];
-            }
+            scratch_->dit_graph.synchronize();
+            scratch_->dit_graph.read_output(x_cur.data(), x_cur.size());
         }
 
         if (step_idx == 0 && !params.dump_dir.empty()) {
