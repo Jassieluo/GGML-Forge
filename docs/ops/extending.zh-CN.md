@@ -26,8 +26,8 @@ src/ops/ops-sycl/<op>.cpp             SYCL kernel
 src/ops/ops-*/ops_*.{cpp,cu}          声明、probe、registry entry
 src/ops/ops-*/CMakeLists.txt           backend 源文件列表
 src/ops/CMakeLists.txt                 core wrapper 源文件
-tests/ops_test/test_<op>.cpp           参考实现与后端测试
-tests/ops_test/CMakeLists.txt           测试注册
+tests/ops/<domain>/test_<op>.cpp    参考实现与后端测试
+tests/ops/CMakeLists.txt              测试注册
 include/nn/functional/...              可选 NN 接口
 docs/ops/api*.md                       中英文 API 更新
 ```
@@ -232,7 +232,7 @@ Kernel 名称应是稳定的诊断标识。Priority 用于从多个兼容实现�
 - 容差按 dtype/量化设置，不能按设备型号设置；
 - 融合算子要与旧组合路径比较性能，并拒绝明显退化。
 
-测试要加入 `tests/ops_test/CMakeLists.txt` 和 `REGISTERED_OPS_TEST_TARGETS`。
+测试要加入 `tests/ops/CMakeLists.txt` 中的 `_ops_simple_tests`（多 suite 测试需加入 `_ops_dev_targets` 以纳入 `forge-ops-dev`）。
 
 ## 9. 构建与验证
 

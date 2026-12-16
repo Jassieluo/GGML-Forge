@@ -66,7 +66,7 @@ account's own workspace; the Forge cache contains reusable voice features only.
 Opt-in real-model verification (uses isolated voice fixtures, no QQ traffic):
 
 ```powershell
-python tests/server_test/test_speech_cache.py `
+python tests/server/test_speech_cache.py `
   build-x64-windows-cuda-sycl-cpu-dl-release-f16/bin/forge-server.exe `
   models/tts/gpt_sovits/configs/v2-q4.json `
   models/tts/gpt_sovits/voices/doubao CUDA0

@@ -121,7 +121,7 @@ Parameter 存储策略由 `include/ops/contracts/quantization.h` 中的 `ops_par
 - NN 功能暴露 Forge 算子时的 CPU/CUDA/SYCL 路由；
 - borrowed/copied 输入及异步执行的生命周期。
 
-NN 测试放在 `tests/nn_test/`。算子数值和后端测试放在 `tests/ops_test/`；不能只通过一个大型 provider 模型间接测试 kernel。
+NN 测试放在 `tests/nn/`。算子数值和后端测试放在 `tests/ops/`；不能只通过一个大型 provider 模型间接测试 kernel。
 
 ## 构建检查
 

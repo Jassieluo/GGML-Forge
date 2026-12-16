@@ -30,8 +30,8 @@ src/ops/ops-sycl/<op>.cpp             SYCL kernel
 src/ops/ops-*/ops_*.{cpp,cu}          declarations, probes, registry entries
 src/ops/ops-*/CMakeLists.txt           backend source lists
 src/ops/CMakeLists.txt                 core wrapper source
-tests/ops_test/test_<op>.cpp           reference and backend tests
-tests/ops_test/CMakeLists.txt           test registration
+tests/ops/<domain>/test_<op>.cpp    reference and backend tests
+tests/ops/CMakeLists.txt              test registration
 include/nn/functional/...              optional NN surface
 docs/ops/api*.md                       English and Chinese API updates
 ```
@@ -269,8 +269,8 @@ A new operator test must:
 - compare fused performance with the previous composition and reject clear
   regressions.
 
-Register the test in `tests/ops_test/CMakeLists.txt` and in
-`REGISTERED_OPS_TEST_TARGETS`.
+Register the test in `tests/ops/CMakeLists.txt` under `_ops_simple_tests`
+(or append custom multi-suite targets to `_ops_dev_targets` for `forge-ops-dev`).
 
 ## 9. Build and validation
 

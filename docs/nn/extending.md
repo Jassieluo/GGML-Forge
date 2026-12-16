@@ -146,8 +146,8 @@ At minimum, cover:
 - all intended CPU/CUDA/SYCL routes when the NN feature exposes a Forge op;
 - lifetime behavior for borrowed/copied input and asynchronous execution.
 
-NN tests live under `tests/nn_test/`. Ops-level numerical and backend tests
-belong under `tests/ops_test/`; avoid testing the same kernel implementation
+NN tests live under `tests/nn/`. Ops-level numerical and backend tests
+belong under `tests/ops/`; avoid testing the same kernel implementation
 only through a large provider model.
 
 ## Build checklist
