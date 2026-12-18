@@ -75,19 +75,18 @@ bool BertModel::load(const std::string& path, ggml_backend_t backend) {
 }
 
 tensor::Tensor BertModel::forward(
-    tensor::Context& context,
     const tensor::Tensor& input_ids,
     const tensor::Tensor& position_ids,
     const tensor::Tensor& token_type_ids
 ) {
-    tensor::Tensor x = word_embeddings(context, input_ids)
-        + position_embeddings(context, position_ids)
-        + token_type_embeddings(context, token_type_ids);
+    tensor::Tensor x = word_embeddings(input_ids)
+        + position_embeddings(position_ids)
+        + token_type_embeddings(token_type_ids);
     if (x.dtype() != GGML_TYPE_F32) {
         x = x.cast(GGML_TYPE_F32).contiguous();
     }
-    x = embeddings_ln(context, x);
-    return encoder(context, x);
+    x = embeddings_ln(x);
+    return encoder(x);
 }
 
 struct ggml_tensor* BertRunner::forward(struct ggml_context* ctx_graph, const std::vector<int32_t>& input_ids) {
@@ -112,7 +111,7 @@ struct ggml_tensor* BertRunner::forward(struct ggml_context* ctx_graph, const st
     tensor::Tensor token_type_ids_tensor = execution_context.input<int32_t>("bert.token_type_ids", {seq_len});
 
     tensor::Tensor x = model_.forward(
-        execution_context, input_ids_tensor, position_ids_tensor, token_type_ids_tensor);
+        input_ids_tensor, position_ids_tensor, token_type_ids_tensor);
 
     try {
         runtime::Executor executor(backend_, workspace_, policy);

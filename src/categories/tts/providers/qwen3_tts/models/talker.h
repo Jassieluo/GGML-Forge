@@ -71,9 +71,9 @@ struct Qwen3TTSTextProjection : public nn::Module {
 
     NN_MODULE(linear_fc1, linear_fc2)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input) {
-        const tensor::Tensor h = linear_fc1.forward(context, input).silu();
-        return linear_fc2.forward(context, h);
+    tensor::Tensor forward(const tensor::Tensor& input) {
+        const tensor::Tensor h = linear_fc1.forward(input).silu();
+        return linear_fc2.forward(h);
     }
 };
 
@@ -100,8 +100,8 @@ struct Qwen3TTSCodePredictor : public nn::Module {
     }
 
     void configure(const Qwen3TTSTalkerConfig& cfg);
-    tensor::Tensor project_input(tensor::Context& context, const tensor::Tensor& input) {
-        return small_to_mtp_projection ? small_to_mtp_projection->forward(context, input) : input;
+    tensor::Tensor project_input(const tensor::Tensor& input) {
+        return small_to_mtp_projection ? small_to_mtp_projection->forward(input) : input;
     }
 };
 

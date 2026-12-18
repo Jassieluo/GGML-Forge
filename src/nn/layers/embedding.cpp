@@ -7,10 +7,11 @@
 
 namespace nn {
 
-tensor::Tensor Embedding::forward(tensor::Context& context, const tensor::Tensor& input_ids) {
+tensor::Tensor Embedding::forward(const tensor::Tensor& input_ids) {
     if (!input_ids.defined()) {
         throw std::invalid_argument("nn::Embedding::forward: input_ids tensor is empty");
     }
+    tensor::Context& context = tensor::require_context(input_ids);
     ggml_tensor* raw = (input_ids.ndim() == 0)
         ? input_ids.as_ggml_1d()
         : input_ids.flatten(0, -1).as_ggml_1d();

@@ -30,19 +30,22 @@ ggml_tensor* as_trailing_dim_raw(const tensor::Tensor& input, const char* layer)
 
 } // namespace
 
-tensor::Tensor LayerNorm::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor LayerNorm::forward(const tensor::Tensor& input) {
+    ggml_tensor* x_raw = as_trailing_dim_raw(input, "nn::LayerNorm::forward");
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* out = functional::detail::layer_norm(
-        context.native_handle(), as_trailing_dim_raw(input, "nn::LayerNorm::forward"),
+        context.native_handle(), x_raw,
         gamma.local_tensor(), beta.local_tensor(), eps, resolve_backend(context));
     if (!out) throw std::runtime_error("nn::LayerNorm::forward returned nullptr");
     return finish_norm_tensor(context, out, input.shape(), backend());
 }
 
 tensor::Tensor LayerNorm::forward_residual(
-    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& residual) {
+    const tensor::Tensor& input, const tensor::Tensor& residual) {
     if (!input.defined() || !residual.defined()) {
         throw std::invalid_argument("nn::LayerNorm::forward_residual: input and residual must not be empty");
     }
+    tensor::Context& context = tensor::require_same_context(input, residual);
     if (input.shape() != residual.shape()) {
         throw std::invalid_argument("nn::LayerNorm::forward_residual: input and residual shapes must match");
     }
@@ -65,10 +68,11 @@ tensor::Tensor LayerNorm::forward_residual(
     return finish_norm_tensor(context, out, input.shape(), backend());
 }
 
-tensor::Tensor InstanceNorm::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor InstanceNorm::forward(const tensor::Tensor& input) {
     if (!input.defined() || input.ndim() < 3) {
         throw std::invalid_argument("nn::InstanceNorm::forward: expected [B, C, *spatial] with rank >= 3");
     }
+    tensor::Context& context = tensor::require_context(input);
     tensor::Tensor flat3d = input.flatten(2, -1);
     ggml_tensor* out = ggml_ops_instance_norm(
         context.native_handle(), flat3d.as_ggml_3d(),
@@ -78,13 +82,13 @@ tensor::Tensor InstanceNorm::forward(tensor::Context& context, const tensor::Ten
 }
 
 tensor::Tensor AdaLN::forward(
-    tensor::Context& context,
     const tensor::Tensor& input,
     const tensor::Tensor& scale,
     const tensor::Tensor& shift) {
     if (!input.defined() || !scale.defined() || !shift.defined()) {
         throw std::invalid_argument("nn::AdaLN::forward: input, scale, and shift must not be empty");
     }
+    tensor::Context& context = tensor::require_same_context(input, scale, shift);
     ggml_tensor* out = ggml_ops_ada_ln(
         context.native_handle(), input.as_ggml_nd(), scale.as_ggml_nd(),
         shift.as_ggml_nd(), eps, resolve_backend(context));
@@ -93,17 +97,18 @@ tensor::Tensor AdaLN::forward(
 }
 
 AdaLayerNormZero::Output AdaLayerNormZero::forward(
-    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& embedding) {
+    const tensor::Tensor& input, const tensor::Tensor& embedding) {
     if (!input.defined() || !embedding.defined()) {
         throw std::invalid_argument("nn::AdaLayerNormZero::forward: input and embedding must not be empty");
     }
+    tensor::Context& context = tensor::require_same_context(input, embedding);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t target = resolve_backend(context);
     const tensor::Tensor activated = embedding.silu();
     tensor::Tensor proj_t;
     {
         tensor::Context::BackendGuard guard = enter_backend(context);
-        proj_t = linear.forward(context, activated);
+        proj_t = linear.forward(activated);
     }
     ggml_tensor* projection = proj_t.as_ggml_2d();
     const int64_t dimension = projection->ne[0] / 6;
@@ -140,18 +145,21 @@ AdaLayerNormZero::Output AdaLayerNormZero::forward(
     return result;
 }
 
-tensor::Tensor RMSNorm::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor RMSNorm::forward(const tensor::Tensor& input) {
+    ggml_tensor* x_raw = as_trailing_dim_raw(input, "nn::RMSNorm::forward");
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* out = functional::detail::rms_norm(
-        context.native_handle(), as_trailing_dim_raw(input, "nn::RMSNorm::forward"),
+        context.native_handle(), x_raw,
         weight.tensor(), eps);
     if (!out) throw std::runtime_error("nn::RMSNorm::forward returned nullptr");
     return finish_norm_tensor(context, out, input.shape(), backend());
 }
 
-tensor::Tensor LayerScale::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor LayerScale::forward(const tensor::Tensor& input) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::LayerScale::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* w = gamma.tensor();
     const int64_t dim = w->ne[0];
     if (input.size(-1) != dim && input.ndim() >= 2 && input.size(1) == dim) {
@@ -172,10 +180,11 @@ tensor::Tensor LayerScale::forward(tensor::Context& context, const tensor::Tenso
     return finish_norm_tensor(context, out, input.shape(), backend());
 }
 
-tensor::Tensor GroupNorm::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor GroupNorm::forward(const tensor::Tensor& input) {
     if (!input.defined() || input.ndim() < 2) {
         throw std::invalid_argument("nn::GroupNorm::forward: expected [B, C, *spatial] with rank >= 2");
     }
+    tensor::Context& context = tensor::require_context(input);
     tensor::Tensor bcl = (input.ndim() == 2) ? input.unsqueeze(-1) : input.flatten(2, -1);
     ggml_tensor* raw = bcl.as_ggml_3d();
     const int64_t L = raw->ne[0];
@@ -190,13 +199,14 @@ tensor::Tensor GroupNorm::forward(tensor::Context& context, const tensor::Tensor
 }
 
 tensor::Tensor AdaIN1d::forward(
-    tensor::Context& context, const tensor::Tensor& x_bcl, const tensor::Tensor& style) {
+    const tensor::Tensor& x_bcl, const tensor::Tensor& style) {
     if (!x_bcl.defined() || !style.defined()) {
         throw std::invalid_argument("nn::AdaIN1d::forward: x_bcl and style must not be empty");
     }
     if (x_bcl.ndim() != 2 && x_bcl.ndim() != 3) {
         throw std::invalid_argument("nn::AdaIN1d::forward: expected [C, L] or [B, C, L]");
     }
+    tensor::Context& context = tensor::require_same_context(x_bcl, style);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t target = resolve_backend(context);
     ggml_tensor* x_raw = (x_bcl.ndim() == 3) ? x_bcl.as_ggml_3d() : x_bcl.as_ggml_2d();
@@ -205,7 +215,7 @@ tensor::Tensor AdaIN1d::forward(
     tensor::Tensor h_t;
     {
         tensor::Context::BackendGuard guard = enter_backend(context);
-        h_t = fc.forward(context, style_2d);
+        h_t = fc.forward(style_2d);
     }
     ggml_tensor* h = h_t.as_ggml_2d();
     const int64_t B = std::max<int64_t>(1, h->ne[1]);

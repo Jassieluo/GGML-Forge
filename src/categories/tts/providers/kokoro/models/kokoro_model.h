@@ -68,7 +68,7 @@ struct KokoroAlbert : public nn::Module {
     NN_MODULE(we, pe, te, eln, eproj, q, k, v, dense, att_ln, ffn, ffn_out, full_ln)
 
     void configure(int layers, int hidden, int heads, float eps);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_ids);
+    tensor::Tensor forward(const tensor::Tensor& input_ids);
 };
 
 struct KokoroTextEncoder : public nn::Module {
@@ -85,7 +85,7 @@ struct KokoroTextEncoder : public nn::Module {
 
     void configure(int kernel_size);
     // Returns [T, hidden_dim]
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_ids);
+    tensor::Tensor forward(const tensor::Tensor& input_ids);
 };
 
 struct KokoroAdaLayerNorm : public nn::Module {
@@ -100,7 +100,7 @@ struct KokoroAdaLayerNorm : public nn::Module {
 
     // x: [T, C], style: [style_dim] -> [T, C]
     tensor::Tensor forward(
-        tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style);
+        const tensor::Tensor& x, const tensor::Tensor& style);
 };
 
 struct KokoroDurationEncoder : public nn::Module {
@@ -115,7 +115,7 @@ struct KokoroDurationEncoder : public nn::Module {
 
     // d_en: [T, 512], style: [128] -> [T, 640]
     tensor::Tensor forward(
-        tensor::Context& context, const tensor::Tensor& d_en, const tensor::Tensor& style);
+        const tensor::Tensor& d_en, const tensor::Tensor& style);
 };
 
 struct KokoroAdainResBlk1d : public nn::Module {
@@ -135,7 +135,7 @@ struct KokoroAdainResBlk1d : public nn::Module {
     void configure(int in_c, int out_c, bool do_upsample);
     // x: [dim_in, L], style: [style_dim] -> [dim_out, L_out]
     tensor::Tensor forward(
-        tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style);
+        const tensor::Tensor& x, const tensor::Tensor& style);
 };
 
 struct KokoroProsodyPredictor : public nn::Module {
@@ -160,7 +160,6 @@ struct KokoroProsodyPredictor : public nn::Module {
     void configure(int hidden_dim);
     // Part 2: en [F, 640], style [128] -> sets out_f0 [1, 2*F], out_n [1, 2*F]
     void forward_f0n(
-        tensor::Context& context,
         const tensor::Tensor& en,
         const tensor::Tensor& style,
         tensor::Tensor& out_f0,
@@ -180,7 +179,7 @@ struct KokoroAdaINResBlock1 : public nn::Module {
     void configure(int kernel_size, const int dilations[3], bool high_sens_conv = false);
     // x: [C, L], style: [style_dim]
     tensor::Tensor forward(
-        tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style);
+        const tensor::Tensor& x, const tensor::Tensor& style);
 };
 
 struct KokoroGenerator : public nn::Module {
@@ -196,7 +195,6 @@ struct KokoroGenerator : public nn::Module {
     void configure(const KokoroConfig& cfg);
     // x: [512, 2*F], har: [22, 120*F + 1], style: [128] -> [22, 120*F + 1]
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& har,
         const tensor::Tensor& style);
@@ -218,7 +216,6 @@ struct KokoroDecoder : public nn::Module {
     void configure(const KokoroConfig& cfg);
     // asr_cl: [512, F], f0_2f: [1, 2*F], n_2f: [1, 2*F], style: [128] -> [512, 2*F]
     tensor::Tensor forward_features(
-        tensor::Context& context,
         const tensor::Tensor& asr_cl,
         const tensor::Tensor& f0_2f,
         const tensor::Tensor& n_2f,

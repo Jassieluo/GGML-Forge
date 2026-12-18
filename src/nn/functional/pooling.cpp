@@ -98,19 +98,24 @@ tensor::Tensor wrap_pool_2d(tensor::Context& ctx, const tensor::Tensor& in, ggml
 
 } // namespace
 
-tensor::Tensor max_pool1d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+tensor::Tensor max_pool1d(const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     return wrap_pool_1d(ctx, input, detail::max_pool1d(ctx.native_handle(), input.as_ggml_nd(), config, ctx.backend()));
 }
-tensor::Tensor avg_pool1d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+tensor::Tensor avg_pool1d(const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     return wrap_pool_1d(ctx, input, detail::avg_pool1d(ctx.native_handle(), input.as_ggml_nd(), config, ctx.backend()));
 }
-tensor::Tensor max_pool2d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+tensor::Tensor max_pool2d(const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     return wrap_pool_2d(ctx, input, detail::max_pool2d(ctx.native_handle(), input.as_ggml_nd(), config, ctx.backend()));
 }
-tensor::Tensor avg_pool2d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+tensor::Tensor avg_pool2d(const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     return wrap_pool_2d(ctx, input, detail::avg_pool2d(ctx.native_handle(), input.as_ggml_nd(), config, ctx.backend()));
 }
-tensor::Tensor max_pool3d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+tensor::Tensor max_pool3d(const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     const bool has_b = (input.ndim() == 5);
     const int64_t B = has_b ? input.size(0) : 1;
     const int64_t C = input.size(has_b ? 1 : 0);
@@ -119,7 +124,8 @@ tensor::Tensor max_pool3d(tensor::Context& ctx, const tensor::Tensor& input, con
     if (!out) throw std::runtime_error("nn::F::max_pool3d returned nullptr");
     return tensor::Tensor::from_ggml(ctx, out);
 }
-tensor::Tensor avg_pool3d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+tensor::Tensor avg_pool3d(const tensor::Tensor& input, const ggml_ops_ext::ops_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     const bool has_b = (input.ndim() == 5);
     const int64_t B = has_b ? input.size(0) : 1;
     const int64_t C = input.size(has_b ? 1 : 0);
@@ -129,19 +135,24 @@ tensor::Tensor avg_pool3d(tensor::Context& ctx, const tensor::Tensor& input, con
     return tensor::Tensor::from_ggml(ctx, out);
 }
 
-tensor::Tensor adaptive_max_pool1d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+tensor::Tensor adaptive_max_pool1d(const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     return wrap_pool_1d(ctx, input, detail::adaptive_max_pool1d(ctx.native_handle(), input.as_ggml_nd(), config, ctx.backend()));
 }
-tensor::Tensor adaptive_avg_pool1d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+tensor::Tensor adaptive_avg_pool1d(const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     return wrap_pool_1d(ctx, input, detail::adaptive_avg_pool1d(ctx.native_handle(), input.as_ggml_nd(), config, ctx.backend()));
 }
-tensor::Tensor adaptive_max_pool2d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+tensor::Tensor adaptive_max_pool2d(const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     return wrap_pool_2d(ctx, input, detail::adaptive_max_pool2d(ctx.native_handle(), input.as_ggml_nd(), config, ctx.backend()));
 }
-tensor::Tensor adaptive_avg_pool2d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+tensor::Tensor adaptive_avg_pool2d(const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     return wrap_pool_2d(ctx, input, detail::adaptive_avg_pool2d(ctx.native_handle(), input.as_ggml_nd(), config, ctx.backend()));
 }
-tensor::Tensor adaptive_max_pool3d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+tensor::Tensor adaptive_max_pool3d(const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     const bool has_b = (input.ndim() == 5);
     const int64_t B = has_b ? input.size(0) : 1;
     const int64_t C = input.size(has_b ? 1 : 0);
@@ -153,7 +164,8 @@ tensor::Tensor adaptive_max_pool3d(tensor::Context& ctx, const tensor::Tensor& i
         : tensor::Shape{C, config.output_size[2], config.output_size[1], config.output_size[0]};
     return tensor::Tensor::from_ggml(ctx, out, std::move(s));
 }
-tensor::Tensor adaptive_avg_pool3d(tensor::Context& ctx, const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+tensor::Tensor adaptive_avg_pool3d(const tensor::Tensor& input, const ggml_ops_ext::ops_adaptive_pool_nd_config& config) {
+    tensor::Context& ctx = tensor::require_context(input);
     const bool has_b = (input.ndim() == 5);
     const int64_t B = has_b ? input.size(0) : 1;
     const int64_t C = input.size(has_b ? 1 : 0);

@@ -91,17 +91,17 @@ void linear_host_f32(
 } // namespace
 
 tensor::Tensor CodecTransformerLayer::forward(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& pos_tensor,
     const tensor::Tensor& mask) {
+    tensor::Context& context = tensor::require_same_context(x, pos_tensor, mask);
     tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_context* ctx = context.native_handle();
     const int64_t T = x.size(0);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    tensor::Tensor h = norm1.forward(context, x);
-    tensor::Tensor qkv = in_proj.forward(context, h); // [T, 3 * d_model]
+    tensor::Tensor h = norm1.forward(x);
+    tensor::Tensor qkv = in_proj.forward(h); // [T, 3 * d_model]
     std::vector<tensor::Tensor> parts = qkv.chunk(3, -1);
     tensor::Tensor q = parts[0].reshape({T, num_heads, head_dim});
     tensor::Tensor k = parts[1].reshape({T, num_heads, head_dim});
@@ -118,16 +118,16 @@ tensor::Tensor CodecTransformerLayer::forward(
     tensor::Tensor K = tensor::Tensor::from_ggml(context, k_rope, {T, num_heads, head_dim}).transpose(0, 1);
     tensor::Tensor V = v.transpose(0, 1);
 
-    tensor::Tensor att = nn::F::attention(context, Q, K, V, mask, nullptr, scale, -1);
+    tensor::Tensor att = nn::F::attention(Q, K, V, mask, nullptr, scale, -1);
     att = att.transpose(0, 1).contiguous().reshape({T, d_model});
-    att = ls1.forward(context, out_proj.forward(context, att));
+    att = ls1.forward(out_proj.forward(att));
     tensor::Tensor x1 = x + att;
 
-    tensor::Tensor h2 = norm2.forward(context, x1);
-    tensor::Tensor f0 = ffn0.forward(context, h2);
+    tensor::Tensor h2 = norm2.forward(x1);
+    tensor::Tensor f0 = ffn0.forward(h2);
     ggml_tensor* gelu_raw = ggml_gelu_erf(ctx, f0.as_ggml_1d());
-    tensor::Tensor f = ffn2.forward(context, tensor::Tensor::from_ggml(context, gelu_raw, f0.shape()));
-    f = ls2.forward(context, f);
+    tensor::Tensor f = ffn2.forward(tensor::Tensor::from_ggml(context, gelu_raw, f0.shape()));
+    f = ls2.forward(f);
     return x1 + f;
 }
 
@@ -145,11 +145,11 @@ void CodecProjectedTransformer::configure(int num_layers, int d, int heads, int 
     }
 }
 
-tensor::Tensor CodecProjectedTransformer::forward(
-    tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor CodecProjectedTransformer::forward(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int64_t T = x.size(0);
-    tensor::Tensor h = input_proj.forward(context, x); // [T, d_model]
+    tensor::Tensor h = input_proj.forward(x); // [T, d_model]
 
     std::vector<int32_t> pos_vals(static_cast<size_t>(T));
     std::iota(pos_vals.begin(), pos_vals.end(), 0);
@@ -158,9 +158,9 @@ tensor::Tensor CodecProjectedTransformer::forward(
     tensor::Tensor mask_t = context.constant<float>("codec.mask", {T, T}, mask_vals);
 
     for (CodecTransformerLayer& layer : layers) {
-        h = layer.forward(context, h, pos_t, mask_t);
+        h = layer.forward(h, pos_t, mask_t);
     }
-    return output_proj.forward(context, h);
+    return output_proj.forward(h);
 }
 
 void ResidualLFQ::configure(int n_vq) {
@@ -417,13 +417,13 @@ std::vector<int32_t> MossAudioTokenizerModel::encode_pcm(
     tensor::Context ctx(target, policy);
     tensor::Tensor x = ctx.constant<float>("codec.in", {static_cast<int64_t>(flat_len), 1}, flat);
     x = patch_encode(x, 240);
-    x = enc[0].forward(ctx, x);
+    x = enc[0].forward(x);
     x = patch_encode(x, 2);
-    x = enc[1].forward(ctx, x);
+    x = enc[1].forward(x);
     x = patch_encode(x, 2);
-    x = enc[2].forward(ctx, x);
+    x = enc[2].forward(x);
     x = patch_encode(x, 2);
-    x = enc[3].forward(ctx, x);
+    x = enc[3].forward(x);
     x = patch_encode(x, 4); // [T_codes, 768]
 
     runtime::Executor ex(target, workspace, policy);
@@ -457,13 +457,13 @@ std::vector<float> MossAudioTokenizerModel::decode_codes(
     tensor::Context ctx(target, policy);
     tensor::Tensor x = ctx.constant<float>("codec.lat", {n_frames, config.code_dim}, latents);
     x = patch_decode(x, 4);
-    x = dec[0].forward(ctx, x);
+    x = dec[0].forward(x);
     x = patch_decode(x, 2);
-    x = dec[1].forward(ctx, x);
+    x = dec[1].forward(x);
     x = patch_decode(x, 2);
-    x = dec[2].forward(ctx, x);
+    x = dec[2].forward(x);
     x = patch_decode(x, 2);
-    x = dec[3].forward(ctx, x);
+    x = dec[3].forward(x);
     x = patch_decode(x, 240); // [n_frames * 3840, 1]
 
     runtime::Executor ex(target, workspace, policy);

@@ -74,7 +74,6 @@ struct DecoderRVQGroup : public nn::Module {
 
     void configure(int n_q);
     tensor::Tensor forward(
-        tensor::Context& context,
         const std::vector<tensor::Tensor>& indices_per_q);
 };
 
@@ -104,7 +103,6 @@ struct DecoderPreTransformerLayer : public nn::Module {
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& mask);
@@ -120,7 +118,6 @@ struct DecoderPreTransformer : public nn::Module {
 
     void configure(const Qwen3TTSTokenizerConfig& cfg);
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const Qwen3TTSTokenizerConfig& cfg);
 };
@@ -135,7 +132,7 @@ struct DecoderConvNeXtBlock : public nn::Module {
 
     NN_MODULE(dwconv, norm, pwconv1, pwconv2, gamma)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct DecoderUpsampleStage : public nn::Module {
@@ -154,7 +151,7 @@ struct DecoderUpsampleStage : public nn::Module {
         upconv.conv.stride = factor;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct DecoderResidualUnit : public nn::Module {
@@ -170,7 +167,7 @@ struct DecoderResidualUnit : public nn::Module {
         conv1.conv.dilation = dilation;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct DecoderBlockInner : public nn::Module {
@@ -195,7 +192,7 @@ struct DecoderBlockInner : public nn::Module {
         upconv.conv.stride = rate;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct DecoderBlock : public nn::Module {
@@ -206,8 +203,8 @@ struct DecoderBlock : public nn::Module {
     DecoderBlock() = default;
     explicit DecoderBlock(int rate) : block(rate) {}
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input) {
-        return block.forward(context, input);
+    tensor::Tensor forward(const tensor::Tensor& input) {
+        return block.forward(input);
     }
 };
 
@@ -231,7 +228,7 @@ struct DecoderAcousticStack : public nn::Module {
         fn("6", self.conv_out);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct Qwen3TTSDecoder12Hz : public nn::Module {
@@ -245,7 +242,6 @@ struct Qwen3TTSDecoder12Hz : public nn::Module {
 
     void configure(const Qwen3TTSTokenizerConfig& cfg);
     tensor::Tensor forward_chunk(
-        tensor::Context& context,
         const std::vector<tensor::Tensor>& codes_per_q,
         const Qwen3TTSTokenizerConfig& cfg);
 };
@@ -262,7 +258,7 @@ struct MimiResnetBlockInner : public nn::Module {
         fn("3", self.conv2);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct MimiResnetBlock : public nn::Module {
@@ -270,8 +266,8 @@ struct MimiResnetBlock : public nn::Module {
 
     NN_MODULE(block)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input) {
-        return block.forward(context, input) + input;
+    tensor::Tensor forward(const tensor::Tensor& input) {
+        return block.forward(input) + input;
     }
 };
 
@@ -301,7 +297,7 @@ struct MimiSeanetLayers : public nn::Module {
         fn("14", self.conv_out);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct MimiSeanetEncoder : public nn::Module {
@@ -309,8 +305,8 @@ struct MimiSeanetEncoder : public nn::Module {
 
     NN_MODULE(layers)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input) {
-        return layers.forward(context, input);
+    tensor::Tensor forward(const tensor::Tensor& input) {
+        return layers.forward(input);
     }
 };
 
@@ -320,7 +316,7 @@ struct MimiMLP : public nn::Module {
 
     NN_MODULE(fc1, fc2)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct MimiTransformerLayer : public nn::Module {
@@ -342,7 +338,6 @@ struct MimiTransformerLayer : public nn::Module {
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& mask);
@@ -355,7 +350,6 @@ struct MimiTransformer : public nn::Module {
 
     void configure(const Qwen3TTSTokenizerConfig& cfg);
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const Qwen3TTSTokenizerConfig& cfg);
 };

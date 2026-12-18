@@ -20,7 +20,7 @@ struct BigVGANAliasFreeAct : public nn::Module {
 
     NN_MODULE(alpha, beta, up_filter, down_filter)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_cl);
+    tensor::Tensor forward(const tensor::Tensor& x_cl);
 };
 
 struct BigVGANResBlock : public nn::Module {
@@ -34,7 +34,7 @@ struct BigVGANResBlock : public nn::Module {
     BigVGANResBlock() = default;
     explicit BigVGANResBlock(int k);
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_cl);
+    tensor::Tensor forward(const tensor::Tensor& x_cl);
 };
 
 class IndexBigVGANModel final : public nn::Module {

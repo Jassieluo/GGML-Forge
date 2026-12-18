@@ -44,12 +44,12 @@ void CausalResidualUnit::configure(int dilation, int groups) {
 }
 
 tensor::Tensor CausalResidualUnit::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = act1.forward(context, input);
-    h = conv1.forward(context, h);
-    h = act2.forward(context, h);
-    h = conv2.forward(context, h);
+    tensor::Tensor h = act1.forward(input);
+    h = conv1.forward(h);
+    h = act2.forward(h);
+    h = conv2.forward(h);
     return input + h;
 }
 
@@ -67,13 +67,13 @@ void CausalEncoderBlock::configure(int stride, int in_dim, bool depthwise) {
 }
 
 tensor::Tensor CausalEncoderBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = res1.forward(context, input);
-    h = res2.forward(context, h);
-    h = res3.forward(context, h);
-    h = act.forward(context, h);
-    return downconv.forward(context, h);
+    tensor::Tensor h = res1.forward(input);
+    h = res2.forward(h);
+    h = res3.forward(h);
+    h = act.forward(h);
+    return downconv.forward(h);
 }
 
 void AudioVAECausalEncoder::configure(const AudioVAEV2Config& cfg) {
@@ -102,21 +102,22 @@ void AudioVAECausalEncoder::configure(const AudioVAEV2Config& cfg) {
 }
 
 tensor::Tensor AudioVAECausalEncoder::forward(
-    tensor::Context& context, const tensor::Tensor& audio_c_l
+    const tensor::Tensor& audio_c_l
 ) {
-    tensor::Tensor h = conv_in.forward(context, audio_c_l);
+    tensor::Tensor h = conv_in.forward(audio_c_l);
     for (size_t i = 0; i < blocks.size(); ++i) {
-        h = blocks[i].forward(context, h);
+        h = blocks[i].forward(h);
     }
-    return fc_mu.forward(context, h);
+    return fc_mu.forward(h);
 }
 
 tensor::Tensor SampleRateCondLayer::forward(
-    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& sr_idx_tensor
+    const tensor::Tensor& input, const tensor::Tensor& sr_idx_tensor
 ) {
+    tensor::Context& context = tensor::require_same_context(input, sr_idx_tensor);
     const int64_t C = input.size(0);
-    const tensor::Tensor sc = scale_embed.forward(context, sr_idx_tensor).reshape({C, 1});
-    const tensor::Tensor bs = bias_embed.forward(context, sr_idx_tensor).reshape({C, 1});
+    const tensor::Tensor sc = scale_embed.forward(sr_idx_tensor).reshape({C, 1});
+    const tensor::Tensor bs = bias_embed.forward(sr_idx_tensor).reshape({C, 1});
     ggml_context* ctx = context.native_handle();
     ggml_tensor* scaled = ggml_mul(ctx, input.as_ggml_2d(), sc.as_ggml_2d());
     ggml_tensor* shifted = ggml_add(ctx, scaled, bs.as_ggml_2d());
@@ -137,13 +138,13 @@ void CausalDecoderBlock::configure(int stride, int out_dim, bool depthwise) {
 }
 
 tensor::Tensor CausalDecoderBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = act.forward(context, input);
-    h = upconv.forward(context, h);
-    h = res1.forward(context, h);
-    h = res2.forward(context, h);
-    return res3.forward(context, h);
+    tensor::Tensor h = act.forward(input);
+    h = upconv.forward(h);
+    h = res1.forward(h);
+    h = res2.forward(h);
+    return res3.forward(h);
 }
 
 void AudioVAECausalDecoder::configure(const AudioVAEV2Config& cfg) {
@@ -181,27 +182,27 @@ void AudioVAECausalDecoder::configure(const AudioVAEV2Config& cfg) {
 }
 
 tensor::Tensor AudioVAECausalDecoder::forward(
-    tensor::Context& context,
     const tensor::Tensor& latents_c_l,
     const tensor::Tensor& sr_idx_tensor
 ) {
+    (void)tensor::require_same_context(latents_c_l, sr_idx_tensor);
     tensor::Tensor h;
     if (conv_in_dw && conv_in_pw) {
-        h = conv_in_dw->forward(context, latents_c_l);
-        h = conv_in_pw->forward(context, h);
+        h = conv_in_dw->forward(latents_c_l);
+        h = conv_in_pw->forward(h);
     } else if (conv_in) {
-        h = conv_in->forward(context, latents_c_l);
+        h = conv_in->forward(latents_c_l);
     }
 
     for (size_t i = 0; i < blocks.size(); ++i) {
         if (!sr_cond.empty() && sr_idx_tensor.defined()) {
-            h = sr_cond[i].forward(context, h, sr_idx_tensor);
+            h = sr_cond[i].forward(h, sr_idx_tensor);
         }
-        h = blocks[i].forward(context, h);
+        h = blocks[i].forward(h);
     }
 
-    h = snake_out.forward(context, h);
-    h = conv_out.forward(context, h);
+    h = snake_out.forward(h);
+    h = conv_out.forward(h);
     return h.tanh();
 }
 
@@ -303,7 +304,7 @@ std::vector<float> AudioVAEV2::encode(
     const tensor::Tensor wav_t = ctx.constant<float>(
         "vae.enc.audio", {1, static_cast<int64_t>(padded_samples)},
         std::span<const float>(padded));
-    const tensor::Tensor mu_c_l = encoder.forward(ctx, wav_t);           // [D, T_frames]
+    const tensor::Tensor mu_c_l = encoder.forward(wav_t);                 // [D, T_frames]
     const tensor::Tensor mu_t_d = mu_c_l.transpose(0, 1).contiguous();   // [T_frames, D]
 
     runtime::Executor executor(b, workspace, policy);
@@ -360,7 +361,7 @@ std::vector<float> AudioVAEV2::decode(
             sr_t = ctx.constant<int32_t>("vae.dec.sr_idx", {1}, std::span<const int32_t>(&sr_val, 1));
         }
 
-        const tensor::Tensor wav_t = decoder.forward(ctx, z_c_l, sr_t);
+        const tensor::Tensor wav_t = decoder.forward(z_c_l, sr_t);
         runtime::Executor executor(b, workspace, policy);
         runtime::Graph graph = executor.build(ctx, wav_t);
         graph.run();

@@ -41,7 +41,6 @@ ggml_tensor* relative_position_values(
 } // namespace detail
 
 tensor::Tensor attention(
-    tensor::Context& ctx,
     const tensor::Tensor& q,
     const tensor::Tensor& k,
     const tensor::Tensor& v,

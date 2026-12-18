@@ -22,7 +22,7 @@ struct Config {
 class Classify final : public nn::Module {
 public:
     explicit Classify(const Config& config);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(conv, linear)
 
@@ -34,7 +34,7 @@ private:
 class Graph final : public nn::Module {
 public:
     explicit Graph(const Config& config);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     template <typename Self, typename Fn>
     void _nn_visit_fields(this Self& self, Fn&& fn) {
@@ -66,7 +66,7 @@ private:
 class Model final : public nn::Module {
 public:
     explicit Model(Config config);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
     const Config& config() const { return config_; }
 
     NN_MODULE(model)

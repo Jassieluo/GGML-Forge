@@ -7,12 +7,17 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace tensor {
 
 class Context;
+
+namespace detail {
+struct ContextStorage;
+}
 
 class Tensor {
 public:
@@ -26,7 +31,7 @@ public:
     explicit operator bool() const noexcept { return defined(); }
 
     ggml_tensor* raw() const noexcept { return raw_; }
-    Context* ctx() const noexcept { return ctx_; }
+    Context* ctx() const noexcept;
     const Shape& shape() const noexcept { return shape_; }
     int ndim() const noexcept { return static_cast<int>(shape_.size()); }
     int64_t size(int dim) const;
@@ -83,11 +88,10 @@ public:
 private:
     friend class Context;
 
-    Tensor(Context* ctx, ggml_tensor* raw, Shape shape, bool contiguous = true)
-        : raw_(raw), ctx_(ctx), shape_(std::move(shape)), contiguous_(contiguous) {}
+    Tensor(Context* ctx, ggml_tensor* raw, Shape shape, bool contiguous = true);
 
     ggml_tensor* raw_ = nullptr;
-    Context* ctx_ = nullptr;
+    std::weak_ptr<detail::ContextStorage> storage_;
     Shape shape_;
     bool contiguous_ = true;
 

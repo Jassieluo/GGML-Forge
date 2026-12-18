@@ -63,24 +63,24 @@ struct Qwen3Attention : public nn::Module {
 
     // Project, reshape, apply optional QK-Norm, and apply NeoX RoPE -> [heads, T, head_dim]
     void project_qkv(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         tensor::Tensor& out_q,
         tensor::Tensor& out_k,
         tensor::Tensor& out_v
     ) {
+        tensor::Context& context = tensor::require_same_context(x, pos_tensor);
         const int64_t T = x.size(0);
 
-        tensor::Tensor q = q_proj.forward(context, x).reshape({T, n_heads, head_dim});
-        tensor::Tensor k = k_proj.forward(context, x).reshape({T, n_kv_heads, head_dim});
-        tensor::Tensor v = v_proj.forward(context, x).reshape({T, n_kv_heads, head_dim});
+        tensor::Tensor q = q_proj.forward(x).reshape({T, n_heads, head_dim});
+        tensor::Tensor k = k_proj.forward(x).reshape({T, n_kv_heads, head_dim});
+        tensor::Tensor v = v_proj.forward(x).reshape({T, n_kv_heads, head_dim});
 
         if (has_qk_norm && q_norm && q_norm->weight.is_bound()) {
-            q = q_norm->forward(context, q);
+            q = q_norm->forward(q);
         }
         if (has_qk_norm && k_norm && k_norm->weight.is_bound()) {
-            k = k_norm->forward(context, k);
+            k = k_norm->forward(k);
         }
 
         if (pos_tensor.defined()) {
@@ -102,18 +102,16 @@ struct Qwen3Attention : public nn::Module {
     }
 
     tensor::Tensor finish_output(
-        tensor::Context& context,
         const tensor::Tensor& attn_out,
         int64_t T
     ) {
         const tensor::Tensor merged = attn_out.permute({1, 0, 2})
                                               .contiguous()
                                               .reshape({T, static_cast<int64_t>(n_heads) * head_dim});
-        return o_proj.forward(context, merged);
+        return o_proj.forward(merged);
     }
 
     tensor::Tensor forward_prefill(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer,
@@ -123,14 +121,13 @@ struct Qwen3Attention : public nn::Module {
         tensor::Tensor q;
         tensor::Tensor k;
         tensor::Tensor v;
-        project_qkv(context, x, pos_tensor, q, k, v);
+        project_qkv(x, pos_tensor, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-        const tensor::Tensor attn_out = kv_cache.prefill_attention(context, layer, q, k, v, scale, mask);
-        return finish_output(context, attn_out, x.size(0));
+        const tensor::Tensor attn_out = kv_cache.prefill_attention(layer, q, k, v, scale, mask);
+        return finish_output(attn_out, x.size(0));
     }
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer,
@@ -142,29 +139,29 @@ struct Qwen3Attention : public nn::Module {
         tensor::Tensor q;
         tensor::Tensor k;
         tensor::Tensor v;
-        project_qkv(context, x, position_tensor, q, k, v);
+        project_qkv(x, position_tensor, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         const tensor::Tensor& kv_pos = kv_position_tensor.defined() ? kv_position_tensor : position_tensor;
         const tensor::Tensor attn_out = kv_cache.decode_attention(
-            context, layer, q, k, v, kv_pos, valid_length_tensor, scale, mask);
-        return finish_output(context, attn_out, x.size(0));
+            layer, q, k, v, kv_pos, valid_length_tensor, scale, mask);
+        return finish_output(attn_out, x.size(0));
     }
 
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& mask
     ) {
+        tensor::Context& context = tensor::require_same_context(x, pos_tensor, mask);
         tensor::Context::BackendGuard guard = enter_backend(context);
         tensor::Tensor q;
         tensor::Tensor k;
         tensor::Tensor v;
-        project_qkv(context, x, pos_tensor, q, k, v);
+        project_qkv(x, pos_tensor, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         const tensor::Tensor attn_out = nn::functional::attention(
-            context, q, k, v, mask, nullptr, scale, -1);
-        return finish_output(context, attn_out, x.size(0));
+            q, k, v, mask, nullptr, scale, -1);
+        return finish_output(attn_out, x.size(0));
     }
 };
 
@@ -184,23 +181,21 @@ struct Qwen3DecoderLayer : public nn::Module {
     }
 
     tensor::Tensor forward_prefill(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& mask
     ) {
-        tensor::Tensor h = input_layernorm.forward(context, x);
-        h = self_attn.forward_prefill(context, h, kv_cache, layer, pos_tensor, mask);
+        tensor::Tensor h = input_layernorm.forward(x);
+        h = self_attn.forward_prefill(h, kv_cache, layer, pos_tensor, mask);
         const tensor::Tensor residual = x + h;
-        h = post_attention_layernorm.forward(context, residual);
-        h = mlp.forward(context, h);
+        h = post_attention_layernorm.forward(residual);
+        h = mlp.forward(h);
         return residual + h;
     }
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer,
@@ -209,13 +204,13 @@ struct Qwen3DecoderLayer : public nn::Module {
         const tensor::Tensor& mask = {},
         const tensor::Tensor& kv_position_tensor = {}
     ) {
-        tensor::Tensor h = input_layernorm.forward(context, x);
+        tensor::Tensor h = input_layernorm.forward(x);
         h = self_attn.forward_decode(
-            context, h, kv_cache, layer, position_tensor, valid_length_tensor,
+            h, kv_cache, layer, position_tensor, valid_length_tensor,
             mask, kv_position_tensor);
         const tensor::Tensor residual = x + h;
-        h = post_attention_layernorm.forward(context, residual);
-        h = mlp.forward(context, h);
+        h = post_attention_layernorm.forward(residual);
+        h = mlp.forward(h);
         return residual + h;
     }
 };

@@ -30,7 +30,6 @@ struct VoxCPMAttention : public nn::Module {
     NN_MODULE(q_proj, k_proj, v_proj, o_proj)
 
     void project_qkv(
-        tensor::Context& context,
         const tensor::Tensor& x,              // [S, H] or [B, S, H]
         const tensor::Tensor& pos_tensor,     // [S] I32 or empty
         const tensor::Tensor& freq_factors,   // [head_dim/2] F32 or empty
@@ -38,13 +37,14 @@ struct VoxCPMAttention : public nn::Module {
         tensor::Tensor& out_k,
         tensor::Tensor& out_v
     ) {
+        tensor::Context& context = tensor::require_same_context(x, pos_tensor, freq_factors);
         const bool is_2d = (x.ndim() <= 2);
         const int64_t B = is_2d ? 1 : x.size(0);
         const int64_t S = is_2d ? x.size(0) : x.size(1);
 
-        tensor::Tensor q = q_proj.forward(context, x);
-        tensor::Tensor k = k_proj.forward(context, x);
-        tensor::Tensor v = v_proj.forward(context, x);
+        tensor::Tensor q = q_proj.forward(x);
+        tensor::Tensor k = k_proj.forward(x);
+        tensor::Tensor v = v_proj.forward(x);
 
         if (is_2d) {
             q = q.reshape({S, n_heads, head_dim});
@@ -85,7 +85,6 @@ struct VoxCPMAttention : public nn::Module {
     }
 
     tensor::Tensor finish_output(
-        tensor::Context& context,
         const tensor::Tensor& attn_out,
         int64_t S,
         int64_t B,
@@ -98,12 +97,11 @@ struct VoxCPMAttention : public nn::Module {
         } else {
             merged = attn_out.permute({0, 2, 1, 3}).contiguous().reshape({B, S, proj_in});
         }
-        return o_proj.forward(context, merged);
+        return o_proj.forward(merged);
     }
 
     // Batched non-causal (kv_cache == nullptr, B >= 1) or causal KV-filling prefill (kv_cache != nullptr, B == 1).
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& freq_factors,
@@ -111,6 +109,7 @@ struct VoxCPMAttention : public nn::Module {
         nn::KVCache* kv_cache,
         int layer_idx
     ) {
+        tensor::Context& context = tensor::require_same_context(x, pos_tensor, freq_factors, mask);
         tensor::Context::BackendGuard guard = enter_backend(context);
         const bool is_2d = (x.ndim() <= 2);
         const int64_t B = is_2d ? 1 : x.size(0);
@@ -118,16 +117,15 @@ struct VoxCPMAttention : public nn::Module {
         tensor::Tensor q;
         tensor::Tensor k;
         tensor::Tensor v;
-        project_qkv(context, x, pos_tensor, freq_factors, q, k, v);
+        project_qkv(x, pos_tensor, freq_factors, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         const tensor::Tensor attn_out = kv_cache
-            ? kv_cache->prefill_attention(context, layer_idx, q, k, v, scale, mask)
-            : nn::functional::attention(context, q, k, v, mask, nullptr, scale, -1);
-        return finish_output(context, attn_out, S, B, is_2d);
+            ? kv_cache->prefill_attention(layer_idx, q, k, v, scale, mask)
+            : nn::functional::attention(q, k, v, mask, nullptr, scale, -1);
+        return finish_output(attn_out, S, B, is_2d);
     }
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer_idx,
@@ -142,11 +140,11 @@ struct VoxCPMAttention : public nn::Module {
         tensor::Tensor q;
         tensor::Tensor k;
         tensor::Tensor v;
-        project_qkv(context, x, position_tensor, freq_factors, q, k, v);
+        project_qkv(x, position_tensor, freq_factors, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         const tensor::Tensor attn_out = kv_cache.decode_attention(
-            context, layer_idx, q, k, v, position_tensor, valid_length_tensor, scale, mask);
-        return finish_output(context, attn_out, S, B, is_2d);
+            layer_idx, q, k, v, position_tensor, valid_length_tensor, scale, mask);
+        return finish_output(attn_out, S, B, is_2d);
     }
 };
 
@@ -168,7 +166,6 @@ struct VoxCPMDecoderLayer : public nn::Module {
     }
 
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& freq_factors,
@@ -176,15 +173,15 @@ struct VoxCPMDecoderLayer : public nn::Module {
         nn::KVCache* kv_cache,
         int layer_idx
     ) {
-        tensor::Tensor h = input_layernorm.forward(context, x);
-        h = self_attn.forward_full(context, h, pos_tensor, freq_factors, mask, kv_cache, layer_idx);
+        tensor::Tensor h = input_layernorm.forward(x);
+        h = self_attn.forward_full(h, pos_tensor, freq_factors, mask, kv_cache, layer_idx);
         if (use_mup && mup_residual_scale != 1.0f) {
             h = h * mup_residual_scale;
         }
         const tensor::Tensor residual = x + h;
 
-        h = post_attention_layernorm.forward(context, residual);
-        h = mlp.forward(context, h);
+        h = post_attention_layernorm.forward(residual);
+        h = mlp.forward(h);
         if (use_mup && mup_residual_scale != 1.0f) {
             h = h * mup_residual_scale;
         }
@@ -192,7 +189,6 @@ struct VoxCPMDecoderLayer : public nn::Module {
     }
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer_idx,
@@ -201,17 +197,17 @@ struct VoxCPMDecoderLayer : public nn::Module {
         const tensor::Tensor& freq_factors,
         const tensor::Tensor& mask = {}
     ) {
-        tensor::Tensor h = input_layernorm.forward(context, x);
+        tensor::Tensor h = input_layernorm.forward(x);
         h = self_attn.forward_decode(
-            context, h, kv_cache, layer_idx, position_tensor, valid_length_tensor,
+            h, kv_cache, layer_idx, position_tensor, valid_length_tensor,
             freq_factors, mask);
         if (use_mup && mup_residual_scale != 1.0f) {
             h = h * mup_residual_scale;
         }
         const tensor::Tensor residual = x + h;
 
-        h = post_attention_layernorm.forward(context, residual);
-        h = mlp.forward(context, h);
+        h = post_attention_layernorm.forward(residual);
+        h = mlp.forward(h);
         if (use_mup && mup_residual_scale != 1.0f) {
             h = h * mup_residual_scale;
         }
@@ -278,7 +274,6 @@ struct MiniCPMBackbone : public nn::Module {
     }
 
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& inputs_embeds,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& freq_factors,
@@ -288,13 +283,12 @@ struct MiniCPMBackbone : public nn::Module {
         tensor::Tensor h = inputs_embeds;
         for (size_t i = 0; i < layers.size(); ++i) {
             h = layers[i].forward_full(
-                context, h, pos_tensor, freq_factors, mask, kv_cache, static_cast<int>(i));
+                h, pos_tensor, freq_factors, mask, kv_cache, static_cast<int>(i));
         }
-        return norm.forward(context, h);
+        return norm.forward(h);
     }
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& inputs_embeds,
         nn::KVCache& kv_cache,
         const tensor::Tensor& position_tensor,
@@ -305,10 +299,10 @@ struct MiniCPMBackbone : public nn::Module {
         tensor::Tensor h = inputs_embeds;
         for (size_t i = 0; i < layers.size(); ++i) {
             h = layers[i].forward_decode(
-                context, h, kv_cache, static_cast<int>(i), position_tensor, valid_length_tensor,
+                h, kv_cache, static_cast<int>(i), position_tensor, valid_length_tensor,
                 freq_factors, mask);
         }
-        return norm.forward(context, h);
+        return norm.forward(h);
     }
 };
 

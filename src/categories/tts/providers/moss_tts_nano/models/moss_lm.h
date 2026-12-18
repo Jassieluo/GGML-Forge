@@ -56,7 +56,6 @@ struct MossGPT2Attention : public nn::Module {
     }
 
     void project_qkv(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         tensor::Tensor& out_q,
@@ -64,10 +63,9 @@ struct MossGPT2Attention : public nn::Module {
         tensor::Tensor& out_v);
 
     tensor::Tensor finish_output(
-        tensor::Context& context, const tensor::Tensor& attn_out, int64_t S, int64_t B, bool was_2d);
+        const tensor::Tensor& attn_out, int64_t S, int64_t B, bool was_2d);
 
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& mask,
@@ -75,7 +73,6 @@ struct MossGPT2Attention : public nn::Module {
         int layer_idx);
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer_idx,
@@ -93,7 +90,7 @@ struct MossGPT2MLP : public nn::Module {
         fn("out", self.fc_out);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 struct MossGPT2Block : public nn::Module {
@@ -107,7 +104,6 @@ struct MossGPT2Block : public nn::Module {
     void configure(int hidden, int heads, float rope_base, float norm_eps, bool high_sensitivity);
 
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& mask,
@@ -115,7 +111,6 @@ struct MossGPT2Block : public nn::Module {
         int layer_idx);
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer_idx,

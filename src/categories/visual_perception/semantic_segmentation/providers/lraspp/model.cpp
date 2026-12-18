@@ -15,9 +15,10 @@ ConvAct::ConvAct(int kernel, int stride, int padding, int dilation, int groups,
     conv.groups = groups;
 }
 
-tensor::Tensor ConvAct::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor ConvAct::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor value = conv.forward(context, input);
+    tensor::Tensor value = conv.forward(input);
     if (!value.defined()) {
         throw std::runtime_error("LR-ASPP convolution layout rejected");
     }
@@ -37,8 +38,8 @@ SqueezeExcitation::SqueezeExcitation()
     : fc1(1, 0),
       fc2(1, 0) {}
 
-tensor::Tensor SqueezeExcitation::forward(
-    tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor SqueezeExcitation::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_context* ctx = context.native_handle();
     ggml_tensor* pooled_raw = ggml_pool_2d(
@@ -47,8 +48,8 @@ tensor::Tensor SqueezeExcitation::forward(
         1, 1, 0, 0);
     tensor::Tensor scale_val = tensor::Tensor::from_ggml(
         context, pooled_raw, {input.size(0), input.size(1), 1, 1});
-    scale_val = fc1.forward(context, scale_val).relu();
-    scale_val = fc2.forward(context, scale_val);
+    scale_val = fc1.forward(scale_val).relu();
+    scale_val = fc2.forward(scale_val);
     scale_val = tensor::Tensor::from_ggml(
         context,
         ggml_hardsigmoid(ctx, scale_val.as_ggml_1d()),
@@ -72,15 +73,15 @@ InvertedResidual::InvertedResidual(int input_channels, int expanded_channels,
     }
 }
 
-tensor::Tensor InvertedResidual::forward(
-    tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor InvertedResidual::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor value = expand.has_value() ? expand->forward(context, input) : input;
-    value = depthwise.forward(context, value);
+    tensor::Tensor value = expand.has_value() ? expand->forward(input) : input;
+    value = depthwise.forward(value);
     if (se.has_value()) {
-        value = se->forward(context, value);
+        value = se->forward(value);
     }
-    value = project.forward(context, value);
+    value = project.forward(value);
     return residual_ ? (input + value) : value;
 }
 
@@ -105,18 +106,18 @@ Backbone::Backbone()
     blocks.emplace_back(160, 960, 160, 5, 1, 2, true, Activation::hardswish);
 }
 
-Backbone::Output Backbone::forward(
-    tensor::Context& context, const tensor::Tensor& input) {
+Backbone::Output Backbone::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor value = stem.forward(context, input);
+    tensor::Tensor value = stem.forward(input);
     tensor::Tensor low;
     for (size_t index = 0; index < blocks.size(); ++index) {
-        value = blocks[index].forward(context, value);
+        value = blocks[index].forward(value);
         if (index == 3) {
             low = value;
         }
     }
-    return {low, final_conv.forward(context, value)};
+    return {low, final_conv.forward(value)};
 }
 
 Head::Head()
@@ -126,7 +127,8 @@ Head::Head()
       high_classifier(1, 0) {}
 
 tensor::Tensor Head::forward(
-    tensor::Context& context, const tensor::Tensor& low, const tensor::Tensor& high) {
+    const tensor::Tensor& low, const tensor::Tensor& high) {
+    tensor::Context& context = tensor::require_same_context(low, high);
     tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_tensor* pooled_raw = ggml_pool_2d(
         context.native_handle(), high.as_ggml_4d(), GGML_OP_POOL_AVG,
@@ -134,9 +136,9 @@ tensor::Tensor Head::forward(
         1, 1, 0, 0);
     tensor::Tensor pooled = tensor::Tensor::from_ggml(
         context, pooled_raw, {high.size(0), high.size(1), 1, 1});
-    tensor::Tensor scale_val = scale.forward(context, pooled).sigmoid();
-    tensor::Tensor value = cbr.forward(context, high) * scale_val;
-    value = high_classifier.forward(context, value);
+    tensor::Tensor scale_val = scale.forward(pooled).sigmoid();
+    tensor::Tensor value = cbr.forward(high) * scale_val;
+    value = high_classifier.forward(value);
 
     ggml_ops_ext::ops_resize_nd_config resize;
     resize.input_size[0] = static_cast<int32_t>(value.size(3));
@@ -145,18 +147,19 @@ tensor::Tensor Head::forward(
     resize.output_size[1] = static_cast<int32_t>(low.size(2));
     resize.mode = ggml_ops_ext::ops_resize_mode::linear;
     resize.align_corners = false;
-    value = nn::functional::resize2d(context, value, resize);
-    return low_classifier.forward(context, low) + value;
+    value = nn::functional::resize2d(value, resize);
+    return low_classifier.forward(low) + value;
 }
 
 Model::Model(int class_count)
     : class_count_(class_count) {}
 
-tensor::Tensor Model::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Model::forward(const tensor::Tensor& input) {
     (void)class_count_;
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    const Backbone::Output features = backbone.forward(context, input);
-    tensor::Tensor logits = classifier.forward(context, features.low, features.high);
+    const Backbone::Output features = backbone.forward(input);
+    tensor::Tensor logits = classifier.forward(features.low, features.high);
     ggml_ops_ext::ops_resize_nd_config resize;
     resize.input_size[0] = static_cast<int32_t>(logits.size(3));
     resize.input_size[1] = static_cast<int32_t>(logits.size(2));
@@ -164,7 +167,7 @@ tensor::Tensor Model::forward(tensor::Context& context, const tensor::Tensor& in
     resize.output_size[1] = static_cast<int32_t>(input.size(2));
     resize.mode = ggml_ops_ext::ops_resize_mode::linear;
     resize.align_corners = false;
-    return nn::functional::resize2d(context, logits, resize);
+    return nn::functional::resize2d(logits, resize);
 }
 
 } // namespace visual_perception::segmentation::lraspp

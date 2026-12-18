@@ -31,7 +31,7 @@ public:
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 } // namespace nn

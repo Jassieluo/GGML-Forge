@@ -35,7 +35,6 @@ public:
     NN_MODULE(self_attn, ffn, norm1, norm2)
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& mask = {});
 };
@@ -71,7 +70,6 @@ public:
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& timestep,
         const tensor::Tensor& mask = {},
@@ -90,13 +88,11 @@ public:
     NN_MODULE(self_attn, ln1, ln2, ffn)
 
     tensor::Tensor prefill(
-        tensor::Context& context,
         const tensor::Tensor& input,
         KVCache& cache,
         const tensor::Tensor& mask = {});
 
     tensor::Tensor decode(
-        tensor::Context& context,
         const tensor::Tensor& input,
         KVCache& cache,
         const tensor::Tensor& position,
@@ -120,7 +116,6 @@ public:
     NN_MODULE(layers)
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& mask = {});
 };
@@ -155,13 +150,11 @@ public:
     NN_MODULE(layers)
 
     tensor::Tensor prefill(
-        tensor::Context& context,
         const tensor::Tensor& input,
         KVCache& cache,
         const tensor::Tensor& mask = {});
 
     tensor::Tensor decode(
-        tensor::Context& context,
         const tensor::Tensor& input,
         KVCache& cache,
         const tensor::Tensor& position,

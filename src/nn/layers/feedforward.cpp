@@ -6,13 +6,14 @@
 
 namespace nn {
 
-tensor::Tensor FeedForward::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor FeedForward::forward(const tensor::Tensor& input) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::FeedForward::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_backend_t target = resolve_backend(context);
-    tensor::Tensor h = w1.forward(context, input);
+    tensor::Tensor h = w1.forward(input);
     if (act_type == ActivationType::GELU) {
         h = h.gelu();
     } else if (act_type == ActivationType::RELU) {
@@ -44,19 +45,20 @@ tensor::Tensor FeedForward::forward(tensor::Context& context, const tensor::Tens
         }
         h = tensor::Tensor::from_ggml(context, act_out, h.shape());
     }
-    tensor::Tensor out = w2.forward(context, h);
+    tensor::Tensor out = w2.forward(h);
     if (backend()) out = out.pin(backend());
     return out;
 }
 
-tensor::Tensor SwiGLU::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor SwiGLU::forward(const tensor::Tensor& input) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::SwiGLU::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor gate = gate_proj.forward(context, input).silu();
-    tensor::Tensor up = up_proj.forward(context, input);
-    tensor::Tensor out = down_proj.forward(context, gate * up);
+    tensor::Tensor gate = gate_proj.forward(input).silu();
+    tensor::Tensor up = up_proj.forward(input);
+    tensor::Tensor out = down_proj.forward(gate * up);
     if (backend()) out = out.pin(backend());
     return out;
 }

@@ -56,28 +56,28 @@ struct FishAttention : public nn::Module {
     }
 
     void project_qkv(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         tensor::Tensor& out_q,
         tensor::Tensor& out_k,
         tensor::Tensor& out_v) {
+        tensor::Context& context = tensor::require_same_context(x, pos_tensor);
         ggml_context* ctx = context.native_handle();
         const bool was_2d = (x.ndim() == 2);
         const int64_t B = was_2d ? 1 : x.size(0);
         const int64_t S = x.size(-2);
 
-        tensor::Tensor q = q_proj.forward(context, x);
-        tensor::Tensor k = k_proj.forward(context, x);
-        tensor::Tensor v = v_proj.forward(context, x);
+        tensor::Tensor q = q_proj.forward(x);
+        tensor::Tensor k = k_proj.forward(x);
+        tensor::Tensor v = v_proj.forward(x);
 
         if (was_2d) {
             q = q.reshape({S, n_heads, head_dim});
             k = k.reshape({S, n_kv_heads, head_dim});
             v = v.reshape({S, n_kv_heads, head_dim});
             if (qk_norm && q_norm.has_value() && k_norm.has_value()) {
-                q = q_norm->forward(context, q);
-                k = k_norm->forward(context, k);
+                q = q_norm->forward(q);
+                k = k_norm->forward(k);
             }
             if (pos_tensor.defined()) {
                 ggml_tensor* q_rope = ggml_rope_ext(
@@ -97,8 +97,8 @@ struct FishAttention : public nn::Module {
             k = k.reshape({B, S, n_kv_heads, head_dim});
             v = v.reshape({B, S, n_kv_heads, head_dim});
             if (qk_norm && q_norm.has_value() && k_norm.has_value()) {
-                q = q_norm->forward(context, q);
-                k = k_norm->forward(context, k);
+                q = q_norm->forward(q);
+                k = k_norm->forward(k);
             }
             if (pos_tensor.defined()) {
                 ggml_tensor* q_rope = ggml_rope_ext(
@@ -117,21 +117,21 @@ struct FishAttention : public nn::Module {
     }
 
     tensor::Tensor finish_output(
-        tensor::Context& context, const tensor::Tensor& attn_out, int64_t S, int64_t B, bool was_2d) {
+        const tensor::Tensor& attn_out, int64_t S, int64_t B, bool was_2d) {
         const int64_t proj_in = static_cast<int64_t>(n_heads) * head_dim;
         tensor::Tensor merged = was_2d
             ? attn_out.transpose(0, 1).contiguous().reshape({S, proj_in})
             : attn_out.transpose(1, 2).contiguous().reshape({B, S, proj_in});
-        return wo.forward(context, merged);
+        return wo.forward(merged);
     }
 
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& mask,
         nn::KVCache* kv_cache,
         int layer_idx) {
+        tensor::Context& context = tensor::require_same_context(x, pos_tensor, mask);
         tensor::Context::BackendGuard guard = enter_backend(context);
         const bool was_2d = (x.ndim() == 2);
         const int64_t B = was_2d ? 1 : x.size(0);
@@ -139,22 +139,23 @@ struct FishAttention : public nn::Module {
         tensor::Tensor q;
         tensor::Tensor k;
         tensor::Tensor v;
-        project_qkv(context, x, pos_tensor, q, k, v);
+        project_qkv(x, pos_tensor, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         tensor::Tensor attn_out = kv_cache
-            ? kv_cache->prefill_attention(context, layer_idx, q, k, v, scale, mask)
-            : nn::F::attention(context, q, k, v, mask, nullptr, scale, -1);
-        return finish_output(context, attn_out, S, B, was_2d);
+            ? kv_cache->prefill_attention(layer_idx, q, k, v, scale, mask)
+            : nn::F::attention(q, k, v, mask, nullptr, scale, -1);
+        return finish_output(attn_out, S, B, was_2d);
     }
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv_cache,
         int layer_idx,
         const tensor::Tensor& position_tensor,
         const tensor::Tensor& valid_length_tensor,
         const tensor::Tensor& mask = {}) {
+        tensor::Context& context = tensor::require_same_context(
+            x, position_tensor, valid_length_tensor, mask);
         tensor::Context::BackendGuard guard = enter_backend(context);
         const bool was_2d = (x.ndim() == 2);
         const int64_t B = was_2d ? 1 : x.size(0);
@@ -162,11 +163,11 @@ struct FishAttention : public nn::Module {
         tensor::Tensor q;
         tensor::Tensor k;
         tensor::Tensor v;
-        project_qkv(context, x, position_tensor, q, k, v);
+        project_qkv(x, position_tensor, q, k, v);
         const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
         tensor::Tensor attn_out = kv_cache.decode_attention(
-            context, layer_idx, q, k, v, position_tensor, valid_length_tensor, scale, mask);
-        return finish_output(context, attn_out, S, B, was_2d);
+            layer_idx, q, k, v, position_tensor, valid_length_tensor, scale, mask);
+        return finish_output(attn_out, S, B, was_2d);
     }
 };
 
@@ -209,47 +210,48 @@ struct FishTransformerBlock : public nn::Module {
     }
 
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& x_in,
         const tensor::Tensor& pos_tensor,
         const tensor::Tensor& mask,
         nn::KVCache* kv_cache,
         int layer_idx) {
+        tensor::Context& context = tensor::require_same_context(x_in, pos_tensor, mask);
         tensor::Context::BackendGuard guard = enter_backend(context);
         tensor::Tensor h = attention.forward_full(
-            context, attention_norm.forward(context, x_in), pos_tensor, mask, kv_cache, layer_idx);
+            attention_norm.forward(x_in), pos_tensor, mask, kv_cache, layer_idx);
         if (attention_layer_scale.has_value()) {
-            h = attention_layer_scale->forward(context, h);
+            h = attention_layer_scale->forward(h);
         }
         tensor::Tensor x = x_in + h;
 
-        tensor::Tensor f = feed_forward.forward(context, ffn_norm.forward(context, x));
+        tensor::Tensor f = feed_forward.forward(ffn_norm.forward(x));
         if (ffn_layer_scale.has_value()) {
-            f = ffn_layer_scale->forward(context, f);
+            f = ffn_layer_scale->forward(f);
         }
         return x + f;
     }
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x_in,
         nn::KVCache& kv_cache,
         int layer_idx,
         const tensor::Tensor& position_tensor,
         const tensor::Tensor& valid_length_tensor,
         const tensor::Tensor& mask = {}) {
+        tensor::Context& context = tensor::require_same_context(
+            x_in, position_tensor, valid_length_tensor, mask);
         tensor::Context::BackendGuard guard = enter_backend(context);
         tensor::Tensor h = attention.forward_decode(
-            context, attention_norm.forward(context, x_in), kv_cache, layer_idx,
+            attention_norm.forward(x_in), kv_cache, layer_idx,
             position_tensor, valid_length_tensor, mask);
         if (attention_layer_scale.has_value()) {
-            h = attention_layer_scale->forward(context, h);
+            h = attention_layer_scale->forward(h);
         }
         tensor::Tensor x = x_in + h;
 
-        tensor::Tensor f = feed_forward.forward(context, ffn_norm.forward(context, x));
+        tensor::Tensor f = feed_forward.forward(ffn_norm.forward(x));
         if (ffn_layer_scale.has_value()) {
-            f = ffn_layer_scale->forward(context, f);
+            f = ffn_layer_scale->forward(f);
         }
         return x + f;
     }

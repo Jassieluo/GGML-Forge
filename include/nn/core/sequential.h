@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nn/core/module.h"
+#include "tensor/context.h"
 #include "tensor/tensor.h"
 
 #include <functional>
@@ -39,22 +40,23 @@ public:
         return ref;
     }
 
-    void emplace_back(std::function<tensor::Tensor(tensor::Context&, tensor::Tensor)> fn) {
+    void emplace_back(std::function<tensor::Tensor(tensor::Tensor)> fn) {
         add(std::to_string(steps_.size()), std::move(fn));
     }
 
-    void add(std::string name, std::function<tensor::Tensor(tensor::Context&, tensor::Tensor)> fn) {
+    void add(std::string name, std::function<tensor::Tensor(tensor::Tensor)> fn) {
         if (!fn) {
             throw std::invalid_argument("nn::Sequential step function cannot be null");
         }
         steps_.push_back(std::make_unique<FnStep>(std::move(name), std::move(fn)));
     }
 
-    tensor::Tensor forward(tensor::Context& ctx, tensor::Tensor input) {
+    tensor::Tensor forward(tensor::Tensor input) {
+        tensor::Context& ctx = tensor::require_context(input);
         tensor::Context::BackendGuard guard = enter_backend(ctx);
         tensor::Tensor cur = std::move(input);
         for (const std::unique_ptr<StepBase>& step : steps_) {
-            cur = step->run(ctx, std::move(cur));
+            cur = step->run(std::move(cur));
         }
         return cur;
     }
@@ -83,7 +85,7 @@ private:
         std::string name;
         explicit StepBase(std::string n) : name(std::move(n)) {}
         virtual ~StepBase() = default;
-        virtual tensor::Tensor run(tensor::Context& ctx, tensor::Tensor input) = 0;
+        virtual tensor::Tensor run(tensor::Tensor input) = 0;
 
         template <detail::VisitMode Mode, typename Visitor>
         void visit(std::string_view prefix, Visitor& visitor) {
@@ -151,9 +153,10 @@ private:
         explicit ModuleStep(std::string n, Args&&... args)
             : StepBase(std::move(n)), mod(std::forward<Args>(args)...) {}
 
-        tensor::Tensor run(tensor::Context& ctx, tensor::Tensor input) override {
+        tensor::Tensor run(tensor::Tensor input) override {
+            tensor::Context& ctx = tensor::require_context(input);
             tensor::Context::BackendGuard guard = mod.enter_backend(ctx);
-            return mod.forward(ctx, std::move(input));
+            return mod.forward(std::move(input));
         }
 
         void visit_params(
@@ -207,13 +210,13 @@ private:
     };
 
     struct FnStep final : StepBase {
-        std::function<tensor::Tensor(tensor::Context&, tensor::Tensor)> fn;
+        std::function<tensor::Tensor(tensor::Tensor)> fn;
 
-        FnStep(std::string n, std::function<tensor::Tensor(tensor::Context&, tensor::Tensor)> f)
+        FnStep(std::string n, std::function<tensor::Tensor(tensor::Tensor)> f)
             : StepBase(std::move(n)), fn(std::move(f)) {}
 
-        tensor::Tensor run(tensor::Context& ctx, tensor::Tensor input) override {
-            return fn(ctx, std::move(input));
+        tensor::Tensor run(tensor::Tensor input) override {
+            return fn(std::move(input));
         }
 
         void visit_params(std::string_view, const std::function<void(std::string_view, Parameter&)>&) override {}

@@ -23,13 +23,13 @@ ggml_tensor* pad3d(
 } // namespace detail
 
 tensor::Tensor pad1d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pad_nd_config& config);
 tensor::Tensor pad2d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pad_nd_config& config);
 tensor::Tensor pad3d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pad_nd_config& config);
 
 } // namespace nn::functional

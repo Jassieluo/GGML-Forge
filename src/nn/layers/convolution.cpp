@@ -72,10 +72,11 @@ ggml_ops_ext::ops_conv_nd_config make_conv3d_config(
 
 } // namespace
 
-tensor::Tensor Conv1d::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Conv1d::forward(const tensor::Tensor& input) {
     if (!input.defined() || (input.ndim() != 2 && input.ndim() != 3)) {
         throw std::invalid_argument("nn::Conv1d::forward: expected [C, L] or [B, C, L] input");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t target = resolve_backend(context);
     ggml_tensor* raw = (input.ndim() == 3) ? input.as_ggml_3d() : input.as_ggml_2d();
@@ -93,10 +94,11 @@ tensor::Tensor Conv1d::forward(tensor::Context& context, const tensor::Tensor& i
     return finish_conv_tensor(context, out, make_conv1d_out_shape(input, out), backend());
 }
 
-tensor::Tensor ConvTranspose1d::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor ConvTranspose1d::forward(const tensor::Tensor& input) {
     if (!input.defined() || (input.ndim() != 2 && input.ndim() != 3)) {
         throw std::invalid_argument("nn::ConvTranspose1d::forward: expected [C, L] or [B, C, L] input");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t target = resolve_backend(context);
     ggml_tensor* raw = (input.ndim() == 3) ? input.as_ggml_3d() : input.as_ggml_2d();
@@ -149,10 +151,11 @@ tensor::Tensor ConvTranspose1d::forward(tensor::Context& context, const tensor::
     return finish_conv_tensor(context, out, make_conv1d_out_shape(input, out), backend());
 }
 
-tensor::Tensor CausalConv1d::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor CausalConv1d::forward(const tensor::Tensor& input) {
     if (!input.defined() || (input.ndim() != 2 && input.ndim() != 3)) {
         throw std::invalid_argument("nn::CausalConv1d::forward: expected [C, L] or [B, C, L] input");
     }
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int64_t length = input.size(-1);
     int pad_left = 0;
@@ -180,20 +183,20 @@ tensor::Tensor CausalConv1d::forward(tensor::Context& context, const tensor::Ten
         pad_cfg.padding_after[0] = pad_right;
         pad_cfg.mode = pad_mode;
         pad_cfg.value = 0.0f;
-        x = functional::pad1d(context, x, pad_cfg);
+        x = functional::pad1d(x, pad_cfg);
     }
-    tensor::Tensor result = conv.forward(context, x);
+    tensor::Tensor result = conv.forward(x);
     if (backend()) result = result.pin(backend());
     return result;
 }
 
-tensor::Tensor CausalConvTranspose1d::forward(
-    tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor CausalConvTranspose1d::forward(const tensor::Tensor& input) {
     if (!input.defined() || (input.ndim() != 2 && input.ndim() != 3)) {
         throw std::invalid_argument("nn::CausalConvTranspose1d::forward: expected [C, L] or [B, C, L] input");
     }
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor out = conv.forward(context, input);
+    tensor::Tensor out = conv.forward(input);
     const int trim = (right_trim >= 0) ? right_trim : std::max(0, kernel_size - conv.stride);
     if (trim > 0 && out.size(-1) > trim) {
         out = out.slice(-1, 0, out.size(-1) - trim).contiguous();
@@ -202,10 +205,11 @@ tensor::Tensor CausalConvTranspose1d::forward(
     return out;
 }
 
-tensor::Tensor Conv2d::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Conv2d::forward(const tensor::Tensor& input) {
     if (!input.defined() || (input.ndim() != 3 && input.ndim() != 4)) {
         throw std::invalid_argument("nn::Conv2d::forward: expected [C, H, W] or [B, C, H, W] input");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t target = resolve_backend(context);
     const tensor::Shape& shape = weight.logical_shape();
@@ -226,10 +230,11 @@ tensor::Tensor Conv2d::forward(tensor::Context& context, const tensor::Tensor& i
     return finish_conv_tensor(context, out, make_conv2d_out_shape(input, out), backend());
 }
 
-tensor::Tensor ConvTranspose2d::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor ConvTranspose2d::forward(const tensor::Tensor& input) {
     if (!input.defined() || (input.ndim() != 3 && input.ndim() != 4)) {
         throw std::invalid_argument("nn::ConvTranspose2d::forward: expected [C, H, W] or [B, C, H, W] input");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t target = resolve_backend(context);
     const tensor::Shape& shape = weight.logical_shape();
@@ -269,10 +274,11 @@ tensor::Tensor ConvTranspose2d::forward(tensor::Context& context, const tensor::
     return finish_conv_tensor(context, out, make_conv2d_out_shape(input, out), backend());
 }
 
-tensor::Tensor Conv3d::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Conv3d::forward(const tensor::Tensor& input) {
     if (!input.defined() || (input.ndim() != 4 && input.ndim() != 5)) {
         throw std::invalid_argument("nn::Conv3d::forward: expected [C, D, H, W] or [B, C, D, H, W] input");
     }
+    tensor::Context& context = tensor::require_context(input);
     const bool has_batch = (input.ndim() == 5);
     const int64_t B = has_batch ? input.size(0) : 1;
     const int64_t C = input.size(has_batch ? 1 : 0);
@@ -309,10 +315,11 @@ tensor::Tensor Conv3d::forward(tensor::Context& context, const tensor::Tensor& i
     return finish_conv_tensor(context, out, std::move(out_shape), backend());
 }
 
-tensor::Tensor ConvTranspose3d::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor ConvTranspose3d::forward(const tensor::Tensor& input) {
     if (!input.defined() || (input.ndim() != 4 && input.ndim() != 5)) {
         throw std::invalid_argument("nn::ConvTranspose3d::forward: expected [C, D, H, W] or [B, C, D, H, W] input");
     }
+    tensor::Context& context = tensor::require_context(input);
     const bool has_batch = (input.ndim() == 5);
     const int64_t B = has_batch ? input.size(0) : 1;
     const int64_t C = input.size(has_batch ? 1 : 0);

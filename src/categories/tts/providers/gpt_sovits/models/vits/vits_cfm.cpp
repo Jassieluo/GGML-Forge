@@ -47,8 +47,8 @@ bool parse_float_strict(const std::string& text, float& out) {
     return true;
 }
 
-tensor::Tensor conv1d_tc(nn::Conv1d& conv, tensor::Context& context, const tensor::Tensor& x_tc) {
-    return conv.forward(context, x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
+tensor::Tensor conv1d_tc(nn::Conv1d& conv, const tensor::Tensor& x_tc) {
+    return conv.forward(x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
 }
 
 } // namespace
@@ -167,29 +167,28 @@ void DBCacheBranchState::record_miss() {
 }
 
 tensor::Tensor VITSModelCFM::forward_from_latent(
-    tensor::Context& context,
     const tensor::Tensor& latent,
     const tensor::Tensor& speaker_embedding,
     VITSRunState& state
 ) {
     (void)state;
-    return generator->forward(context, latent, speaker_embedding);
+    return generator->forward(latent, speaker_embedding);
 }
 
 tensor::Tensor VITSModelCFM::condition_features(
-    tensor::Context& context,
     const tensor::Tensor& semantic_features,
     const tensor::Tensor& speaker_embedding
 ) {
     if (!semantic_features.defined()) return {};
+    tensor::Context& context = tensor::require_same_context(semantic_features, speaker_embedding);
     ggml_context* ctx = context.native_handle();
-    tensor::Tensor features = conv1d_tc(bridge_projection, context, semantic_features);
+    tensor::Tensor features = conv1d_tc(bridge_projection, semantic_features);
     ggml_tensor* lrelu = ggml_leaky_relu(ctx, features.as_ggml_2d(), 0.01f, false);
     features = tensor::Tensor::from_ggml(context, lrelu, features.shape());
     const double scale = profile.feature_rate_scale;
     const int64_t target_length = static_cast<int64_t>(semantic_features.size(0) * scale);
-    features = nn::F::interpolate_nearest(context, features, target_length, scale);
-    return wns1.forward(context, features, speaker_embedding);
+    features = nn::F::interpolate_nearest(features, target_length, scale);
+    return wns1.forward(features, speaker_embedding);
 }
 
 FlowMatchingInputs VITSModelCFM::prepare_inputs(
@@ -249,10 +248,11 @@ FlowMatchingInputs VITSModelCFM::prepare_inputs(
 }
 
 tensor::Tensor VITSModelCFM::integrate(
-    tensor::Context& context,
     const FlowMatchingInputs& inputs,
     const tensor::Tensor& text_embed
 ) {
+    tensor::Context& context = tensor::require_same_context(
+        inputs.x, inputs.prompt_x, inputs.prompt_mask, inputs.pos_tensor, text_embed);
     int n_timesteps = this->cfm_steps;
     if (n_timesteps < 1) {
         n_timesteps = profile.default_inference_steps > 0 ? profile.default_inference_steps : 8;
@@ -280,11 +280,11 @@ tensor::Tensor VITSModelCFM::integrate(
 
     for (int j = 0; j < n_timesteps; ++j) {
         tensor::Tensor v_pred = estimator.velocity(
-            context, x, inputs.prompt_x, t_cond_list[static_cast<size_t>(j)],
+            x, inputs.prompt_x, t_cond_list[static_cast<size_t>(j)],
             text_embed, inputs.pos_tensor);
         if (use_cfg) {
             tensor::Tensor v_neg = estimator.velocity(
-                context, x, zero_prompt, t_cond_list[static_cast<size_t>(j)],
+                x, zero_prompt, t_cond_list[static_cast<size_t>(j)],
                 text_embed, inputs.pos_tensor);
             v_pred = v_pred + (v_pred - v_neg) * cfg_rate;
         }
@@ -295,7 +295,6 @@ tensor::Tensor VITSModelCFM::integrate(
 }
 
 tensor::Tensor VITSModelCFM::forward(
-    tensor::Context& context,
     const tensor::Tensor& phone_ids,
     const tensor::Tensor& phone_lengths,
     const tensor::Tensor& word2ph,
@@ -308,7 +307,9 @@ tensor::Tensor VITSModelCFM::forward(
     (void)phone_lengths;
     (void)word2ph;
     (void)bert_features;
-    EncodeResult res = encode_semantic_base(context, phone_ids, prompt_semantics, refer_audio);
+    tensor::Context& context = tensor::require_same_context(
+        phone_ids, phone_lengths, word2ph, bert_features, prompt_semantics, refer_audio);
+    EncodeResult res = encode_semantic_base(phone_ids, prompt_semantics, refer_audio);
     tensor::Tensor y2 = res.y2;
     tensor::Tensor ge = res.ge;
     int T_y = res.T_y;
@@ -320,14 +321,14 @@ tensor::Tensor VITSModelCFM::forward(
     // Bridge projection: 192 -> 512
     if (speed > 0.0f && speed != 1.0f) {
         const int64_t speed_adjusted_len = static_cast<int64_t>(T_y / speed) + 1;
-        y2 = nn::F::interpolate_linear(context, y2, speed_adjusted_len);
+        y2 = nn::F::interpolate_linear(y2, speed_adjusted_len);
         if (!y2.defined()) {
             return {};
         }
         T_y = static_cast<int>(speed_adjusted_len);
     }
 
-    tensor::Tensor cond_text = condition_features(context, y2, ge);
+    tensor::Tensor cond_text = condition_features(y2, ge);
     if (!cond_text.defined()) return {};
     const int64_t target_len = cond_text.size(0);
 
@@ -423,10 +424,10 @@ tensor::Tensor VITSModelCFM::forward(
         tensor::Tensor cond_padded = cur_prompt_len > 0
             ? tensor::Tensor::cat({chunk_fea_ref, cond_chunk}, 0)
             : cond_chunk;
-        tensor::Tensor text_embed = estimator.encode_text(context, cond_padded, T_mel);
+        tensor::Tensor text_embed = estimator.encode_text(cond_padded, T_mel);
         FlowMatchingInputs inputs = prepare_inputs(
             context, T_mel, static_cast<int>(cur_len), cur_prompt_len, chunk_prompt_mel, gen);
-        tensor::Tensor x_chunk = integrate(context, inputs, text_embed);
+        tensor::Tensor x_chunk = integrate(inputs, text_embed);
         tensor::Tensor res_chunk = cur_prompt_len > 0
             ? x_chunk.slice(0, cur_prompt_len, cur_prompt_len + cur_len).contiguous()
             : x_chunk;
@@ -445,7 +446,7 @@ tensor::Tensor VITSModelCFM::forward(
 
     // Feed to final BigVGAN / HiFi-GAN generator vocoder
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-CFM Debug] Running Final Generator Vocoder" << std::endl;
-    return generator->forward(context, target_mel, ge);
+    return generator->forward(target_mel, ge);
 }
 
 bool VITSModelCFM::synthesize_staged(
@@ -480,18 +481,18 @@ bool VITSModelCFM::synthesize_staged(
         tensor::Tensor ge_in_tensor = stage1_ctx.input<float>(
             "speaker_embedding", {1, static_cast<int64_t>(speaker_embedding.size())});
 
-        EncodeResult res = encode_semantic_base(stage1_ctx, phone_tensor, sem_tensor, ge_in_tensor);
+        EncodeResult res = encode_semantic_base(phone_tensor, sem_tensor, ge_in_tensor);
         tensor::Tensor y2 = res.y2;
         tensor::Tensor ge = res.ge;
         if (!y2.defined() || !ge.defined()) return false;
 
         if (speed > 0.0f && speed != 1.0f) {
             const int64_t speed_adjusted_len = static_cast<int64_t>(res.T_y / speed) + 1;
-            y2 = nn::F::interpolate_linear(stage1_ctx, y2, speed_adjusted_len);
+            y2 = nn::F::interpolate_linear(y2, speed_adjusted_len);
             if (!y2.defined()) return false;
         }
 
-        tensor::Tensor cond_text = condition_features(stage1_ctx, y2, ge);
+        tensor::Tensor cond_text = condition_features(y2, ge);
         if (!cond_text.defined()) return false;
 
         runtime::Executor exec1(backend, workspace, compute_policy);
@@ -640,7 +641,7 @@ bool VITSModelCFM::synthesize_staged(
             tensor::Context prep_ctx(backend, compute_policy);
             tensor::Tensor cond_in = prep_ctx.input<float>(
                 "vits.cfm.cond_padded", {T_mel, cond_dim});
-            tensor::Tensor text_embed = estimator.encode_text(prep_ctx, cond_in, T_mel);
+            tensor::Tensor text_embed = estimator.encode_text(cond_in, T_mel);
             tensor::Tensor d_emb = estimator.has_step_embedding()
                 ? estimator.embed_delta(prep_ctx, dt)
                 : tensor::Tensor{};
@@ -834,7 +835,6 @@ bool VITSModelCFM::synthesize_staged(
             // Fast path A: 1-step graph replayed across all steps.
             tensor::Context step_ctx(backend, compute_policy);
             tensor::Tensor v_pred = estimator.velocity(
-                step_ctx,
                 step_ctx.wrap(x_in, {T_mel, mel_channels}),
                 step_ctx.wrap(prompt_x_in, {T_mel, mel_channels}),
                 step_ctx.wrap(t_cond_in, {tc_ne0}),
@@ -864,7 +864,6 @@ bool VITSModelCFM::synthesize_staged(
             // Path B: CFG velocity graph + Euler update graph (disjoint allocators for CUDA Graph reuse).
             tensor::Context vel_ctx(backend, compute_policy);
             tensor::Tensor vel_out = estimator.velocity(
-                vel_ctx,
                 vel_ctx.wrap(x_in, {T_mel, mel_channels}),
                 vel_ctx.wrap(cond_mel_in, {T_mel, mel_channels}),
                 vel_ctx.wrap(t_cond_in, {tc_ne0}),
@@ -913,12 +912,10 @@ bool VITSModelCFM::synthesize_staged(
             tensor::Context front_ctx(backend, compute_policy);
             ggml_context* ctx_front = front_ctx.native_handle();
             tensor::Tensor trunk_out = estimator.trunk(
-                front_ctx,
                 front_ctx.wrap(x_in, {T_mel, mel_channels}),
                 front_ctx.wrap(cond_mel_in, {T_mel, mel_channels}),
                 front_ctx.wrap(text_embed_in, {T_mel, te_ne0}));
             tensor::Tensor x_f = estimator.run_blocks(
-                front_ctx,
                 trunk_out,
                 front_ctx.wrap(t_cond_in, {tc_ne0}),
                 front_ctx.wrap(pos_in, {T_mel}),
@@ -952,10 +949,10 @@ bool VITSModelCFM::synthesize_staged(
             tensor::Tensor mid_x_f_t = mid_ctx.wrap(x_f_in, {T_mel, 1024});
             tensor::Tensor mid_t_cond_t = mid_ctx.wrap(t_cond_in, {tc_ne0});
             tensor::Tensor x_m = estimator.run_blocks(
-                mid_ctx, mid_x_f_t, mid_t_cond_t, mid_ctx.wrap(pos_in, {T_mel}), dbcache_fn, depth);
+                mid_x_f_t, mid_t_cond_t, mid_ctx.wrap(pos_in, {T_mel}), dbcache_fn, depth);
             if (!x_m.defined()) return false;
             tensor::Tensor m_res_out = (x_m - mid_x_f_t).contiguous();
-            tensor::Tensor mid_vel_out = estimator.head(mid_ctx, x_m, mid_t_cond_t);
+            tensor::Tensor mid_vel_out = estimator.head(x_m, mid_t_cond_t);
             if (!mid_vel_out.defined()) return false;
             runtime::Executor mid_exec(backend, nullptr, compute_policy);
             runtime::Graph gf_mid = mid_exec.build(
@@ -966,7 +963,7 @@ bool VITSModelCFM::synthesize_staged(
             tensor::Context hit_ctx(backend, compute_policy);
             tensor::Tensor x_mid = hit_ctx.wrap(x_f_in, {T_mel, 1024}) + hit_ctx.wrap(m_res_in, {T_mel, 1024});
             tensor::Tensor hit_vel_out = estimator.head(
-                hit_ctx, x_mid, hit_ctx.wrap(t_cond_in, {tc_ne0}));
+                x_mid, hit_ctx.wrap(t_cond_in, {tc_ne0}));
             if (!hit_vel_out.defined()) return false;
             runtime::Executor hit_exec(backend, nullptr, compute_policy);
             runtime::Graph gf_hit = hit_exec.build(hit_ctx, hit_vel_out, persistent_opts);
@@ -1069,7 +1066,7 @@ bool VITSModelCFM::synthesize_staged(
         tensor::Tensor ge_in = stage3_ctx.input<float>(
             "vits.cfm.ge", {1, ge_ne0});
         tensor::Tensor target_mel = (chunks_in + 1.0f) * 7.0f - 12.0f;
-        tensor::Tensor synth_audio = generator->forward(stage3_ctx, target_mel, ge_in);
+        tensor::Tensor synth_audio = generator->forward(target_mel, ge_in);
         if (!synth_audio.defined()) return false;
 
         runtime::Executor exec3(backend, workspace, compute_policy);

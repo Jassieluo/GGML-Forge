@@ -89,7 +89,6 @@ public:
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& x_mask,
         const tensor::Tensor& g);
@@ -118,7 +117,6 @@ public:
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& x_mask,
         const tensor::Tensor& g);
@@ -146,7 +144,6 @@ public:
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& g);
 };
@@ -209,7 +206,6 @@ struct VITSModel : public nn::Module {
     };
 
     EncodeResult encode_semantic_base(
-        tensor::Context& context,
         const tensor::Tensor& phone_ids,
         const tensor::Tensor& prompt_semantics,
         const tensor::Tensor& refer_audio
@@ -222,14 +218,12 @@ struct VITSModel : public nn::Module {
     static std::unique_ptr<VITSModel> create_for_version(const std::string& version);
 
     virtual tensor::Tensor forward_from_latent(
-        tensor::Context& context,
         const tensor::Tensor& latent,
         const tensor::Tensor& speaker_embedding,
         VITSRunState& state
     ) = 0;
 
     virtual tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& phone_ids,
         const tensor::Tensor& phone_lengths,
         const tensor::Tensor& word2ph,
@@ -241,7 +235,6 @@ struct VITSModel : public nn::Module {
     ) = 0;
 
     tensor::Tensor compute_speaker_embedding(
-        tensor::Context& context,
         const tensor::Tensor& mel_spec,
         const tensor::Tensor& sv_emb
     );
@@ -269,14 +262,12 @@ struct VITSModelClassic : public VITSModel {
     }
 
     tensor::Tensor forward_from_latent(
-        tensor::Context& context,
         const tensor::Tensor& latent,
         const tensor::Tensor& speaker_embedding,
         VITSRunState& state
     ) override;
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& phone_ids,
         const tensor::Tensor& phone_lengths,
         const tensor::Tensor& word2ph,
@@ -305,19 +296,16 @@ struct VITSModelCFM : public VITSModel {
         : estimator(use_step_embedding) {}
 
     tensor::Tensor forward_from_latent(
-        tensor::Context& context,
         const tensor::Tensor& latent,
         const tensor::Tensor& speaker_embedding,
         VITSRunState& state
     ) override;
 
     tensor::Tensor condition_features(
-        tensor::Context& context,
         const tensor::Tensor& semantic_features,
         const tensor::Tensor& speaker_embedding);
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& phone_ids,
         const tensor::Tensor& phone_lengths,
         const tensor::Tensor& word2ph,
@@ -348,7 +336,6 @@ private:
         const tensor::Tensor& prompt_mel_tensor,
         std::mt19937& gen);
     tensor::Tensor integrate(
-        tensor::Context& context,
         const FlowMatchingInputs& inputs,
         const tensor::Tensor& text_embed);
 };

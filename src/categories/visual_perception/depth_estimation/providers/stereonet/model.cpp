@@ -10,15 +10,15 @@
 namespace visual_perception::depth::stereonet {
 namespace {
 
-tensor::Tensor leaky(tensor::Context& context, const tensor::Tensor& value) {
+tensor::Tensor leaky(const tensor::Tensor& value) {
+    tensor::Context& context = tensor::require_context(value);
     return tensor::Tensor::from_ggml(
         context,
         ggml_leaky_relu(context.native_handle(), value.as_ggml_1d(), 0.2f, false),
         value.shape());
 }
 
-tensor::Tensor resize_2d(
-    tensor::Context& context, const tensor::Tensor& input, int width, int height) {
+tensor::Tensor resize_2d(const tensor::Tensor& input, int width, int height) {
     ggml_ops_ext::ops_resize_nd_config config;
     config.input_size[0] = static_cast<int32_t>(input.size(3));
     config.input_size[1] = static_cast<int32_t>(input.size(2));
@@ -26,7 +26,7 @@ tensor::Tensor resize_2d(
     config.output_size[1] = height;
     config.mode = ggml_ops_ext::ops_resize_mode::linear;
     config.align_corners = true;
-    return nn::functional::resize2d(context, input, config);
+    return nn::functional::resize2d(input, config);
 }
 
 } // namespace
@@ -38,11 +38,11 @@ ResidualBlock::ResidualBlock(int dilation)
     second.dilation_width = second.dilation_height = dilation;
 }
 
-tensor::Tensor ResidualBlock::forward(
-    tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor ResidualBlock::forward(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor value = leaky(context, first.forward(context, x));
-    return leaky(context, second.forward(context, value) + x);
+    tensor::Tensor value = leaky(first.forward(x));
+    return leaky(second.forward(value) + x);
 }
 
 FeatureExtractor::FeatureExtractor()
@@ -57,17 +57,17 @@ FeatureExtractor::FeatureExtractor()
     }
 }
 
-tensor::Tensor FeatureExtractor::forward(
-    tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor FeatureExtractor::forward(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     tensor::Context::BackendGuard guard = enter_backend(context);
     tensor::Tensor value = x;
     for (nn::Conv2d& layer : downsample) {
-        value = layer.forward(context, value);
+        value = layer.forward(value);
     }
     for (ResidualBlock& block : residual) {
-        value = block.forward(context, value);
+        value = block.forward(value);
     }
-    return output.forward(context, value);
+    return output.forward(value);
 }
 
 CostVolume::CostVolume() {
@@ -79,9 +79,9 @@ CostVolume::CostVolume() {
 }
 
 tensor::Tensor CostVolume::forward(
-    tensor::Context& context,
     const tensor::Tensor& reference,
     const tensor::Tensor& target) {
+    tensor::Context& context = tensor::require_same_context(reference, target);
     tensor::Context::BackendGuard guard = enter_backend(context);
     constexpr int disparities = 32;
     const int64_t width = reference.size(3);
@@ -102,15 +102,15 @@ tensor::Tensor CostVolume::forward(
             padding.input_size[0] = static_cast<int32_t>(width - d);
             padding.input_size[1] = static_cast<int32_t>(height);
             padding.padding_before[0] = d;
-            slab = nn::functional::pad2d(context, diff, padding);
+            slab = nn::functional::pad2d(diff, padding);
         }
         slabs.push_back(slab.unsqueeze(2));
     }
     tensor::Tensor value = tensor::Tensor::cat(slabs, 2);
     for (nn::Conv3d& layer : layers) {
-        value = leaky(context, layer.forward(context, value));
+        value = leaky(layer.forward(value));
     }
-    value = output.forward(context, value);
+    value = output.forward(value);
 
     tensor::Tensor prob = (-value.reshape({disparities, height, width})).softmax(0);
     std::vector<float> grid(disparities);
@@ -138,20 +138,20 @@ Refiner::Refiner()
 }
 
 tensor::Tensor Refiner::forward(
-    tensor::Context& context,
     const tensor::Tensor& reference,
     const tensor::Tensor& disparity,
     int width,
     int height) {
+    tensor::Context& context = tensor::require_same_context(reference, disparity);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor reference_scaled = resize_2d(context, reference, width, height);
-    tensor::Tensor disparity_scaled = resize_2d(context, disparity, width, height);
+    tensor::Tensor reference_scaled = resize_2d(reference, width, height);
+    tensor::Tensor disparity_scaled = resize_2d(disparity, width, height);
     tensor::Tensor joined = tensor::Tensor::cat({reference_scaled, disparity_scaled}, 1);
-    tensor::Tensor value = input.forward(context, joined);
+    tensor::Tensor value = input.forward(joined);
     for (ResidualBlock& block : residual) {
-        value = block.forward(context, value);
+        value = block.forward(value);
     }
-    return (output.forward(context, value) + disparity_scaled).relu();
+    return (output.forward(value) + disparity_scaled).relu();
 }
 
 Model::Model() {
@@ -159,17 +159,17 @@ Model::Model() {
 }
 
 tensor::Tensor Model::forward(
-    tensor::Context& context,
     const tensor::Tensor& left,
     const tensor::Tensor& right) {
+    tensor::Context& context = tensor::require_same_context(left, right);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor left_features = features.forward(context, left);
-    tensor::Tensor right_features = features.forward(context, right);
-    tensor::Tensor disparity = cost.forward(context, left_features, right_features);
+    tensor::Tensor left_features = features.forward(left);
+    tensor::Tensor right_features = features.forward(right);
+    tensor::Tensor disparity = cost.forward(left_features, right_features);
     for (int i = 0; i < 3; ++i) {
         const int divisor = 1 << (2 - i);
         disparity = refiners[static_cast<size_t>(i)].forward(
-            context, left, disparity,
+            left, disparity,
             static_cast<int>(left.size(3)) / divisor,
             static_cast<int>(left.size(2)) / divisor);
     }

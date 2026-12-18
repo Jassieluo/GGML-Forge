@@ -15,7 +15,7 @@ class ConvAct final : public nn::Module {
 public:
     ConvAct(int kernel, int stride, int padding, int dilation, int groups,
             Activation activation);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(conv)
 
@@ -27,7 +27,7 @@ private:
 class SqueezeExcitation final : public nn::Module {
 public:
     SqueezeExcitation();
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(fc1, fc2)
 
@@ -41,7 +41,7 @@ public:
     InvertedResidual(int input_channels, int expanded_channels, int output_channels,
                      int kernel, int stride, int dilation, bool squeeze_excitation,
                      Activation activation);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(expand, depthwise, se, project)
 
@@ -60,7 +60,7 @@ public:
         tensor::Tensor low;
         tensor::Tensor high;
     };
-    Output forward(tensor::Context& context, const tensor::Tensor& input);
+    Output forward(const tensor::Tensor& input);
 
     template <typename Self, typename Fn>
     void _nn_visit_fields(this Self& self, Fn&& fn) {
@@ -79,7 +79,6 @@ class Head final : public nn::Module {
 public:
     Head();
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& low,
         const tensor::Tensor& high);
 
@@ -95,7 +94,7 @@ private:
 class Model final : public nn::Module {
 public:
     explicit Model(int class_count = 21);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(backbone, classifier)
 

@@ -222,7 +222,7 @@ bool test_linear_3d(ggml_backend_t cpu) {
     for (size_t i = 0; i < x_data.size(); ++i) x_data[i] = 0.2f * static_cast<float>(i + 1);
     tensor::Tensor x = ctx.constant<float>("lin3d.x", {2, 2, 3}, x_data);
 
-    tensor::Tensor y = lin(ctx, x);
+    tensor::Tensor y = lin(x);
     TEST_CHECK((y.shape() == tensor::Shape{2, 2, 2}));
 
     const std::vector<float> out = run_single_tensor_graph(cpu, ctx, y);
@@ -249,7 +249,7 @@ bool test_rms_norm_and_layer_scale(ggml_backend_t cpu) {
     nn::RMSNorm rms(1e-5f);
     rms.weight.bind(rms_w);
     rms.to(cpu);
-    tensor::Tensor y_rms = rms(ctx, x);
+    tensor::Tensor y_rms = rms(x);
     const std::vector<float> out_rms = run_single_tensor_graph(cpu, ctx, y_rms);
     for (int col = 0; col < 2; ++col) {
         float sq = 0.0f;
@@ -271,7 +271,7 @@ bool test_rms_norm_and_layer_scale(ggml_backend_t cpu) {
     TEST_CHECK(ls_default.find_parameter("gamma") == &ls_default.gamma);
     ls_default.gamma.bind(ls_w_cl);
     ls_default.to(cpu);
-    tensor::Tensor y_cl = ls_default(ctx2, x_cl);
+    tensor::Tensor y_cl = ls_default(x_cl);
 
     tensor::Context ctx3(cpu);
     const std::vector<float> x_cl_data = {1.0f, 4.0f, 2.0f, 5.0f, 3.0f, 6.0f}; // [C=3, L=2]
@@ -281,7 +281,7 @@ bool test_rms_norm_and_layer_scale(ggml_backend_t cpu) {
     TEST_CHECK(ls_scale.find_parameter("scale") == &ls_scale.gamma);
     ls_scale.gamma.bind(ls_w_lcn);
     ls_scale.to(cpu);
-    tensor::Tensor y_lcn = ls_scale(ctx3, x_lcn);
+    tensor::Tensor y_lcn = ls_scale(x_lcn);
 
     const std::vector<float> out_cl = run_single_tensor_graph(cpu, ctx2, y_cl);
     const std::vector<float> out_lcn = run_single_tensor_graph(cpu, ctx3, y_lcn);
@@ -315,7 +315,7 @@ bool test_swiglu_and_snake_beta(ggml_backend_t cpu) {
     sw_fish.up_proj.weight.bind(ctx.constant<float>("sw.wu", {2, 2}, wu));
     sw_fish.down_proj.weight.bind(ctx.constant<float>("sw.wd", {2, 2}, wd));
     sw_fish.to(cpu);
-    tensor::Tensor y_sw = sw_fish(ctx, ctx.constant<float>("sw.x", {2, 2}, x_data));
+    tensor::Tensor y_sw = sw_fish(ctx.constant<float>("sw.x", {2, 2}, x_data));
     const std::vector<float> out_sw = run_single_tensor_graph(cpu, ctx, y_sw);
     auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
     for (int col = 0; col < 2; ++col) {
@@ -341,7 +341,7 @@ bool test_swiglu_and_snake_beta(ggml_backend_t cpu) {
     snake.alpha.bind(ctx_sn.constant<float>("sn.a", {2}, sn_a));
     snake.beta.bind(ctx_sn.constant<float>("sn.b", {2}, sn_b));
     snake.to(cpu);
-    tensor::Tensor y_sn = snake(ctx_sn, ctx_sn.constant<float>("sn.x", {2, 3}, sn_x));
+    tensor::Tensor y_sn = snake(ctx_sn.constant<float>("sn.x", {2, 3}, sn_x));
     const std::vector<float> out_sn = run_single_tensor_graph(cpu, ctx_sn, y_sn);
     for (int c = 0; c < 2; ++c) {
         for (int l = 0; l < 3; ++l) {
@@ -363,7 +363,7 @@ bool test_causal_convs(ggml_backend_t cpu) {
         nn::CausalConv1d cc(3, 2, 1, 1);
         cc.conv.weight.bind(ctx.constant<float>("cc.w", {1, 1, 3}, w_data));
         cc.to(cpu);
-        tensor::Tensor y = cc(ctx, ctx.constant<float>("cc.x", {1, 5}, x_data));
+        tensor::Tensor y = cc(ctx.constant<float>("cc.x", {1, 5}, x_data));
         TEST_CHECK((y.shape() == tensor::Shape{1, 3}));
         const std::vector<float> out = run_single_tensor_graph(cpu, ctx, y);
         TEST_CHECK(std::fabs(out[0] - (0.0f * 1 + 1.0f * 2 + 2.0f * 3)) < 1e-4f);
@@ -379,7 +379,7 @@ bool test_causal_convs(ggml_backend_t cpu) {
         nn::CausalConv1d cc(nn::CausalConv1d::fixed_pad, 1, 1, 1, 2);
         cc.conv.weight.bind(ctx.constant<float>("cc2.w", {1, 1, 3}, w_data));
         cc.to(cpu);
-        tensor::Tensor y = cc(ctx, ctx.constant<float>("cc2.x", {1, 4}, x_data));
+        tensor::Tensor y = cc(ctx.constant<float>("cc2.x", {1, 4}, x_data));
         TEST_CHECK((y.shape() == tensor::Shape{1, 4}));
         const std::vector<float> out = run_single_tensor_graph(cpu, ctx, y);
         TEST_CHECK(std::fabs(out[0] - 1.0f) < 1e-4f);
@@ -396,7 +396,7 @@ bool test_causal_convs(ggml_backend_t cpu) {
         nn::CausalConvTranspose1d ct(4, 2, 1);
         ct.conv.weight.bind(ctx.constant<float>("ct.w", {1, 1, 4}, w_data));
         ct.to(cpu);
-        tensor::Tensor y = ct(ctx, ctx.constant<float>("ct.x", {1, 3}, x_data));
+        tensor::Tensor y = ct(ctx.constant<float>("ct.x", {1, 3}, x_data));
         TEST_CHECK((y.shape() == tensor::Shape{1, 6}));
         const std::vector<float> out = run_single_tensor_graph(cpu, ctx, y);
         const float expected[6] = {1.0f, 1.0f, 3.0f, 3.0f, 5.0f, 5.0f};

@@ -36,12 +36,12 @@ ggml_tensor* l2_normalize(ggml_context* ctx, ggml_tensor* input, int axis, float
 } // namespace detail
 
 tensor::Tensor layer_norm(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& gamma,
     const tensor::Tensor& beta,
     float eps) {
     if (!x.defined()) throw std::invalid_argument("nn::F::layer_norm: input tensor is empty");
+    tensor::Context& ctx = tensor::require_same_context(x, gamma, beta);
     ggml_tensor* raw = (x.ndim() <= 1) ? x.as_ggml_1d() : x.flatten(0, -2).as_ggml_2d();
     ggml_tensor* out = detail::layer_norm(
         ctx.native_handle(), raw,
@@ -53,11 +53,11 @@ tensor::Tensor layer_norm(
 }
 
 tensor::Tensor rms_norm(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     float eps) {
     if (!x.defined()) throw std::invalid_argument("nn::F::rms_norm: input tensor is empty");
+    tensor::Context& ctx = tensor::require_same_context(x, weight);
     ggml_tensor* raw = (x.ndim() <= 1) ? x.as_ggml_1d() : x.flatten(0, -2).as_ggml_2d();
     ggml_tensor* out = detail::rms_norm(
         ctx.native_handle(), raw, weight.defined() ? weight.as_ggml_1d() : nullptr, eps);
@@ -66,7 +66,6 @@ tensor::Tensor rms_norm(
 }
 
 tensor::Tensor group_norm(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     int groups,
     const tensor::Tensor& weight,
@@ -75,6 +74,7 @@ tensor::Tensor group_norm(
     if (!x.defined() || x.ndim() < 2) {
         throw std::invalid_argument("nn::F::group_norm: expected [B, C, *spatial] with rank >= 2");
     }
+    tensor::Context& ctx = tensor::require_same_context(x, weight, bias);
     const tensor::Tensor bcl = (x.ndim() == 2) ? x.unsqueeze(-1) : x.flatten(2, -1);
     const int64_t L = bcl.size(2);
     const int64_t C = bcl.size(1);
@@ -90,10 +90,11 @@ tensor::Tensor group_norm(
 }
 
 tensor::Tensor l2_normalize(
-    tensor::Context& ctx, const tensor::Tensor& x, int dim, float eps) {
+    const tensor::Tensor& x, int dim, float eps) {
     if (!x.defined() || x.ndim() < 1) {
         throw std::invalid_argument("nn::F::l2_normalize: input tensor is empty");
     }
+    tensor::Context& ctx = tensor::require_context(x);
     const int d = dim < 0 ? x.ndim() + dim : dim;
     if (d < 0 || d >= x.ndim()) throw std::out_of_range("nn::F::l2_normalize: dim out of range");
     if (x.ndim() <= 4) {

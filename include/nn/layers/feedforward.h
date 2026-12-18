@@ -30,7 +30,7 @@ public:
 
     NN_MODULE(w1, w2)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class SwiGLU : public Module {
@@ -52,7 +52,7 @@ public:
         fn(self.down_name_, self.down_proj);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
 private:
     std::string gate_name_ = "gate_proj";

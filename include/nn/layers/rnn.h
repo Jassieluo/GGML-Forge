@@ -16,7 +16,6 @@ public:
     NN_MODULE(ih, hh)
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& hidden);
 };
@@ -32,7 +31,6 @@ public:
     NN_MODULE(w_ih, w_hh, b_ih, b_hh)
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& h0 = {},
         const tensor::Tensor& c0 = {});
@@ -51,7 +49,7 @@ public:
 
     NN_MODULE(w_ih_f, w_hh_f, b_ih_f, b_hh_f, w_ih_r, w_hh_r, b_ih_r, b_hh_r)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class GRU : public Module {
@@ -65,7 +63,6 @@ public:
     NN_MODULE(w_ih, w_hh, b_ih, b_hh)
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& h0 = {});
 };

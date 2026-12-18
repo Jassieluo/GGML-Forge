@@ -40,41 +40,41 @@ ggml_tensor* adaptive_avg_pool3d(ggml_context* ctx, ggml_tensor* input,
 } // namespace detail
 
 tensor::Tensor max_pool1d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pool_nd_config& config);
 tensor::Tensor avg_pool1d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pool_nd_config& config);
 tensor::Tensor max_pool2d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pool_nd_config& config);
 tensor::Tensor avg_pool2d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pool_nd_config& config);
 tensor::Tensor max_pool3d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pool_nd_config& config);
 tensor::Tensor avg_pool3d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pool_nd_config& config);
 
 tensor::Tensor adaptive_max_pool1d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_adaptive_pool_nd_config& config);
 tensor::Tensor adaptive_avg_pool1d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_adaptive_pool_nd_config& config);
 tensor::Tensor adaptive_max_pool2d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_adaptive_pool_nd_config& config);
 tensor::Tensor adaptive_avg_pool2d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_adaptive_pool_nd_config& config);
 tensor::Tensor adaptive_max_pool3d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_adaptive_pool_nd_config& config);
 tensor::Tensor adaptive_avg_pool3d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_adaptive_pool_nd_config& config);
 
 } // namespace nn::functional

@@ -117,7 +117,7 @@ bool run_mha(ggml_backend_t backend) {
     mha.out_proj.bias.bind(context.constant<float>("bo", {hidden}, bo));
 
     tensor::Tensor x = context.input<float>("x", {tokens, hidden});
-    tensor::Tensor out = mha(context, x);
+    tensor::Tensor out = mha(x);
     runtime::Graph graph = executor.build(context, out);
     graph.set_input(x, x_data);
     graph.run();

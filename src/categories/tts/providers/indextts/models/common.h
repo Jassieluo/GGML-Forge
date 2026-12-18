@@ -14,7 +14,6 @@
 namespace indextts {
 
 inline tensor::Tensor pad1d_cl(
-    tensor::Context& context,
     const tensor::Tensor& x,
     int pad_left,
     int pad_right,
@@ -29,7 +28,7 @@ inline tensor::Tensor pad1d_cl(
     cfg.padding_after[0] = pad_right;
     cfg.mode = mode;
     cfg.value = value;
-    return nn::functional::pad1d(context, x, cfg);
+    return nn::functional::pad1d(x, cfg);
 }
 
 // ConvNeXtBlock operating on [T, D] or [B, T, D] layout (channels last).
@@ -52,15 +51,16 @@ struct IndexConvNeXtBlock : public nn::Module {
         norm.eps = eps;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_td) {
+    tensor::Tensor forward(const tensor::Tensor& x_td) {
+        tensor::Context& context = tensor::require_context(x_td);
         const tensor::Tensor x_cl = x_td.transpose(-2, -1).contiguous();
-        const tensor::Tensor h_cl = dwconv.forward(context, x_cl);
+        const tensor::Tensor h_cl = dwconv.forward(x_cl);
         tensor::Tensor h_td = h_cl.transpose(-2, -1).contiguous();
-        h_td = norm.forward(context, h_td);
-        h_td = pwconv1.forward(context, h_td);
+        h_td = norm.forward(h_td);
+        h_td = pwconv1.forward(h_td);
         nn::GELU gelu(false);
-        h_td = gelu.forward(context, h_td);
-        h_td = pwconv2.forward(context, h_td);
+        h_td = gelu.forward(h_td);
+        h_td = pwconv2.forward(h_td);
         ggml_tensor* scaled = ggml_mul(context.native_handle(), h_td.as_ggml_nd(), gamma.tensor());
         return x_td + tensor::Tensor::from_ggml(context, scaled, h_td.shape());
     }

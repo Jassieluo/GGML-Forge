@@ -7,7 +7,7 @@ namespace nn {
 
 class SiLU : public Module {
 public:
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class GELU : public Module {
@@ -17,17 +17,17 @@ public:
     GELU() = default;
     explicit GELU(bool approx) : approximate(approx) {}
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class ReLU : public Module {
 public:
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class Mish : public Module {
 public:
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class Snake : public Module {
@@ -37,7 +37,7 @@ public:
     Snake() = default;
     explicit Snake(float value) : alpha(value) {}
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class SnakeBeta : public Module {
@@ -47,7 +47,7 @@ public:
 
     NN_MODULE(alpha, beta)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class PReLU : public Module {
@@ -61,12 +61,12 @@ public:
 
     NN_MODULE(weight)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class GLU : public Module {
 public:
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 enum class ActivationType {

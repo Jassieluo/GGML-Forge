@@ -89,7 +89,7 @@ void test_group_norm(ggml_backend_t backend) {
     gn.weight.bind(ctx.constant<float>("gn.w", {C}, w_data));
     gn.bias.bind(ctx.constant<float>("gn.b", {C}, b_data));
     tensor::Tensor x = ctx.constant<float>("gn.x", {N, C, L}, x_data);
-    tensor::Tensor y = gn(ctx, x);
+    tensor::Tensor y = gn(x);
 
     runtime::Executor ex(backend);
     runtime::Graph graph = ex.build(ctx, y);
@@ -130,7 +130,7 @@ void test_bilstm_f16_and_conv_transpose_op(ggml_backend_t backend) {
     blstm.b_hh_r.bind(make_f16("bhhr", {4 * hidden}, 0.05f));
 
     tensor::Tensor bx = ctx.constant<float>("blstm.x", {T, in_dim}, x_data);
-    tensor::Tensor by = blstm(ctx, bx);
+    tensor::Tensor by = blstm(bx);
     expect((by.shape() == tensor::Shape{T, 2 * hidden}), "BiLSTM output shape [T, 2*hidden]");
 
     nn::ConvTranspose1d ct;
@@ -144,7 +144,7 @@ void test_bilstm_f16_and_conv_transpose_op(ggml_backend_t backend) {
     std::vector<float> cx_data(5 * 4);
     fill_deterministic(cx_data, 0.5f);
     tensor::Tensor cx = ctx.constant<float>("ct.x", {4, 5}, cx_data);
-    tensor::Tensor cy = ct(ctx, cx);
+    tensor::Tensor cy = ct(cx);
     expect((cy.shape() == tensor::Shape{4, 10}), "ConvTranspose1d output_padding=1 doubles length");
 
     runtime::Executor ex(backend);
@@ -197,7 +197,7 @@ void test_dit_mha_cross_gqa_and_persistent_multi_output(ggml_backend_t backend) 
     };
     bind_f32_weights(gc, specs, storage);
 
-    tensor::Tensor out_dit = dit(gc, x_in, t_in, tensor::Tensor{}, pos_in, ctx_in, tensor::Tensor{});
+    tensor::Tensor out_dit = dit(x_in, t_in, tensor::Tensor{}, pos_in, ctx_in, tensor::Tensor{});
     tensor::Tensor out_aux = out_dit * 0.5f;
 
     runtime::Executor ex(backend);
@@ -256,7 +256,7 @@ void test_batched_bilstm_and_adain1d(ggml_backend_t backend) {
     blstm.b_hh_r.bind(make_f32("bbl.bhhr", {4 * hidden}, 0.05f));
 
     tensor::Tensor bx = ctx.constant<float>("bbl.x", {B, T, in_dim}, bx_data);
-    tensor::Tensor by = blstm(ctx, bx);
+    tensor::Tensor by = blstm(bx);
     expect((by.shape() == tensor::Shape{B, T, 2 * hidden}),
            "Batched BiLSTM output shape [B, T, 2*hidden]");
 
@@ -273,7 +273,7 @@ void test_batched_bilstm_and_adain1d(ggml_backend_t backend) {
     adain.fc.bias.bind(ctx.constant<float>("adain.fc.b", {2 * C}, fc_b));
     tensor::Tensor ax = ctx.constant<float>("adain.x", {B, C, L}, ax_data);
     tensor::Tensor as = ctx.constant<float>("adain.s", {B, S}, style_data);
-    tensor::Tensor ay = adain(ctx, ax, as);
+    tensor::Tensor ay = adain(ax, as);
     expect((ay.shape() == tensor::Shape{B, C, L}),
            "Batched AdaIN1d preserves [B, C, L]");
 
@@ -342,7 +342,7 @@ void test_long_cfg_flash_attention(ggml_backend_t backend) {
         {&mha.out_proj.weight, {D, D}},
     }, storage);
 
-    tensor::Tensor out = mha(gc, x_in, mask_in);
+    tensor::Tensor out = mha(x_in, mask_in);
     expect((out.shape() == tensor::Shape{B, T, D}),
            "Long CFG FlashAttention preserves [B, T, D]");
 

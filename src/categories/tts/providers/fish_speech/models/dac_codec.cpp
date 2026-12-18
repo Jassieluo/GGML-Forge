@@ -151,13 +151,13 @@ void DACResidualUnit::configure(int dilation) {
     conv2 = nn::CausalConv1d(1, 1, 1, 1);
 }
 
-tensor::Tensor DACResidualUnit::forward(
-    tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor DACResidualUnit::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor y = act1.forward(context, input);
-    y = conv1.forward(context, y);
-    y = act2.forward(context, y);
-    y = conv2.forward(context, y);
+    tensor::Tensor y = act1.forward(input);
+    y = conv1.forward(y);
+    y = act2.forward(y);
+    y = conv2.forward(y);
     return input + y;
 }
 
@@ -176,8 +176,8 @@ void DACWindowTransformer::configure(
     norm.eps = eps;
 }
 
-tensor::Tensor DACWindowTransformer::forward(
-    tensor::Context& context, const tensor::Tensor& input_cl) {
+tensor::Tensor DACWindowTransformer::forward(const tensor::Tensor& input_cl) {
+    tensor::Context& context = tensor::require_context(input_cl);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int L = static_cast<int>(input_cl.size(1));
 
@@ -196,9 +196,9 @@ tensor::Tensor DACWindowTransformer::forward(
         {n_head, L, L}, mask_vec);
 
     for (size_t i = 0; i < layers.size(); ++i) {
-        x = layers[i].forward_full(context, x, pos_t, mask_t, nullptr, static_cast<int>(i));
+        x = layers[i].forward_full(x, pos_t, mask_t, nullptr, static_cast<int>(i));
     }
-    x = norm.forward(context, x);
+    x = norm.forward(x);
     // [L, C] -> [C, L]
     return x.transpose(0, 1).contiguous();
 }
@@ -217,16 +217,16 @@ void DACEncoderBlock::configure(int stride, int in_dim, int n_t_layer) {
     }
 }
 
-tensor::Tensor DACEncoderBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor DACEncoderBlock::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = res1.forward(context, input);
-    h = res2.forward(context, h);
-    h = res3.forward(context, h);
-    h = act.forward(context, h);
-    h = downconv.forward(context, h);
+    tensor::Tensor h = res1.forward(input);
+    h = res2.forward(h);
+    h = res3.forward(h);
+    h = act.forward(h);
+    h = downconv.forward(h);
     if (tr.has_value()) {
-        h = tr->forward(context, h);
+        h = tr->forward(h);
     }
     return h;
 }
@@ -236,12 +236,12 @@ void DACConvNeXtBlock::configure(int dim) {
     norm.eps = 1e-6f;
 }
 
-tensor::Tensor DACConvNeXtBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input_cl) {
+tensor::Tensor DACConvNeXtBlock::forward(const tensor::Tensor& input_cl) {
+    tensor::Context& context = tensor::require_context(input_cl);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = dwconv.forward(context, input_cl).transpose(0, 1).contiguous(); // [L, C]
-    h = norm.forward(context, h);
-    h = pwconv2.forward(context, pwconv1.forward(context, h).gelu());
+    tensor::Tensor h = dwconv.forward(input_cl).transpose(0, 1).contiguous(); // [L, C]
+    h = norm.forward(h);
+    h = pwconv2.forward(pwconv1.forward(h).gelu());
     if (gamma.is_bound()) {
         tensor::Tensor g = tensor::Tensor::from_ggml(context, gamma.tensor(), {h.size(1)});
         h = h * g;
@@ -254,11 +254,11 @@ void DACDownsampleStage::configure(int dim, int factor) {
     block.configure(dim);
 }
 
-tensor::Tensor DACDownsampleStage::forward(
-    tensor::Context& context, const tensor::Tensor& input_cl) {
+tensor::Tensor DACDownsampleStage::forward(const tensor::Tensor& input_cl) {
+    tensor::Context& context = tensor::require_context(input_cl);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = conv.forward(context, input_cl);
-    return block.forward(context, h);
+    tensor::Tensor h = conv.forward(input_cl);
+    return block.forward(h);
 }
 
 void DACUpsampleStage::configure(int dim, int factor) {
@@ -266,11 +266,11 @@ void DACUpsampleStage::configure(int dim, int factor) {
     block.configure(dim);
 }
 
-tensor::Tensor DACUpsampleStage::forward(
-    tensor::Context& context, const tensor::Tensor& input_cl) {
+tensor::Tensor DACUpsampleStage::forward(const tensor::Tensor& input_cl) {
+    tensor::Context& context = tensor::require_context(input_cl);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = conv.forward(context, input_cl);
-    return block.forward(context, h);
+    tensor::Tensor h = conv.forward(input_cl);
+    return block.forward(h);
 }
 
 void DACResidualVQ::configure(int count) {
@@ -316,14 +316,14 @@ void DACDecoderBlock::configure(int stride) {
     res3.configure(9);
 }
 
-tensor::Tensor DACDecoderBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor DACDecoderBlock::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = act.forward(context, input);
-    h = upconv.forward(context, h);
-    h = res1.forward(context, h);
-    h = res2.forward(context, h);
-    return res3.forward(context, h);
+    tensor::Tensor h = act.forward(input);
+    h = upconv.forward(h);
+    h = res1.forward(h);
+    h = res2.forward(h);
+    return res3.forward(h);
 }
 
 void DACEncoder::configure(const DACConfig& cfg) {
@@ -343,15 +343,15 @@ void DACEncoder::configure(const DACConfig& cfg) {
     conv_out.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
-tensor::Tensor DACEncoder::forward(
-    tensor::Context& context, const tensor::Tensor& audio_cl) {
+tensor::Tensor DACEncoder::forward(const tensor::Tensor& audio_cl) {
+    tensor::Context& context = tensor::require_context(audio_cl);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = conv_in.forward(context, audio_cl);
+    tensor::Tensor h = conv_in.forward(audio_cl);
     for (DACEncoderBlock& block : blocks) {
-        h = block.forward(context, h);
+        h = block.forward(h);
     }
-    h = act_out.forward(context, h);
-    return conv_out.forward(context, h);
+    h = act_out.forward(h);
+    return conv_out.forward(h);
 }
 
 void DACDecoder::configure(const DACConfig& cfg) {
@@ -366,15 +366,15 @@ void DACDecoder::configure(const DACConfig& cfg) {
     conv_out.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
-tensor::Tensor DACDecoder::forward(
-    tensor::Context& context, const tensor::Tensor& latents_cl) {
+tensor::Tensor DACDecoder::forward(const tensor::Tensor& latents_cl) {
+    tensor::Context& context = tensor::require_context(latents_cl);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = conv_in.forward(context, latents_cl);
+    tensor::Tensor h = conv_in.forward(latents_cl);
     for (DACDecoderBlock& block : blocks) {
-        h = block.forward(context, h);
+        h = block.forward(h);
     }
-    h = act_out.forward(context, h);
-    h = conv_out.forward(context, h);
+    h = act_out.forward(h);
+    h = conv_out.forward(h);
     return h.tanh();
 }
 
@@ -542,11 +542,11 @@ std::vector<int32_t> DACCodec::encode(
 
         tensor::Tensor wav_t = ctx.constant<float>(
             "dac.enc.audio", {1, static_cast<int64_t>(padded_samples)}, padded);
-        tensor::Tensor z = encoder.forward(ctx, wav_t);
+        tensor::Tensor z = encoder.forward(wav_t);
         for (DACDownsampleStage& stage : quantizer.downsample) {
-            z = stage.forward(ctx, z);
+            z = stage.forward(z);
         }
-        z = quantizer.pre_module.forward(ctx, z);         // [D, T_codes]
+        z = quantizer.pre_module.forward(z);                  // [D, T_codes]
         tensor::Tensor z_feat = z.transpose(0, 1).contiguous(); // [T_codes, D]
 
         runtime::Executor executor(b, workspace, policy);
@@ -621,11 +621,11 @@ std::vector<float> DACCodec::decode(
                 z_q.begin() + static_cast<std::ptrdiff_t>(offset_elems + slice_elems));
             tensor::Tensor z_in = ctx.constant<float>("dac.dec.z", {total_frames, D}, z_slice);
             tensor::Tensor h = z_in.transpose(0, 1).contiguous(); // [D, total_frames]
-            h = quantizer.post_module.forward(ctx, h);
+            h = quantizer.post_module.forward(h);
             for (DACUpsampleStage& stage : quantizer.upsample) {
-                h = stage.forward(ctx, h);
+                h = stage.forward(h);
             }
-            tensor::Tensor wav_t = decoder.forward(ctx, h);
+            tensor::Tensor wav_t = decoder.forward(h);
 
             runtime::Executor executor(b, workspace, policy);
             runtime::Graph graph = executor.build(ctx, wav_t);

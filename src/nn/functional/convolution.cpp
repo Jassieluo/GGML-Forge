@@ -128,7 +128,6 @@ ggml_tensor* alias_free_activation1d(
 } // namespace detail
 
 tensor::Tensor conv1d(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     const tensor::Tensor& bias,
@@ -139,6 +138,7 @@ tensor::Tensor conv1d(
     if (!x.defined() || !weight.defined() || (x.ndim() != 2 && x.ndim() != 3)) {
         throw std::invalid_argument("nn::F::conv1d: expected [C, L] or [B, C, L]");
     }
+    tensor::Context& ctx = tensor::require_same_context(x, weight, bias);
     ggml_tensor* raw = (x.ndim() == 3) ? x.as_ggml_3d() : x.as_ggml_2d();
     ggml_tensor* out = detail::conv1d_no_transpose(
         ctx.native_handle(), raw, weight.as_ggml_nd(),
@@ -152,7 +152,6 @@ tensor::Tensor conv1d(
 }
 
 tensor::Tensor conv_transpose1d(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     const tensor::Tensor& bias,
@@ -162,6 +161,7 @@ tensor::Tensor conv_transpose1d(
     if (!x.defined() || !weight.defined() || (x.ndim() != 2 && x.ndim() != 3)) {
         throw std::invalid_argument("nn::F::conv_transpose1d: expected [C, L] or [B, C, L]");
     }
+    tensor::Context& ctx = tensor::require_same_context(x, weight, bias);
     ggml_tensor* raw = (x.ndim() == 3) ? x.as_ggml_3d() : x.as_ggml_2d();
     ggml_tensor* out = ggml_ops_conv_transpose_1d(
         ctx.native_handle(), weight.as_ggml_nd(), raw,
@@ -175,7 +175,6 @@ tensor::Tensor conv_transpose1d(
 }
 
 tensor::Tensor conv2d(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     const tensor::Tensor& bias,
@@ -189,6 +188,7 @@ tensor::Tensor conv2d(
     if (!x.defined() || !weight.defined() || (x.ndim() != 3 && x.ndim() != 4) || weight.ndim() != 4) {
         throw std::invalid_argument("nn::F::conv2d: expected [C, H, W] or [B, C, H, W] and 4D weight");
     }
+    tensor::Context& ctx = tensor::require_same_context(x, weight, bias);
     ggml_tensor* raw = (x.ndim() == 4) ? x.as_ggml_4d() : x.as_ggml_3d();
     ggml_tensor* w_raw = weight.as_ggml_4d();
     ggml_tensor* out = detail::conv2d(

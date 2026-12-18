@@ -39,7 +39,6 @@ public:
         KVCacheConfig cache_config = {});
 
     tensor::Tensor decode_attention(
-        tensor::Context& context,
         int layer,
         const tensor::Tensor& query,
         const tensor::Tensor& new_key,
@@ -50,7 +49,6 @@ public:
         const tensor::Tensor& mask = {});
 
     tensor::Tensor prefill_attention(
-        tensor::Context& context,
         int layer,
         const tensor::Tensor& query,
         const tensor::Tensor& new_key,

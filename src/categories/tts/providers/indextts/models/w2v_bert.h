@@ -29,8 +29,8 @@ struct W2VBertFFN : public nn::Module {
 
     NN_MODULE(inter, out)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x) {
-        return out.forward(context, inter.forward(context, x).silu());
+    tensor::Tensor forward(const tensor::Tensor& x) {
+        return out.forward(inter.forward(x).silu());
     }
 };
 
@@ -56,7 +56,7 @@ struct W2VBertConvModule : public nn::Module {
         pw2.padding = 0;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 struct W2VBertAttention : public nn::Module {
@@ -73,7 +73,6 @@ struct W2VBertAttention : public nn::Module {
     explicit W2VBertAttention(const W2VBertConfig& c) : cfg(c) {}
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& rel_flat_idx
     );
@@ -101,7 +100,6 @@ struct W2VBertLayer : public nn::Module {
           final_ln(c.norm_eps) {}
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& rel_flat_idx
     );

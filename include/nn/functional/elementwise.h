@@ -10,7 +10,7 @@ namespace detail {
 ggml_tensor* add_scalar(ggml_context* ctx, ggml_tensor* input, float value);
 } // namespace detail
 
-inline tensor::Tensor add_scalar(tensor::Context&, const tensor::Tensor& input, float value) {
+inline tensor::Tensor add_scalar(const tensor::Tensor& input, float value) {
     return input + value;
 }
 

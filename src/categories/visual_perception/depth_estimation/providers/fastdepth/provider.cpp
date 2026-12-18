@@ -111,7 +111,7 @@ public:
             tensor::Tensor input = context.input<float>(
                 "depth.input",
                 {1, 3, static_cast<int64_t>(config_.height), static_cast<int64_t>(config_.width)});
-            tensor::Tensor output = network_->forward(context, input);
+            tensor::Tensor output = network_->forward(input);
             if (!output.defined() || output.ndim() != 4 || output.size(1) != 1 ||
                 output.size(2) != static_cast<int64_t>(config_.height) ||
                 output.size(3) != static_cast<int64_t>(config_.width)) {

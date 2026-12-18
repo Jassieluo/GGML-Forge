@@ -488,10 +488,9 @@ std::vector<int32_t> T2SModel::forward(
             ctx_decode, decode_scratch->audio_pe_table, pe_idx_tensor.raw());
         tensor::Tensor position_embedding = tensor::Tensor::from_ggml(
             decode_context, pe_raw, {1, hidden_dim});
-        tensor::Tensor x = audio_embeddings(decode_context, token_view) + position_embedding;
-        x = decoder.decode(
-            decode_context, x, attention_cache, position_tensor, length_tensor);
-        tensor::Tensor logits = predict(decode_context, x);
+        tensor::Tensor x = audio_embeddings(token_view) + position_embedding;
+        x = decoder.decode(x, attention_cache, position_tensor, length_tensor);
+        tensor::Tensor logits = predict(x);
         runtime::Executor decode_executor(backend, workspace, compute_policy);
         runtime::Graph decode_graph = decode_executor.build(
             decode_context, logits, runtime::BuildOptions{.persistent = true});
@@ -560,12 +559,12 @@ tensor::Tensor T2SModel::prefill(
         step_context,
         ggml_view_2d(ctx_step, inputs.bert_features, 1024, text_len, inputs.bert_features->nb[1], 0),
         {text_len, 1024});
-    tensor::Tensor bert_proj_aligned = bert_proj(step_context, bert_features_local);
+    tensor::Tensor bert_proj_aligned = bert_proj(bert_features_local);
 
     inputs.write(inputs.text_ids, text_ids_vec.data(), static_cast<size_t>(text_len) * sizeof(int32_t));
     tensor::Tensor text_ids_view = step_context.wrap(
         ggml_view_1d(ctx_step, inputs.text_ids, text_len, 0), {text_len});
-    tensor::Tensor t_emb = word_embeddings(step_context, text_ids_view);
+    tensor::Tensor t_emb = word_embeddings(text_ids_view);
     tensor::Tensor text_fused = t_emb + bert_proj_aligned;
 
     ensure_position_cache(text_len, std::max(1, audio_len));
@@ -579,7 +578,7 @@ tensor::Tensor T2SModel::prefill(
         inputs.write(inputs.audio_ids, current_audio_ids.data(), static_cast<size_t>(audio_len) * sizeof(int32_t));
         tensor::Tensor audio_ids_view = step_context.wrap(
             ggml_view_1d(ctx_step, inputs.audio_ids, audio_len, 0), {audio_len});
-        tensor::Tensor a_emb = audio_embeddings(step_context, audio_ids_view);
+        tensor::Tensor a_emb = audio_embeddings(audio_ids_view);
 
         audio_pe_data.assign(audio_position_cache.begin(), audio_position_cache.begin() + audio_len * hidden_dim);
         tensor::Tensor audio_pe = step_context.constant<float>(
@@ -595,9 +594,9 @@ tensor::Tensor T2SModel::prefill(
     tensor::Tensor mask = step_context.constant<float>(
         "attention_mask", {n_heads, total_len, total_len}, mask_data);
 
-    x = decoder.prefill(step_context, x, attention_cache, mask);
+    x = decoder.prefill(x, attention_cache, mask);
     tensor::Tensor last_token_rep = x.slice(0, total_len - 1, total_len).contiguous();
-    return predict(step_context, last_token_rep);
+    return predict(last_token_rep);
 }
 
 int32_t T2SModel::sample_next_token(

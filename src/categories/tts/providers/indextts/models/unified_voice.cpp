@@ -173,11 +173,11 @@ struct IndexUnifiedVoiceModel::DecodeScratch {
         tensor::Tensor h = in_x;
         for (size_t i = 0; i < owner.blocks.size(); ++i) {
             h = owner.blocks[i].forward_decode(
-                ctx, h, *kv, static_cast<int>(i), pos_view, len_view);
+                h, *kv, static_cast<int>(i), pos_view, len_view);
         }
-        h = owner.ln_f.forward(ctx, h);
-        h = owner.final_norm.forward(ctx, h);
-        out_logits = owner.mel_head.forward(ctx, h);
+        h = owner.ln_f.forward(h);
+        h = owner.final_norm.forward(h);
+        out_logits = owner.mel_head.forward(h);
 
         runtime::Executor executor(b, nullptr, policy);
         graph = executor.build(ctx, out_logits, {.persistent = true});
@@ -194,18 +194,18 @@ struct IndexUnifiedVoiceModel::DecodeScratch {
 };
 
 tensor::Tensor EmoConformerAttn::forward(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& pos_emb
 ) {
+    tensor::Context& context = tensor::require_same_context(x, pos_emb);
     ggml_context* ctx = context.native_handle();
     const int64_t T = x.size(0);
     const float inv_sqrt_dk = 1.0f / std::sqrt(static_cast<float>(d_k));
 
-    const tensor::Tensor q_h = q.forward(context, x).reshape({T, n_head, d_k});
-    const tensor::Tensor k_h = k.forward(context, x).reshape({T, n_head, d_k});
-    const tensor::Tensor v_h = v.forward(context, x).reshape({T, n_head, d_k});
-    const tensor::Tensor p_h = pos.forward(context, pos_emb).reshape({T, n_head, d_k});
+    const tensor::Tensor q_h = q.forward(x).reshape({T, n_head, d_k});
+    const tensor::Tensor k_h = k.forward(x).reshape({T, n_head, d_k});
+    const tensor::Tensor v_h = v.forward(x).reshape({T, n_head, d_k});
+    const tensor::Tensor p_h = pos.forward(pos_emb).reshape({T, n_head, d_k});
 
     ggml_tensor* pbu_f32 = (pbu.tensor()->type == GGML_TYPE_F32)
         ? pbu.tensor() : ggml_cast(ctx, pbu.tensor(), GGML_TYPE_F32);
@@ -241,33 +241,31 @@ tensor::Tensor EmoConformerAttn::forward(
                                       .permute({1, 0, 2})
                                       .contiguous()
                                       .reshape({T, static_cast<int64_t>(n_head) * d_k});
-    return out.forward(context, merged);
+    return out.forward(merged);
 }
 
-tensor::Tensor EmoConformerConv::forward(tensor::Context& context, const tensor::Tensor& x) {
-    const tensor::Tensor h_cl = pw1.forward(context, x.transpose(0, 1).contiguous()); // [2*D, T]
-    const tensor::Tensor h_td = h_cl.transpose(0, 1).contiguous();                  // [T, 2*D]
+tensor::Tensor EmoConformerConv::forward(const tensor::Tensor& x) {
+    const tensor::Tensor h_cl = pw1.forward(x.transpose(0, 1).contiguous()); // [2*D, T]
+    const tensor::Tensor h_td = h_cl.transpose(0, 1).contiguous();           // [T, 2*D]
     const tensor::Tensor a = h_td.slice(1, 0, dim).contiguous();
     const tensor::Tensor b = h_td.slice(1, dim, 2 * dim).contiguous();
-    const tensor::Tensor glu = a * b.sigmoid();                                     // [T, D]
-    const tensor::Tensor dw_cl = dw.forward(context, glu.transpose(0, 1).contiguous());
-    const tensor::Tensor normed = ln.forward(context, dw_cl.transpose(0, 1).contiguous()).silu();
-    return pw2.forward(context, normed.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
+    const tensor::Tensor glu = a * b.sigmoid();                              // [T, D]
+    const tensor::Tensor dw_cl = dw.forward(glu.transpose(0, 1).contiguous());
+    const tensor::Tensor normed = ln.forward(dw_cl.transpose(0, 1).contiguous()).silu();
+    return pw2.forward(normed.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
 }
 
 tensor::Tensor EmoConformerLayer::forward(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     const tensor::Tensor& pos_emb
 ) {
-    tensor::Tensor x = x_in + sa.forward(context, nm.forward(context, x_in), pos_emb);
-    x = x + cm.forward(context, nc.forward(context, x));
-    x = x + ff.forward(context, nf.forward(context, x));
-    return no.forward(context, x);
+    tensor::Tensor x = x_in + sa.forward(nm.forward(x_in), pos_emb);
+    x = x + cm.forward(nc.forward(x));
+    x = x + ff.forward(nf.forward(x));
+    return no.forward(x);
 }
 
 tensor::Tensor EmoPerceiverLayer::forward(
-    tensor::Context& context,
     const tensor::Tensor& latents_in,
     const tensor::Tensor& ctx_feat
 ) {
@@ -278,57 +276,56 @@ tensor::Tensor EmoPerceiverLayer::forward(
     const int dim_inner = heads * dim_head; // 256
     const float scale = 1.0f / std::sqrt(static_cast<float>(dim_head));
 
-    const tensor::Tensor Q = q.forward(context, latents_in).reshape({N_q, heads, dim_head}).permute({1, 0, 2}).contiguous();
-    const tensor::Tensor kv_proj = kv.forward(context, full_ctx); // [N_k, 512]
+    const tensor::Tensor Q = q.forward(latents_in).reshape({N_q, heads, dim_head}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor kv_proj = kv.forward(full_ctx); // [N_k, 512]
     const tensor::Tensor K = kv_proj.slice(1, 0, dim_inner).contiguous().reshape({N_k, heads, dim_head}).permute({1, 0, 2}).contiguous();
     const tensor::Tensor V = kv_proj.slice(1, dim_inner, 2 * dim_inner).contiguous().reshape({N_k, heads, dim_head}).permute({1, 0, 2}).contiguous();
 
-    const tensor::Tensor att = nn::functional::attention(context, Q, K, V, {}, nullptr, scale, -1)
+    const tensor::Tensor att = nn::functional::attention(Q, K, V, {}, nullptr, scale, -1)
                                    .permute({1, 0, 2})
                                    .contiguous()
                                    .reshape({N_q, dim_inner});
-    const tensor::Tensor latents = latents_in + out.forward(context, att);
+    const tensor::Tensor latents = latents_in + out.forward(att);
 
     // GEGLU FFN: perceiver.py::GEGLU splits [first=x, second=gate] -> F.gelu(gate) * x
-    const tensor::Tensor ff_h = ff1.forward(context, latents);
+    const tensor::Tensor ff_h = ff1.forward(latents);
     const int64_t half_ff = ff_h.size(1) / 2;
     const tensor::Tensor ff_x = ff_h.slice(1, 0, half_ff).contiguous();
     const tensor::Tensor ff_gate = ff_h.slice(1, half_ff, half_ff * 2).contiguous();
     nn::GELU gelu(false);
-    const tensor::Tensor act = ff_x * gelu.forward(context, ff_gate);
-    return latents + ff2.forward(context, act);
+    const tensor::Tensor act = ff_x * gelu.forward(ff_gate);
+    return latents + ff2.forward(act);
 }
 
 tensor::Tensor GPT2Block::forward_full(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     const tensor::Tensor& mask,
     nn::KVCache* kv,
     int layer_idx
 ) {
+    tensor::Context& context = tensor::require_same_context(x_in, mask);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int64_t S = x_in.size(0);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    const tensor::Tensor h = ln1.forward(context, x_in);
-    const tensor::Tensor qkv = c_attn.forward(context, h); // [S, 3*dim]
+    const tensor::Tensor h = ln1.forward(x_in);
+    const tensor::Tensor qkv = c_attn.forward(h); // [S, 3*dim]
     const tensor::Tensor Q = qkv.slice(1, 0, dim).contiguous().reshape({S, n_head, head_dim}).permute({1, 0, 2}).contiguous();
     const tensor::Tensor K = qkv.slice(1, dim, 2 * dim).contiguous().reshape({S, n_head, head_dim}).permute({1, 0, 2}).contiguous();
     const tensor::Tensor V = qkv.slice(1, 2 * dim, 3 * dim).contiguous().reshape({S, n_head, head_dim}).permute({1, 0, 2}).contiguous();
 
     tensor::Tensor att = kv
-        ? kv->prefill_attention(context, layer_idx, Q, K, V, scale, mask)
-        : nn::functional::attention(context, Q, K, V, mask, nullptr, scale, -1);
+        ? kv->prefill_attention(layer_idx, Q, K, V, scale, mask)
+        : nn::functional::attention(Q, K, V, mask, nullptr, scale, -1);
     att = att.permute({1, 0, 2}).contiguous().reshape({S, dim});
-    const tensor::Tensor x = x_in + c_proj.forward(context, att);
+    const tensor::Tensor x = x_in + c_proj.forward(att);
 
-    const tensor::Tensor h2 = ln2.forward(context, x);
-    const tensor::Tensor m = fc.forward(context, h2).gelu();
-    return x + fcp.forward(context, m);
+    const tensor::Tensor h2 = ln2.forward(x);
+    const tensor::Tensor m = fc.forward(h2).gelu();
+    return x + fcp.forward(m);
 }
 
 tensor::Tensor GPT2Block::forward_decode(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     nn::KVCache& kv,
     int layer_idx,
@@ -337,20 +334,20 @@ tensor::Tensor GPT2Block::forward_decode(
 ) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    const tensor::Tensor h = ln1.forward(context, x_in);
-    const tensor::Tensor qkv = c_attn.forward(context, h); // [1, 3*dim]
+    const tensor::Tensor h = ln1.forward(x_in);
+    const tensor::Tensor qkv = c_attn.forward(h); // [1, 3*dim]
     const tensor::Tensor Q = qkv.slice(1, 0, dim).contiguous().reshape({1, n_head, head_dim}).permute({1, 0, 2}).contiguous();
     const tensor::Tensor K = qkv.slice(1, dim, 2 * dim).contiguous().reshape({1, n_head, head_dim}).permute({1, 0, 2}).contiguous();
     const tensor::Tensor V = qkv.slice(1, 2 * dim, 3 * dim).contiguous().reshape({1, n_head, head_dim}).permute({1, 0, 2}).contiguous();
 
     tensor::Tensor att = kv.decode_attention(
-        context, layer_idx, Q, K, V, pos_tensor, valid_len_tensor, scale, {});
+        layer_idx, Q, K, V, pos_tensor, valid_len_tensor, scale, {});
     att = att.permute({1, 0, 2}).contiguous().reshape({1, dim});
-    const tensor::Tensor x = x_in + c_proj.forward(context, att);
+    const tensor::Tensor x = x_in + c_proj.forward(att);
 
-    const tensor::Tensor h2 = ln2.forward(context, x);
-    const tensor::Tensor m = fc.forward(context, h2).gelu();
-    return x + fcp.forward(context, m);
+    const tensor::Tensor h2 = ln2.forward(x);
+    const tensor::Tensor m = fc.forward(h2).gelu();
+    return x + fcp.forward(m);
 }
 
 IndexUnifiedVoiceModel::IndexUnifiedVoiceModel(const UnifiedVoiceConfig& cfg)
@@ -445,35 +442,35 @@ std::vector<float> IndexUnifiedVoiceModel::compute_emovec(
         std::span<const float>(w2v_feat_1024, static_cast<size_t>(n_frames) * 1024));
 
     IndexUnifiedVoiceModel* self = const_cast<IndexUnifiedVoiceModel*>(this);
-    const tensor::Tensor c = self->ec_conv.forward(context, feat).relu(); // [1, 512, tp, 511]
+    const tensor::Tensor c = self->ec_conv.forward(feat).relu(); // [1, 512, tp, 511]
     const int64_t tp = c.size(2);
     // Squeeze B=1 -> [512, tp, 511] -> permute {1, 0, 2} -> [tp, 512, 511] -> [tp, 512*511]
     const tensor::Tensor flat = c.squeeze(0).permute({1, 0, 2}).contiguous().reshape({tp, c.size(1) * c.size(3)});
-    tensor::Tensor x = self->ec_out.forward(context, flat) * std::sqrt(static_cast<float>(cfg_.emo_conf_dim)); // [tp, 512]
+    tensor::Tensor x = self->ec_out.forward(flat) * std::sqrt(static_cast<float>(cfg_.emo_conf_dim)); // [tp, 512]
 
     ggml_tensor* pe_raw = self->ec_pe.tensor(); // GGML [512, 5000]
     const tensor::Tensor pe_all = context.wrap(pe_raw, {pe_raw->ne[1], cfg_.emo_conf_dim});
     const tensor::Tensor pos_emb = pe_all.slice(0, 0, tp).contiguous();
 
     for (size_t i = 0; i < self->ec_layers.size(); ++i) {
-        x = self->ec_layers[i].forward(context, x, pos_emb);
+        x = self->ec_layers[i].forward(x, pos_emb);
     }
-    x = self->ec_norm.forward(context, x); // [tp, 512]
+    x = self->ec_norm.forward(x); // [tp, 512]
 
     // PerceiverResampler
-    const tensor::Tensor ctx_feat = self->ep_pc.forward(context, x); // [tp, 1024]
+    const tensor::Tensor ctx_feat = self->ep_pc.forward(x); // [tp, 1024]
     ggml_tensor* ep_lat_raw = self->ep_lat.tensor();
     ggml_tensor* ep_lat_f32 = (ep_lat_raw->type == GGML_TYPE_F32)
         ? ep_lat_raw : ggml_cast(ctx, ep_lat_raw, GGML_TYPE_F32);
     tensor::Tensor latents = context.wrap(ep_lat_f32, {1, 1024});
     for (size_t i = 0; i < self->ep_layers.size(); ++i) {
-        latents = self->ep_layers[i].forward(context, latents, ctx_feat);
+        latents = self->ep_layers[i].forward(latents, ctx_feat);
     }
     // Perceiver RMSNorm: F.normalize(latents) * sqrt(1024) * gamma == ggml_rms_norm(1e-12f) * gamma
     ggml_tensor* norm_lat = ggml_mul(ctx, ggml_rms_norm(ctx, latents.as_ggml_2d(), 1e-12f), self->ep_gamma.tensor());
     latents = tensor::Tensor::from_ggml(context, norm_lat, {1, 1024});
     const tensor::Tensor emovec = self->emo_layer.forward(
-        context, self->emovec_layer.forward(context, latents)).reshape({cfg_.model_dim});
+        self->emovec_layer.forward(latents)).reshape({cfg_.model_dim});
 
     runtime::Executor executor(target, workspace, policy);
     runtime::Graph graph = executor.build(context, emovec);
@@ -613,7 +610,7 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
         policy.activation_type = GGML_TYPE_F32;
         tensor::Context ctx(b, policy);
         const tensor::Tensor st = ctx.constant<float>("spk.in", {1, 192}, std::span<const float>(style_192));
-        const tensor::Tensor out = spk_proj.forward(ctx, st).reshape({D});
+        const tensor::Tensor out = spk_proj.forward(st).reshape({D});
         runtime::Executor ex(b, workspace, policy);
         runtime::Graph graph = ex.build(ctx, out);
         graph.run();
@@ -661,11 +658,11 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
             "gpt.pre_m", {cfg_.num_heads, P, P}, std::span<const float>(mask_vec));
 
         for (size_t i = 0; i < blocks.size(); ++i) {
-            x = blocks[i].forward_full(ctx, x, mask_t, scratch_->kv.get(), static_cast<int>(i));
+            x = blocks[i].forward_full(x, mask_t, scratch_->kv.get(), static_cast<int>(i));
         }
         const tensor::Tensor last_x = x.slice(0, P - 1, P).contiguous();
-        const tensor::Tensor h = final_norm.forward(ctx, ln_f.forward(ctx, last_x));
-        const tensor::Tensor out = mel_head.forward(ctx, h);
+        const tensor::Tensor h = final_norm.forward(ln_f.forward(last_x));
+        const tensor::Tensor out = mel_head.forward(h);
 
         runtime::Executor ex(b, workspace, policy);
         runtime::Graph graph = ex.build(ctx, out);

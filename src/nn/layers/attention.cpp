@@ -27,15 +27,13 @@ void MultiHeadAttention::enable_qk_norm(float eps) {
 }
 
 tensor::Tensor MultiHeadAttention::forward(
-    tensor::Context& context,
     const tensor::Tensor& input,
     const tensor::Tensor& mask,
     const tensor::Tensor& position) {
-    return forward_cross(context, input, input, mask, position, position);
+    return forward_cross(input, input, mask, position, position);
 }
 
 tensor::Tensor MultiHeadAttention::forward_cross(
-    tensor::Context& context,
     const tensor::Tensor& query_input,
     const tensor::Tensor& kv_input,
     const tensor::Tensor& mask,
@@ -44,6 +42,8 @@ tensor::Tensor MultiHeadAttention::forward_cross(
     if (!query_input.defined() || !kv_input.defined()) {
         throw std::invalid_argument("nn::MultiHeadAttention::forward_cross: inputs must not be empty");
     }
+    tensor::Context& context = tensor::require_same_context(
+        query_input, kv_input, mask, q_position, k_position);
     if ((query_input.ndim() != 2 && query_input.ndim() != 3) ||
         (kv_input.ndim() != 2 && kv_input.ndim() != 3)) {
         throw std::invalid_argument("nn::MultiHeadAttention::forward_cross: expected [T, C] or [B, T, C]");
@@ -70,19 +70,19 @@ tensor::Tensor MultiHeadAttention::forward_cross(
     ggml_backend_t b = resolve_backend(context);
     ggml_context* ctx = context.native_handle();
 
-    tensor::Tensor q_t = q_proj.forward(context, query_input);
-    tensor::Tensor k_t = k_proj.forward(context, kv_input);
-    tensor::Tensor v_t = v_proj.forward(context, kv_input);
+    tensor::Tensor q_t = q_proj.forward(query_input);
+    tensor::Tensor k_t = k_proj.forward(kv_input);
+    tensor::Tensor v_t = v_proj.forward(kv_input);
 
     q_t = q_t.reshape({B, T_q, n_heads, head_dim});
     k_t = k_t.reshape({B, T_kv, kv_heads, head_dim});
     v_t = v_t.reshape({B, T_kv, kv_heads, head_dim});
 
     if (q_norm.has_value()) {
-        q_t = q_norm->forward(context, q_t);
+        q_t = q_norm->forward(q_t);
     }
     if (k_norm.has_value()) {
-        k_t = k_norm->forward(context, k_t);
+        k_t = k_norm->forward(k_t);
     }
 
     ggml_tensor* q = q_t.as_ggml_4d();
@@ -139,7 +139,7 @@ tensor::Tensor MultiHeadAttention::forward_cross(
         ? ggml_reshape_2d(ctx, attn_out, n_heads * head_dim, T_q)
         : ggml_reshape_3d(ctx, attn_out, n_heads * head_dim, T_q, B);
     tensor::Tensor merged = tensor::Tensor::from_ggml(context, merged_raw, std::move(merged_shape));
-    tensor::Tensor result = out_proj.forward(context, merged);
+    tensor::Tensor result = out_proj.forward(merged);
     if (backend()) result = result.pin(backend());
     return result;
 }
@@ -291,7 +291,6 @@ bool KVHeadAttention::pack_projections(ggml_backend_t b) {
 }
 
 tensor::Tensor KVHeadAttention::decode(
-    tensor::Context& context,
     const tensor::Tensor& input,
     KVCache& cache,
     const tensor::Tensor& position,
@@ -299,6 +298,7 @@ tensor::Tensor KVHeadAttention::decode(
     if (!input.defined() || input.ndim() != 2) {
         throw std::invalid_argument("nn::KVHeadAttention::decode: expected [T, C] input");
     }
+    tensor::Context& context = tensor::require_same_context(input, position, valid_length);
     tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
@@ -322,13 +322,13 @@ tensor::Tensor KVHeadAttention::decode(
             V = ggml_view_3d(
                 ctx, packed_out, head_dim, 1, n_heads, head_stride, head_stride, 2 * slice_bytes);
         } else {
-            ggml_tensor* V_lin = v_proj.forward(context, input).as_ggml_2d();
+            ggml_tensor* V_lin = v_proj.forward(input).as_ggml_2d();
             V = ggml_reshape_3d(ctx, V_lin, head_dim, 1, n_heads);
         }
     } else {
-        Q = q_proj.forward(context, input).as_ggml_2d();
-        K = k_proj.forward(context, input).as_ggml_2d();
-        V = v_proj.forward(context, input).as_ggml_2d();
+        Q = q_proj.forward(input).as_ggml_2d();
+        K = k_proj.forward(input).as_ggml_2d();
+        V = v_proj.forward(input).as_ggml_2d();
         if (seq_q == 1) {
             Q = ggml_reshape_3d(ctx, Q, head_dim, 1, n_heads);
             K = ggml_reshape_3d(ctx, K, head_dim, 1, n_heads);
@@ -345,7 +345,7 @@ tensor::Tensor KVHeadAttention::decode(
     tensor::Tensor K_t = tensor::Tensor::from_ggml(context, K, {n_heads, seq_q, head_dim});
     tensor::Tensor V_t = tensor::Tensor::from_ggml(context, V, {n_heads, seq_q, head_dim});
     tensor::Tensor attended = cache.decode_attention(
-        context, layer_idx, Q_t, K_t, V_t, position, valid_length,
+        layer_idx, Q_t, K_t, V_t, position, valid_length,
         1.0f / std::sqrt(static_cast<float>(head_dim)));
     ggml_tensor* att_raw = attended.raw();
     if (seq_q == 1 && att_raw->ne[1] == 1 && ggml_is_contiguous(att_raw)) {
@@ -355,31 +355,31 @@ tensor::Tensor KVHeadAttention::decode(
         att_raw = ggml_reshape_2d(ctx, att_raw, dim, seq_q);
     }
     tensor::Tensor merged = tensor::Tensor::from_ggml(context, att_raw, {seq_q, dim});
-    tensor::Tensor out = out_proj.forward(context, merged);
+    tensor::Tensor out = out_proj.forward(merged);
     if (backend()) out = out.pin(backend());
     return out;
 }
 
 tensor::Tensor KVHeadAttention::prefill(
-    tensor::Context& context,
     const tensor::Tensor& input,
     KVCache& cache,
     const tensor::Tensor& mask) {
     if (!input.defined() || input.ndim() != 2) {
         throw std::invalid_argument("nn::KVHeadAttention::prefill: expected [T, C] input");
     }
+    tensor::Context& context = tensor::require_same_context(input, mask);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int64_t q_len = input.size(0);
-    tensor::Tensor Q = q_proj.forward(context, input).reshape({q_len, n_heads, head_dim}).transpose(0, 1).contiguous();
+    tensor::Tensor Q = q_proj.forward(input).reshape({q_len, n_heads, head_dim}).transpose(0, 1).contiguous();
     if (Q.dtype() != GGML_TYPE_F32) {
         Q = Q.cast(GGML_TYPE_F32).contiguous();
     }
-    tensor::Tensor K = k_proj.forward(context, input).reshape({q_len, n_heads, head_dim}).transpose(0, 1);
-    tensor::Tensor V = v_proj.forward(context, input).reshape({q_len, n_heads, head_dim}).transpose(0, 1);
+    tensor::Tensor K = k_proj.forward(input).reshape({q_len, n_heads, head_dim}).transpose(0, 1);
+    tensor::Tensor V = v_proj.forward(input).reshape({q_len, n_heads, head_dim}).transpose(0, 1);
     tensor::Tensor kqv = cache.prefill_attention(
-        context, layer_idx, Q, K, V, 1.0f / std::sqrt(static_cast<float>(head_dim)), mask);
+        layer_idx, Q, K, V, 1.0f / std::sqrt(static_cast<float>(head_dim)), mask);
     tensor::Tensor merged = kqv.transpose(0, 1).contiguous().reshape({q_len, n_heads * head_dim});
-    tensor::Tensor out = out_proj.forward(context, merged);
+    tensor::Tensor out = out_proj.forward(merged);
     if (backend()) out = out.pin(backend());
     return out;
 }

@@ -19,6 +19,8 @@
 
 namespace tensor {
 
+class Context;
+
 namespace detail {
 
 struct ConstantEntry {
@@ -27,6 +29,7 @@ struct ConstantEntry {
 };
 
 struct ContextStorage {
+    Context* owner = nullptr;
     std::vector<ggml_context*> slabs;
     size_t next_slab_tensors = 2048;
     ggml_backend_t backend = nullptr;
@@ -49,12 +52,12 @@ public:
     explicit Context(
         ggml_backend_t backend = nullptr,
         runtime::ComputePolicy policy = runtime::ComputePolicy::default_policy());
-    ~Context() = default;
+    ~Context();
 
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
-    Context(Context&& other) noexcept = default;
-    Context& operator=(Context&& other) noexcept = default;
+    Context(Context&& other) noexcept;
+    Context& operator=(Context&& other) noexcept;
 
     ggml_context* native_handle(size_t reserve_tensors = 256);
     void ensure_capacity(size_t reserve_tensors = 256);
@@ -75,7 +78,7 @@ public:
     private:
         void restore() noexcept;
 
-        Context* context_ = nullptr;
+        std::weak_ptr<detail::ContextStorage> storage_;
         ggml_backend_t prev_ = nullptr;
         bool active_ = false;
     };
@@ -197,6 +200,44 @@ private:
     void record_zero_constant(ggml_tensor* target);
 
     friend class Tensor;
+    friend Tensor zeros_like(const Tensor& like, Context* ctx, const std::string& name);
 };
+
+Context& require_context(const Tensor& value);
+
+template <typename... Rest>
+Context& require_same_context(const Tensor& first, const Rest&... rest) {
+    Context& base = require_context(first);
+    auto check_one = [&](const Tensor& other) {
+        if (!other.defined()) {
+            return;
+        }
+        Context* other_ctx = other.ctx();
+        if (other_ctx == nullptr) {
+            throw std::logic_error("tensor::Tensor operand has no active tensor::Context");
+        }
+        if (other_ctx != &base) {
+            throw std::invalid_argument(
+                "tensor::Tensor operands belong to different tensor::Context instances");
+        }
+    };
+    (check_one(rest), ...);
+    return base;
+}
+
+Tensor empty_like(const Tensor& like, Context* ctx = nullptr, const std::string& name = {});
+Tensor zeros_like(const Tensor& like, Context* ctx = nullptr, const std::string& name = {});
+Tensor ones_like(const Tensor& like, Context* ctx = nullptr, const std::string& name = {});
+
+template <typename T>
+Tensor full_like(
+    const Tensor& like, T value, Context* ctx = nullptr, const std::string& name = {}
+) {
+    if (!like.defined()) {
+        throw std::invalid_argument("tensor::full_like: reference tensor is undefined");
+    }
+    Context& target = ctx != nullptr ? *ctx : require_context(like);
+    return target.full<T>(name, like.shape(), value);
+}
 
 } // namespace tensor

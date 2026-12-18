@@ -131,7 +131,7 @@ bool test_conv3d_5d_and_groupnorm_345d(ggml_backend_t cpu) {
     tensor::Context ctx(cpu);
     std::vector<float> vol(1 * 2 * 2 * 3 * 3, 1.0f);
     tensor::Tensor x5 = ctx.constant<float>("x5", {1, 2, 2, 3, 3}, vol);
-    tensor::Tensor y5 = mod3d.conv(ctx, x5);
+    tensor::Tensor y5 = mod3d.conv(x5);
     TEST_CHECK((y5.shape() == tensor::Shape{1, 1, 1, 2, 2}));
     std::vector<float> y5_got = run_graph(cpu, ctx, y5);
     TEST_CHECK(y5_got.size() == 4);
@@ -156,9 +156,9 @@ bool test_conv3d_5d_and_groupnorm_345d(ggml_backend_t cpu) {
     tensor::Tensor t4 = t3.reshape({2, 4, 2, 4});
     tensor::Tensor t5 = t3.reshape({2, 4, 2, 2, 2});
 
-    tensor::Tensor o3 = gn(ctx_gn, t3);
-    tensor::Tensor o4 = gn(ctx_gn, t4);
-    tensor::Tensor o5 = gn(ctx_gn, t5);
+    tensor::Tensor o3 = gn(t3);
+    tensor::Tensor o4 = gn(t4);
+    tensor::Tensor o5 = gn(t5);
     TEST_CHECK((o3.shape() == tensor::Shape{2, 4, 8}));
     TEST_CHECK((o4.shape() == tensor::Shape{2, 4, 2, 4}));
     TEST_CHECK((o5.shape() == tensor::Shape{2, 4, 2, 2, 2}));
@@ -256,11 +256,20 @@ bool test_unified_module_sequential_buffers_and_strict_loading(ggml_backend_t cp
     tensor::Context ctx(cpu);
     std::vector<float> x_v = {1.0f, 2.0f};
     tensor::Tensor x = ctx.constant<float>("x", {1, 2}, x_v);
-    tensor::Tensor y = model.seq(ctx, x);
+    tensor::Tensor y = model.seq(x);
     TEST_CHECK((y.shape() == tensor::Shape{1, 2}));
     std::vector<float> got = run_graph(cpu, ctx, y);
     TEST_CHECK(near(got[0], 8.5f, 1e-4f));
     TEST_CHECK(near(got[1], 5.5f, 1e-4f));
+
+    // Also verify nn::F::linear without explicit Context argument
+    const nn::Parameter* l1_w_param = model.seq.find_parameter("l1.weight");
+    TEST_CHECK(l1_w_param != nullptr && l1_w_param->is_bound());
+    tensor::Context fctx(cpu);
+    tensor::Tensor fx = fctx.constant<float>("fx", {1, 2}, x_v);
+    tensor::Tensor fw = fctx.wrap(l1_w_param->tensor());
+    tensor::Tensor flin = nn::F::linear(fx, fw);
+    TEST_CHECK(flin.ctx() == &fctx && (flin.shape() == tensor::Shape{1, 3}));
 
     // Non-strict loading
     testing::MemorySource loose_src;
@@ -307,8 +316,8 @@ bool test_multi_backend_pinning(ggml_backend_t cpu, ggml_backend_t gpu) {
     tensor::Context ctx(b1);
     std::vector<float> x_v = {1.0f, 2.0f, 3.0f, 4.0f};
     tensor::Tensor x = ctx.constant<float>("x", {1, 4}, x_v);
-    tensor::Tensor h = mod.stage0(ctx, x).silu().pin(b0);
-    tensor::Tensor y = mod.stage1(ctx, h);
+    tensor::Tensor h = mod.stage0(x).silu().pin(b0);
+    tensor::Tensor y = mod.stage1(h);
     TEST_CHECK(!ctx.pinned_backends().empty());
 
     std::vector<ggml_backend_t> backends;

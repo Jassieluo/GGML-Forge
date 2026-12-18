@@ -34,7 +34,7 @@ struct CausalResidualUnit : public nn::Module {
     NN_MODULE(act1, conv1, act2, conv2)
 
     void configure(int dilation, int groups);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct CausalEncoderBlock : public nn::Module {
@@ -47,7 +47,7 @@ struct CausalEncoderBlock : public nn::Module {
     NN_MODULE(res1, res2, res3, act, downconv)
 
     void configure(int stride, int in_dim, bool depthwise);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct AudioVAECausalEncoder : public nn::Module {
@@ -58,7 +58,7 @@ struct AudioVAECausalEncoder : public nn::Module {
     NN_MODULE(conv_in, blocks, fc_mu)
 
     void configure(const AudioVAEV2Config& cfg);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& audio_c_l);
+    tensor::Tensor forward(const tensor::Tensor& audio_c_l);
 };
 
 struct SampleRateCondLayer : public nn::Module {
@@ -69,7 +69,6 @@ struct SampleRateCondLayer : public nn::Module {
     NN_MODULE(scale_embed, bias_embed)
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& sr_idx_tensor);
 };
@@ -84,7 +83,7 @@ struct CausalDecoderBlock : public nn::Module {
     NN_MODULE(act, upconv, res1, res2, res3)
 
     void configure(int stride, int out_dim, bool depthwise);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct AudioVAECausalDecoder : public nn::Module {
@@ -100,7 +99,6 @@ struct AudioVAECausalDecoder : public nn::Module {
 
     void configure(const AudioVAEV2Config& cfg);
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& latents_c_l,
         const tensor::Tensor& sr_idx_tensor);
 };

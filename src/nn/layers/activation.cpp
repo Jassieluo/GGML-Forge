@@ -25,43 +25,49 @@ ggml_tensor* as_elementwise_raw(const tensor::Tensor& input, const char* layer) 
 
 } // namespace
 
-tensor::Tensor SiLU::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor SiLU::forward(const tensor::Tensor& input) {
     ggml_tensor* raw = as_elementwise_raw(input, "nn::SiLU");
+    tensor::Context& context = tensor::require_context(input);
     return finish_activation(
         context, ggml_silu(context.native_handle(), raw), input.shape(), backend());
 }
 
-tensor::Tensor GELU::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor GELU::forward(const tensor::Tensor& input) {
     ggml_tensor* raw = as_elementwise_raw(input, "nn::GELU");
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* out = approximate
         ? ggml_gelu(context.native_handle(), raw)
         : ggml_gelu_erf(context.native_handle(), raw);
     return finish_activation(context, out, input.shape(), backend());
 }
 
-tensor::Tensor ReLU::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor ReLU::forward(const tensor::Tensor& input) {
     ggml_tensor* raw = as_elementwise_raw(input, "nn::ReLU");
+    tensor::Context& context = tensor::require_context(input);
     return finish_activation(
         context, ggml_relu(context.native_handle(), raw), input.shape(), backend());
 }
 
-tensor::Tensor Mish::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Mish::forward(const tensor::Tensor& input) {
     ggml_tensor* raw = as_elementwise_raw(input, "nn::Mish");
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* out = ggml_ops_mish(context.native_handle(), raw, resolve_backend(context));
     return finish_activation(context, out, input.shape(), backend());
 }
 
-tensor::Tensor Snake::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Snake::forward(const tensor::Tensor& input) {
     ggml_tensor* raw = as_elementwise_raw(input, "nn::Snake");
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* out = ggml_ops_snake(
         context.native_handle(), raw, alpha, resolve_backend(context));
     return finish_activation(context, out, input.shape(), backend());
 }
 
-tensor::Tensor SnakeBeta::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor SnakeBeta::forward(const tensor::Tensor& input) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::SnakeBeta::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* raw = (input.ndim() > 4)
         ? input.flatten(2, -1).as_ggml_3d()
         : input.as_ggml_nd();
@@ -70,10 +76,11 @@ tensor::Tensor SnakeBeta::forward(tensor::Context& context, const tensor::Tensor
     return finish_activation(context, out, input.shape(), backend());
 }
 
-tensor::Tensor PReLU::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor PReLU::forward(const tensor::Tensor& input) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::PReLU::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* param = weight.local_tensor();
     if (!param) {
         ggml_tensor* out = ggml_relu(
@@ -107,10 +114,11 @@ tensor::Tensor PReLU::forward(tensor::Context& context, const tensor::Tensor& in
     return finish_activation(context, out, input.shape(), backend());
 }
 
-tensor::Tensor GLU::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor GLU::forward(const tensor::Tensor& input) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::GLU::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* raw = (input.ndim() <= 1)
         ? input.as_ggml_1d()
         : input.flatten(0, -2).as_ggml_2d();

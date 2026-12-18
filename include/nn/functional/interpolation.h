@@ -30,21 +30,21 @@ ggml_tensor* resize3d(
 
 } // namespace detail
 
-tensor::Tensor interpolate_nearest_2x(tensor::Context& ctx, const tensor::Tensor& input);
+tensor::Tensor interpolate_nearest_2x(const tensor::Tensor& input);
 tensor::Tensor interpolate_nearest(
-    tensor::Context& ctx, const tensor::Tensor& input, int64_t target_length,
+    const tensor::Tensor& input, int64_t target_length,
     double scale_factor = 0.0);
 tensor::Tensor interpolate_linear(
-    tensor::Context& ctx, const tensor::Tensor& input, int64_t target_length);
+    const tensor::Tensor& input, int64_t target_length);
 
 tensor::Tensor resize1d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_resize_nd_config& config);
 tensor::Tensor resize2d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_resize_nd_config& config);
 tensor::Tensor resize3d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_resize_nd_config& config);
 
 } // namespace nn::functional

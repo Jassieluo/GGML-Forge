@@ -135,7 +135,7 @@ public:
                 "depth.left", {1, 1, static_cast<int64_t>(height), static_cast<int64_t>(width)});
             tensor::Tensor right_tensor = context.input<float>(
                 "depth.right", {1, 1, static_cast<int64_t>(height), static_cast<int64_t>(width)});
-            tensor::Tensor output = network_->forward(context, left_tensor, right_tensor);
+            tensor::Tensor output = network_->forward(left_tensor, right_tensor);
             if (!output.defined() || output.ndim() != 4 || output.size(1) != 1 ||
                 output.size(2) != static_cast<int64_t>(height) ||
                 output.size(3) != static_cast<int64_t>(width)) {

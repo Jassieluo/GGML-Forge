@@ -21,17 +21,16 @@ ggml_tensor* reglu(ggml_context* ctx, ggml_tensor* x, int axis = 0);
 
 } // namespace detail
 
-tensor::Tensor mish(tensor::Context& ctx, const tensor::Tensor& x);
-tensor::Tensor gated_tanh_sigmoid(tensor::Context& ctx, const tensor::Tensor& x, int channels);
+tensor::Tensor mish(const tensor::Tensor& x);
+tensor::Tensor gated_tanh_sigmoid(const tensor::Tensor& x, int channels);
 tensor::Tensor alias_free_activation1d(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     ggml_tensor* up_filter,
     ggml_tensor* down_filter,
     ggml_tensor* alpha,
     ggml_tensor* beta);
-tensor::Tensor swiglu(tensor::Context& ctx, const tensor::Tensor& x, int dim = -1);
-tensor::Tensor geglu(tensor::Context& ctx, const tensor::Tensor& x, int dim = -1);
-tensor::Tensor reglu(tensor::Context& ctx, const tensor::Tensor& x, int dim = -1);
+tensor::Tensor swiglu(const tensor::Tensor& x, int dim = -1);
+tensor::Tensor geglu(const tensor::Tensor& x, int dim = -1);
+tensor::Tensor reglu(const tensor::Tensor& x, int dim = -1);
 
 } // namespace nn::functional

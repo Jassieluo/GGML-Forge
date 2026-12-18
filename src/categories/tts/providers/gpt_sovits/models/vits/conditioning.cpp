@@ -7,7 +7,8 @@ namespace gpt_sovits::vits {
 
 TemporalGLU::TemporalGLU() = default;
 
-tensor::Tensor TemporalGLU::forward(tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor TemporalGLU::forward(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     tensor::Tensor transposed = x.transpose(0, 1).contiguous();
     ggml_tensor* w = weight.tensor();
     const int padding = static_cast<int>((ggml_is_quantized(w->type) ? w->ne[1] : w->ne[0]) - 1) / 2;
@@ -24,19 +25,20 @@ tensor::Tensor TemporalGLU::forward(tensor::Context& context, const tensor::Tens
 
 ReferenceEncoder::ReferenceEncoder() = default;
 
-tensor::Tensor ReferenceEncoder::forward(tensor::Context& context, const tensor::Tensor& mel) {
+tensor::Tensor ReferenceEncoder::forward(const tensor::Tensor& mel) {
+    tensor::Context& context = tensor::require_context(mel);
     ggml_context* ctx = context.native_handle();
     const int64_t time = mel.size(0);
-    tensor::Tensor x = nn::F::mish(context, spectral0.forward(context, mel));
-    x = nn::F::mish(context, spectral3.forward(context, x));
-    x = temporal0.forward(context, x);
-    x = temporal1.forward(context, x);
+    tensor::Tensor x = nn::F::mish(spectral0.forward(mel));
+    x = nn::F::mish(spectral3.forward(x));
+    x = temporal0.forward(x);
+    x = temporal1.forward(x);
 
     constexpr int heads = 2;
     constexpr int head_dim = 64;
     tensor::Tensor residual = x;
     auto project = [&](nn::Linear& projection) -> ggml_tensor* {
-        tensor::Tensor h = projection.forward(context, x)
+        tensor::Tensor h = projection.forward(x)
             .reshape({time, heads, head_dim})
             .transpose(0, 1)
             .contiguous()
@@ -58,7 +60,7 @@ tensor::Tensor ReferenceEncoder::forward(tensor::Context& context, const tensor:
         .transpose(0, 1)
         .contiguous()
         .reshape({time, heads * head_dim});
-    x = output.forward(context, attention_out.forward(context, att) + residual);
+    x = output.forward(attention_out.forward(att) + residual);
 
     ggml_tensor* xt = x.transpose(0, 1).contiguous().as_ggml_2d();
     ggml_tensor* mean = ggml_cont(

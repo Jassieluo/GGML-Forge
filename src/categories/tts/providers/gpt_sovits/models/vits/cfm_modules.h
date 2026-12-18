@@ -37,7 +37,7 @@ public:
 
     ConvNeXtV2Block();
     tensor::Tensor forward(
-        tensor::Context& context, const tensor::Tensor& x, int intermediate_dim);
+        const tensor::Tensor& x, int intermediate_dim);
 };
 
 class PositionConvolution final : public nn::Module {
@@ -48,7 +48,7 @@ public:
     NN_MODULE(first, second)
 
     PositionConvolution();
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 class AdaLNFinal final : public nn::Module {
@@ -59,7 +59,6 @@ public:
 
     AdaLNFinal();
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& embedding,
         int dimension);
@@ -83,25 +82,21 @@ public:
     tensor::Tensor embed_delta(tensor::Context& context, float value);
     tensor::Tensor embed_time(tensor::Context& context, float value);
     tensor::Tensor encode_text(
-        tensor::Context& context, const tensor::Tensor& text, int64_t sequence_length);
+        const tensor::Tensor& text, int64_t sequence_length);
     tensor::Tensor trunk(
-        tensor::Context& context,
         const tensor::Tensor& state,
         const tensor::Tensor& prompt,
         const tensor::Tensor& text);
     tensor::Tensor run_blocks(
-        tensor::Context& context,
         const tensor::Tensor& hidden,
         const tensor::Tensor& condition,
         const tensor::Tensor& positions,
         int start_block,
         int end_block);
     tensor::Tensor head(
-        tensor::Context& context,
         const tensor::Tensor& hidden,
         const tensor::Tensor& condition);
     tensor::Tensor velocity(
-        tensor::Context& context,
         const tensor::Tensor& state,
         const tensor::Tensor& prompt,
         const tensor::Tensor& condition,

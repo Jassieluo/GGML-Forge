@@ -73,7 +73,6 @@ struct VoxCPMLocEnc : public nn::Module {
 
     // Input: [T, patch_size, feat_dim]. Returns [T, hidden_dim] (CLS output at index 0).
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& audio_feats,
         const tensor::Tensor& pos_enc,
         const tensor::Tensor& freq_factors);
@@ -85,9 +84,9 @@ struct TimestepEmbedding : public nn::Module {
 
     NN_MODULE(linear_1, linear_2)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& sample) {
-        const tensor::Tensor h = linear_1.forward(context, sample).silu();
-        return linear_2.forward(context, h);
+    tensor::Tensor forward(const tensor::Tensor& sample) {
+        const tensor::Tensor h = linear_1.forward(sample).silu();
+        return linear_2.forward(h);
     }
 };
 
@@ -112,7 +111,6 @@ struct VoxCPMLocDiTV2 : public nn::Module {
     // t_sin: [hidden_dim], dt_sin: [hidden_dim]
     // pos_seq: [2 + 1 + 2*patch_size] I32
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x_in,
         const tensor::Tensor& mu_in,
         const tensor::Tensor& cond_in,
@@ -129,11 +127,12 @@ struct ScalarQuantizationLayer : public nn::Module {
 
     NN_MODULE(in_proj, out_proj)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& hidden) {
-        tensor::Tensor h = in_proj.forward(context, hidden).tanh() * scale;
+    tensor::Tensor forward(const tensor::Tensor& hidden) {
+        tensor::Context& context = tensor::require_context(hidden);
+        tensor::Tensor h = in_proj.forward(hidden).tanh() * scale;
         ggml_tensor* rounded = ggml_round(context.native_handle(), h.as_ggml_1d());
         h = tensor::Tensor::from_ggml(context, rounded, h.shape()) * (1.0f / scale);
-        return out_proj.forward(context, h);
+        return out_proj.forward(h);
     }
 };
 

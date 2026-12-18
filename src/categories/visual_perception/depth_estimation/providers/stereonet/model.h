@@ -11,7 +11,7 @@ namespace visual_perception::depth::stereonet {
 class ResidualBlock final : public nn::Module {
 public:
     explicit ResidualBlock(int dilation = 1);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(first, second)
 
@@ -23,7 +23,7 @@ private:
 class FeatureExtractor final : public nn::Module {
 public:
     FeatureExtractor();
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(downsample, residual, output)
 
@@ -37,7 +37,6 @@ class CostVolume final : public nn::Module {
 public:
     CostVolume();
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& reference,
         const tensor::Tensor& target);
 
@@ -52,7 +51,6 @@ class Refiner final : public nn::Module {
 public:
     Refiner();
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& reference,
         const tensor::Tensor& disparity,
         int width,
@@ -70,7 +68,6 @@ class Model final : public nn::Module {
 public:
     Model();
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& left,
         const tensor::Tensor& right);
 

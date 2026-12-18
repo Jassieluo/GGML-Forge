@@ -105,40 +105,44 @@ ggml_tensor* resize3d(ggml_context* context, ggml_tensor* input,
 
 } // namespace detail
 
-tensor::Tensor interpolate_nearest_2x(tensor::Context& ctx, const tensor::Tensor& input) {
+tensor::Tensor interpolate_nearest_2x(const tensor::Tensor& input) {
     if (!input.defined() || input.ndim() != 2) {
         throw std::invalid_argument("nn::F::interpolate_nearest_2x: expected [L, C]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     ggml_tensor* out = detail::interpolate_nearest_2x(ctx.native_handle(), input.as_ggml_2d());
     return tensor::Tensor::from_ggml(ctx, out, {input.size(0) * 2, input.size(1)});
 }
 
 tensor::Tensor interpolate_nearest(
-    tensor::Context& ctx, const tensor::Tensor& input, int64_t target_length, double scale_factor) {
+    const tensor::Tensor& input, int64_t target_length, double scale_factor) {
     if (!input.defined() || input.ndim() != 2) {
         throw std::invalid_argument("nn::F::interpolate_nearest: expected [L, C]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     ggml_tensor* out = detail::interpolate_nearest(ctx, input.as_ggml_2d(), target_length, scale_factor);
     if (!out) throw std::runtime_error("nn::F::interpolate_nearest returned nullptr");
     return tensor::Tensor::from_ggml(ctx, out, {target_length, input.size(1)});
 }
 
 tensor::Tensor interpolate_linear(
-    tensor::Context& ctx, const tensor::Tensor& input, int64_t target_length) {
+    const tensor::Tensor& input, int64_t target_length) {
     if (!input.defined() || input.ndim() != 2) {
         throw std::invalid_argument("nn::F::interpolate_linear: expected [L, C]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     ggml_tensor* out = detail::interpolate_linear(ctx, input.as_ggml_2d(), target_length);
     if (!out) throw std::runtime_error("nn::F::interpolate_linear returned nullptr");
     return tensor::Tensor::from_ggml(ctx, out, {target_length, input.size(1)});
 }
 
 tensor::Tensor resize1d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_resize_nd_config& config) {
     if (!input.defined() || (input.ndim() != 2 && input.ndim() != 3)) {
         throw std::invalid_argument("nn::F::resize1d: expected [C, L] or [B, C, L]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     ggml_tensor* raw = (input.ndim() == 3) ? input.as_ggml_3d() : input.as_ggml_2d();
     ggml_tensor* out = detail::resize1d(ctx.native_handle(), raw, config, ctx.backend());
     if (!out) throw std::runtime_error("nn::F::resize1d returned nullptr");
@@ -148,11 +152,12 @@ tensor::Tensor resize1d(
 }
 
 tensor::Tensor resize2d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_resize_nd_config& config) {
     if (!input.defined() || (input.ndim() != 3 && input.ndim() != 4)) {
         throw std::invalid_argument("nn::F::resize2d: expected [C, H, W] or [B, C, H, W]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     ggml_tensor* raw = (input.ndim() == 4) ? input.as_ggml_4d() : input.as_ggml_3d();
     ggml_tensor* out = detail::resize2d(ctx.native_handle(), raw, config, ctx.backend());
     if (!out) throw std::runtime_error("nn::F::resize2d returned nullptr");
@@ -163,11 +168,12 @@ tensor::Tensor resize2d(
 }
 
 tensor::Tensor resize3d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_resize_nd_config& config) {
     if (!input.defined() || (input.ndim() != 4 && input.ndim() != 5)) {
         throw std::invalid_argument("nn::F::resize3d: expected [C, D, H, W] or [B, C, D, H, W]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     const bool has_batch = (input.ndim() == 5);
     const int64_t B = has_batch ? input.size(0) : 1;
     const int64_t C = input.size(has_batch ? 1 : 0);

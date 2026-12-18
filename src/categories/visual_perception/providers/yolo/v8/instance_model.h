@@ -53,7 +53,7 @@ struct Config {
 class Conv final : public nn::Module {
 public:
     Conv(int input_channels, int output_channels, int kernel, int stride = 1);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(conv)
 
@@ -64,7 +64,7 @@ private:
 class Bottleneck final : public nn::Module {
 public:
     Bottleneck(int channels, bool shortcut);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(cv1, cv2)
 
@@ -78,7 +78,7 @@ class C2f final : public nn::Module {
 public:
     C2f(int input_channels, int output_channels, int hidden_channels,
         int repeats, bool shortcut);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(cv1, cv2, m)
 
@@ -92,7 +92,7 @@ private:
 class Sppf final : public nn::Module {
 public:
     Sppf(int input_channels, int output_channels);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(cv1, cv2)
 
@@ -104,7 +104,7 @@ private:
 class HeadBranch final : public nn::Module {
 public:
     HeadBranch(int input_channels, int hidden_channels, int output_channels);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     template <typename Self, typename Fn>
     void _nn_visit_fields(this Self& self, Fn&& fn) {
@@ -122,7 +122,7 @@ private:
 class Proto final : public nn::Module {
 public:
     explicit Proto(const Config& config);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
     NN_MODULE(cv1, upsample, cv2, cv3)
 
@@ -137,9 +137,9 @@ class Detect final : public nn::Module {
 public:
     explicit Detect(const Config& config);
     tensor::Tensor forward_scale(
-        tensor::Context& context, const tensor::Tensor& input, size_t scale);
+        const tensor::Tensor& input, size_t scale);
     tensor::Tensor forward_prototypes(
-        tensor::Context& context, const tensor::Tensor& input);
+        const tensor::Tensor& input);
     int output_channels() const { return reg_max_ * 4 + class_count_; }
     int prediction_channels() const { return output_channels() + extra_count_; }
     bool has_masks() const { return proto.has_value(); }
@@ -159,8 +159,8 @@ private:
 class Graph final : public nn::Module {
 public:
     explicit Graph(const Config& config);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
-    Outputs forward_outputs(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
+    Outputs forward_outputs(const tensor::Tensor& input);
 
     template <typename Self, typename Fn>
     void _nn_visit_fields(this Self& self, Fn&& fn) {
@@ -206,8 +206,8 @@ private:
 class Model final : public nn::Module {
 public:
     explicit Model(Config config);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
-    Outputs forward_outputs(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
+    Outputs forward_outputs(const tensor::Tensor& input);
     const Config& config() const { return config_; }
 
     NN_MODULE(model)

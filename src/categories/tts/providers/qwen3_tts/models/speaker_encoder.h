@@ -31,7 +31,7 @@ struct TimeDelayNetBlock : public nn::Module {
         conv.groups = 1;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct Res2NetBlock : public nn::Module {
@@ -41,7 +41,7 @@ struct Res2NetBlock : public nn::Module {
     NN_MODULE(blocks)
 
     explicit Res2NetBlock(int scale_val = 8, int kernel_size = 3, int dilation = 1);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct SqueezeExcitationBlock : public nn::Module {
@@ -50,7 +50,7 @@ struct SqueezeExcitationBlock : public nn::Module {
 
     NN_MODULE(conv1, conv2)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct SqueezeExcitationRes2NetBlock : public nn::Module {
@@ -64,7 +64,7 @@ struct SqueezeExcitationRes2NetBlock : public nn::Module {
     SqueezeExcitationRes2NetBlock() = default;
     SqueezeExcitationRes2NetBlock(int scale, int kernel_size, int dilation);
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct AttentiveStatisticsPooling : public nn::Module {
@@ -73,7 +73,7 @@ struct AttentiveStatisticsPooling : public nn::Module {
 
     NN_MODULE(tdnn, conv)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct SpeakerEncoderBlocks : public nn::Module {
@@ -106,7 +106,7 @@ public:
     explicit Qwen3TTSSpeakerEncoder(int output_dim) : enc_dim(output_dim) {}
 
     // Input mel: [128, T] in PyTorch [C, L] shape. Returns [enc_dim] tensor.
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& mel);
+    tensor::Tensor forward(const tensor::Tensor& mel);
 
     // High-level convenience: takes 24kHz mono PCM, computes mel & runs forward.
     bool extract_embedding(

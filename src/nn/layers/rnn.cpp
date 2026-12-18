@@ -32,18 +32,19 @@ std::string tensor_desc(const ggml_tensor* t) {
 } // namespace
 
 tensor::Tensor GRUCell::forward(
-    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& hidden) {
+    const tensor::Tensor& input, const tensor::Tensor& hidden) {
     if (!input.defined() || !hidden.defined()) {
         throw std::invalid_argument("nn::GRUCell::forward: input and hidden must not be empty");
     }
+    tensor::Context& context = tensor::require_same_context(input, hidden);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const bool unbatched = (hidden.ndim() == 1);
     tensor::Tensor x = (input.ndim() == 1) ? input.unsqueeze(0) : input;
     tensor::Tensor h = unbatched ? hidden.unsqueeze(0) : hidden;
     const int64_t hidden_size = h.size(-1);
 
-    tensor::Tensor rzn_ih = ih.forward(context, x);
-    tensor::Tensor rzn_hh = hh.forward(context, h);
+    tensor::Tensor rzn_ih = ih.forward(x);
+    tensor::Tensor rzn_hh = hh.forward(h);
     if (rzn_ih.size(-1) != 3 * hidden_size || rzn_hh.size(-1) != 3 * hidden_size) {
         throw std::invalid_argument("nn::GRUCell::forward: gate projection size mismatch");
     }
@@ -63,10 +64,11 @@ tensor::Tensor GRUCell::forward(
 }
 
 tensor::Tensor LSTM::forward(
-    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& h0, const tensor::Tensor& c0) {
+    const tensor::Tensor& input, const tensor::Tensor& h0, const tensor::Tensor& c0) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::LSTM::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_same_context(input, h0, c0);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
     ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());
@@ -89,10 +91,11 @@ tensor::Tensor LSTM::forward(
     return result;
 }
 
-tensor::Tensor BiLSTM::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor BiLSTM::forward(const tensor::Tensor& input) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::BiLSTM::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
     ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());
@@ -121,10 +124,11 @@ tensor::Tensor BiLSTM::forward(tensor::Context& context, const tensor::Tensor& i
 }
 
 tensor::Tensor GRU::forward(
-    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& h0) {
+    const tensor::Tensor& input, const tensor::Tensor& h0) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::GRU::forward: input tensor is empty");
     }
+    tensor::Context& context = tensor::require_same_context(input, h0);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
     ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());

@@ -16,30 +16,29 @@
 namespace indextts {
 
 tensor::Tensor W2VBertConvModule::forward(
-    tensor::Context& context,
     const tensor::Tensor& x
 ) {
-    tensor::Tensor h = ln.forward(context, x);                 // [T, 1024]
-    const tensor::Tensor h_cl = pw1.forward(context, h.transpose(0, 1).contiguous()); // [2048, T]
+    tensor::Tensor h = ln.forward(x);                          // [T, 1024]
+    const tensor::Tensor h_cl = pw1.forward(h.transpose(0, 1).contiguous()); // [2048, T]
     const tensor::Tensor h_td = h_cl.transpose(0, 1).contiguous(); // [T, 2048]
     const tensor::Tensor a = h_td.slice(1, 0, hidden_size).contiguous();
     const tensor::Tensor b = h_td.slice(1, hidden_size, hidden_size * 2).contiguous();
     const tensor::Tensor glu = a * b.sigmoid();                // [T, 1024]
 
-    tensor::Tensor dw_td = dw.forward(context, glu.transpose(0, 1).contiguous())
+    tensor::Tensor dw_td = dw.forward(glu.transpose(0, 1).contiguous())
                              .transpose(0, 1)
                              .contiguous();                    // [T, 1024]
-    dw_td = dw_ln.forward(context, dw_td).silu();
-    return pw2.forward(context, dw_td.transpose(0, 1).contiguous())
+    dw_td = dw_ln.forward(dw_td).silu();
+    return pw2.forward(dw_td.transpose(0, 1).contiguous())
               .transpose(0, 1)
               .contiguous();                                   // [T, 1024]
 }
 
 tensor::Tensor W2VBertAttention::forward(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& rel_flat_idx
 ) {
+    tensor::Context& context = tensor::require_same_context(x, rel_flat_idx);
     ggml_context* ctx = context.native_handle();
     const int64_t T = x.size(0);
     const int H = cfg.num_heads;
@@ -47,9 +46,9 @@ tensor::Tensor W2VBertAttention::forward(
     const int R = cfg.left_max_pos + cfg.right_max_pos + 1; // 73
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
 
-    const tensor::Tensor Q_t = q.forward(context, x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
-    const tensor::Tensor K_t = k.forward(context, x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
-    const tensor::Tensor V_t_in = v.forward(context, x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor Q_t = q.forward(x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor K_t = k.forward(x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor V_t_in = v.forward(x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
 
     ggml_tensor* Q = Q_t.as_ggml_3d();
     ggml_tensor* K = K_t.as_ggml_3d();
@@ -74,26 +73,25 @@ tensor::Tensor W2VBertAttention::forward(
                                         .permute({1, 0, 2})
                                         .contiguous()
                                         .reshape({T, static_cast<int64_t>(H) * D});
-    return out.forward(context, attn_out);
+    return out.forward(attn_out);
 }
 
 tensor::Tensor W2VBertLayer::forward(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     const tensor::Tensor& rel_flat_idx
 ) {
     // 1. FFN1 (0.5x residual)
-    const tensor::Tensor f1 = ffn1.forward(context, ffn1_ln.forward(context, x_in));
+    const tensor::Tensor f1 = ffn1.forward(ffn1_ln.forward(x_in));
     tensor::Tensor x = x_in + f1 * 0.5f;
     // 2. Self-Attention
-    const tensor::Tensor att = attn.forward(context, attn_ln.forward(context, x), rel_flat_idx);
+    const tensor::Tensor att = attn.forward(attn_ln.forward(x), rel_flat_idx);
     x = x + att;
     // 3. Causal Conformer ConvModule
-    x = x + conv.forward(context, x);
+    x = x + conv.forward(x);
     // 4. FFN2 (0.5x residual) + Final LayerNorm
-    const tensor::Tensor f2 = ffn2.forward(context, ffn2_ln.forward(context, x));
+    const tensor::Tensor f2 = ffn2.forward(ffn2_ln.forward(x));
     x = x + f2 * 0.5f;
-    return final_ln.forward(context, x);
+    return final_ln.forward(x);
 }
 
 IndexW2VBertModel::IndexW2VBertModel(const W2VBertConfig& cfg)
@@ -161,10 +159,10 @@ std::vector<float> IndexW2VBertModel::encode(
         std::span<const int32_t>(flat_idx));
 
     IndexW2VBertModel* self = const_cast<IndexW2VBertModel*>(this);
-    tensor::Tensor h = self->fp_proj.forward(context, self->fp_ln.forward(context, feat));
+    tensor::Tensor h = self->fp_proj.forward(self->fp_ln.forward(feat));
 
     for (int i = 0; i < cfg_.num_layers; ++i) {
-        h = self->layers[static_cast<size_t>(i)].forward(context, h, rel_idx);
+        h = self->layers[static_cast<size_t>(i)].forward(h, rel_idx);
     }
 
     // Normalize with precomputed (hidden - mean) / std

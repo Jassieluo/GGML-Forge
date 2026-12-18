@@ -124,21 +124,21 @@ void VoxCPMLocEnc::configure(const VoxCPM2LMConfig& cfg) {
 }
 
 tensor::Tensor VoxCPMLocEnc::forward(
-    tensor::Context& context,
     const tensor::Tensor& audio_feats,
     const tensor::Tensor& pos_enc,
     const tensor::Tensor& freq_factors
 ) {
+    tensor::Context& context = tensor::require_same_context(audio_feats, pos_enc, freq_factors);
     ggml_context* ctx = context.native_handle();
     const int64_t T = audio_feats.size(0);
-    const tensor::Tensor x = in_proj.forward(context, audio_feats); // [T, P, enc_hidden]
+    const tensor::Tensor x = in_proj.forward(audio_feats);         // [T, P, enc_hidden]
     ggml_tensor* sp = ggml_reshape_3d(ctx, special_token.tensor(), hidden_dim, 1, 1);
     ggml_tensor* sp_rep_raw = ggml_repeat_4d(ctx, sp, hidden_dim, 1, T, 1);
     const tensor::Tensor sp_rep = tensor::Tensor::from_ggml(context, sp_rep_raw, {T, 1, hidden_dim});
     const tensor::Tensor seq = tensor::Tensor::cat({sp_rep, x}, 1);  // [T, P + 1, enc_hidden]
 
     const tensor::Tensor out = encoder.forward_full(
-        context, seq, pos_enc, freq_factors, {}, nullptr);
+        seq, pos_enc, freq_factors, {}, nullptr);
     return out.slice(1, 0, 1).contiguous().reshape({T, hidden_dim});
 }
 
@@ -163,7 +163,6 @@ void VoxCPMLocDiTV2::configure(const VoxCPM2LMConfig& cfg) {
 }
 
 tensor::Tensor VoxCPMLocDiTV2::forward(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     const tensor::Tensor& mu_in,
     const tensor::Tensor& cond_in,
@@ -172,25 +171,27 @@ tensor::Tensor VoxCPMLocDiTV2::forward(
     const tensor::Tensor& pos_seq,
     const tensor::Tensor& freq_factors
 ) {
+    tensor::Context& context = tensor::require_same_context(
+        x_in, mu_in, cond_in, t_sin, dt_sin, pos_seq, freq_factors);
     ggml_context* ctx = context.native_handle();
     const int64_t B = x_in.size(0);
     const int64_t mu_len = mu_in.size(1);
     const int64_t prefix = cond_in.size(1);
 
-    const tensor::Tensor x_h = in_proj.forward(context, x_in);       // [B, P, H]
-    const tensor::Tensor c_h = cond_proj.forward(context, cond_in);  // [B, prefix, H]
-    const tensor::Tensor t_h = time_mlp.forward(context, t_sin) + delta_time_mlp.forward(context, dt_sin); // [H]
+    const tensor::Tensor x_h = in_proj.forward(x_in);                // [B, P, H]
+    const tensor::Tensor c_h = cond_proj.forward(cond_in);           // [B, prefix, H]
+    const tensor::Tensor t_h = time_mlp.forward(t_sin) + delta_time_mlp.forward(dt_sin); // [H]
     ggml_tensor* t_tok_raw = ggml_repeat_4d(
         ctx, ggml_reshape_3d(ctx, t_h.as_ggml_1d(), hidden_dim, 1, 1), hidden_dim, 1, B, 1);
     const tensor::Tensor t_tok = tensor::Tensor::from_ggml(context, t_tok_raw, {B, 1, hidden_dim});
 
     const tensor::Tensor seq = tensor::Tensor::cat({mu_in, t_tok, c_h, x_h}, 1);
     const tensor::Tensor hidden = decoder.forward_full(
-        context, seq, pos_seq, freq_factors, {}, nullptr);
+        seq, pos_seq, freq_factors, {}, nullptr);
 
     const int64_t x_start = mu_len + 1 + prefix;
     const tensor::Tensor h_out = hidden.slice(1, x_start, x_start + patch_size).contiguous();
-    return out_proj.forward(context, h_out);
+    return out_proj.forward(h_out);
 }
 
 struct VoxCPM2LMModel::DecodeScratch {
@@ -287,7 +288,7 @@ struct VoxCPM2LMModel::DecodeScratch {
             ctx, x_in_b2_raw, {2, patch_size, feat_dim});
 
         const tensor::Tensor dit_out = owner.feat_decoder.forward(
-            ctx, x_in_b2, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
+            x_in_b2, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
             pos_dit, freq_factors_dit);
         const tensor::Tensor dit_out_f32 = (dit_out.dtype() == GGML_TYPE_F32)
             ? dit_out
@@ -352,22 +353,22 @@ struct VoxCPM2LMModel::DecodeScratch {
         const tensor::Tensor len_view = ar_ctrl.slice(0, 1, 2);
 
         const tensor::Tensor enc_h = owner.feat_encoder.forward(
-            ctx, ar_pred_feat, pos_enc, freq_factors_enc);              // [1, enc_hidden]
-        const tensor::Tensor curr_emb = owner.enc_to_lm_proj.forward(ctx, enc_h); // [1, hidden]
+            ar_pred_feat, pos_enc, freq_factors_enc);                   // [1, enc_hidden]
+        const tensor::Tensor curr_emb = owner.enc_to_lm_proj.forward(enc_h); // [1, hidden]
 
         tensor::Tensor lm_h = owner.base_lm.forward_decode(
-            ctx, curr_emb, *base_kv, pos_view, len_view, freq_factors_lm);
-        lm_h = owner.fsq_layer.forward(ctx, lm_h);                        // [1, hidden]
+            curr_emb, *base_kv, pos_view, len_view, freq_factors_lm);
+        lm_h = owner.fsq_layer.forward(lm_h);                             // [1, hidden]
 
         const tensor::Tensor res_cat = tensor::Tensor::cat({lm_h, curr_emb}, 1); // [1, 2*hidden]
-        const tensor::Tensor res_in = owner.fusion_concat_proj.forward(ctx, res_cat); // [1, hidden]
+        const tensor::Tensor res_in = owner.fusion_concat_proj.forward(res_cat); // [1, hidden]
         const tensor::Tensor res_h = owner.residual_lm.forward_decode(
-            ctx, res_in, *residual_kv, pos_view, len_view, tensor::Tensor{});
+            res_in, *residual_kv, pos_view, len_view, tensor::Tensor{});
 
-        const tensor::Tensor dit_h1 = owner.lm_to_dit_proj.forward(ctx, lm_h);  // [1, dit_hidden]
-        const tensor::Tensor dit_h2 = owner.res_to_dit_proj.forward(ctx, res_h); // [1, dit_hidden]
+        const tensor::Tensor dit_h1 = owner.lm_to_dit_proj.forward(lm_h);  // [1, dit_hidden]
+        const tensor::Tensor dit_h2 = owner.res_to_dit_proj.forward(res_h); // [1, dit_hidden]
         const tensor::Tensor stop_logits = owner.stop_head.forward(
-            ctx, owner.stop_proj.forward(ctx, lm_h).silu());              // [1, 2]
+            owner.stop_proj.forward(lm_h).silu());                         // [1, 2]
 
         ar_out = tensor::Tensor::cat({dit_h1, dit_h2, stop_logits}, 1);   // [1, 2*dit_hidden + 2]
 
@@ -633,8 +634,8 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
         const tensor::Tensor a_mask_2d = tensor::Tensor::from_ggml(
             ctx, ggml_repeat_4d(gctx, a_mask_1d.as_ggml_2d(), H, T, 1, 1), {T, H});
 
-        const tensor::Tensor f_enc = feat_encoder.forward(ctx, a_feat_t, pos_enc_t, freq_enc_t); // [T, enc_hidden]
-        const tensor::Tensor f_emb = enc_to_lm_proj.forward(ctx, f_enc);                          // [T, H]
+        const tensor::Tensor f_enc = feat_encoder.forward(a_feat_t, pos_enc_t, freq_enc_t); // [T, enc_hidden]
+        const tensor::Tensor f_emb = enc_to_lm_proj.forward(f_enc);                         // [T, H]
         const tensor::Tensor f_masked = f_emb * a_mask_2d;
         const tensor::Tensor combined = t_emb_t + f_masked;                                       // [T, H]
 
@@ -647,22 +648,22 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
             "prefill.mask", {config.num_heads, T, T}, std::span<const float>(mask_vec));
 
         const tensor::Tensor enc_out = base_lm.forward_full(
-            ctx, combined, pos_t, freq_lm_t, mask_t, scratch_->base_kv.get());
-        const tensor::Tensor enc_fsq = fsq_layer.forward(ctx, enc_out);
+            combined, pos_t, freq_lm_t, mask_t, scratch_->base_kv.get());
+        const tensor::Tensor enc_fsq = fsq_layer.forward(enc_out);
         const tensor::Tensor enc_blended = enc_fsq * a_mask_2d + enc_out * t_mask_2d;
 
         const tensor::Tensor res_in = fusion_concat_proj.forward(
-            ctx, tensor::Tensor::cat({enc_blended, f_masked}, 1));
+            tensor::Tensor::cat({enc_blended, f_masked}, 1));
         const tensor::Tensor res_out = residual_lm.forward_full(
-            ctx, res_in, {}, {}, mask_t, scratch_->residual_kv.get());
+            res_in, {}, {}, mask_t, scratch_->residual_kv.get());
 
         const tensor::Tensor lm_h_last = enc_blended.slice(0, T - 1, T).contiguous();
         const tensor::Tensor res_h_last = res_out.slice(0, T - 1, T).contiguous();
 
-        const tensor::Tensor dit_h1 = lm_to_dit_proj.forward(ctx, lm_h_last);
-        const tensor::Tensor dit_h2 = res_to_dit_proj.forward(ctx, res_h_last);
+        const tensor::Tensor dit_h1 = lm_to_dit_proj.forward(lm_h_last);
+        const tensor::Tensor dit_h2 = res_to_dit_proj.forward(res_h_last);
         const tensor::Tensor stop_logits = stop_head.forward(
-            ctx, stop_proj.forward(ctx, lm_h_last).silu());
+            stop_proj.forward(lm_h_last).silu());
 
         const tensor::Tensor packed = tensor::Tensor::cat({dit_h1, dit_h2, stop_logits}, 1);
         runtime::Executor executor(b, workspace, policy);

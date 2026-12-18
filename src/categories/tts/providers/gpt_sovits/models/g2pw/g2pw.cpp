@@ -175,26 +175,27 @@ bool G2pWModel::load(const std::string& path, ggml_backend_t backend) {
 }
 
 std::pair<tensor::Tensor, tensor::Tensor> G2pWModel::forward_queries(
-    tensor::Context& context,
     const tensor::Tensor& input_ids,
     const tensor::Tensor& position_ids,
     const tensor::Tensor& token_type_ids,
     const tensor::Tensor& query_positions
 ) {
-    tensor::Tensor x = word_embeddings(context, input_ids)
-        + position_embeddings(context, position_ids)
-        + token_type_embeddings(context, token_type_ids);
+    tensor::Context& context = tensor::require_same_context(
+        input_ids, position_ids, token_type_ids, query_positions);
+    tensor::Tensor x = word_embeddings(input_ids)
+        + position_embeddings(position_ids)
+        + token_type_embeddings(token_type_ids);
     if (x.dtype() != GGML_TYPE_F32) {
         x = x.cast(GGML_TYPE_F32).contiguous();
     }
-    x = embeddings_ln(context, x);
-    tensor::Tensor seq_out = encoder(context, x);
+    x = embeddings_ln(x);
+    tensor::Tensor seq_out = encoder(x);
     ggml_tensor* h_raw = ggml_get_rows(
         context.native_handle(), seq_out.as_ggml_2d(), query_positions.as_ggml_1d());
     tensor::Tensor h = tensor::Tensor::from_ggml(
         context, h_raw, {query_positions.size(0), seq_out.size(1)});
-    tensor::Tensor pos_logits = pos_classifier(context, h);
-    tensor::Tensor phoneme_logits = classifier(context, h);
+    tensor::Tensor pos_logits = pos_classifier(h);
+    tensor::Tensor phoneme_logits = classifier(h);
     return {pos_logits, phoneme_logits};
 }
 
@@ -229,7 +230,7 @@ std::vector<std::string> G2pWRunner::predict(
         "g2pw.query_positions", {static_cast<int64_t>(n_queries)});
 
     auto [pos_logits_t, phoneme_logits_t] = model_.forward_queries(
-        execution_context, input_ids_t, position_ids_t, token_type_ids_t, query_pos_t);
+        input_ids_t, position_ids_t, token_type_ids_t, query_pos_t);
 
     const int n_pos = model_.num_pos;
     const int n_labels = static_cast<int>(model_.phoneme_labels.size());

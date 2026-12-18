@@ -15,7 +15,8 @@
 namespace gpt_sovits {
 namespace {
 
-tensor::Tensor hard_relu(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor hard_relu(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     ggml_tensor* clamped = ggml_clamp(context.native_handle(), input.as_ggml_nd(), 0.0f, 20.0f);
     return tensor::Tensor::from_ggml(context, clamped, input.shape());
 }
@@ -23,11 +24,11 @@ tensor::Tensor hard_relu(tensor::Context& context, const tensor::Tensor& input) 
 } // namespace
 
 tensor::Tensor SpeakerAFF::forward(
-    tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& residual
+    const tensor::Tensor& x, const tensor::Tensor& residual
 ) {
     tensor::Tensor joined = tensor::Tensor::cat({x, residual}, 1);
     tensor::Tensor attention =
-        second.forward(context, first.forward(context, joined).silu()).tanh() + 1.0f;
+        second.forward(first.forward(joined).silu()).tanh() + 1.0f;
     tensor::Tensor inverse = attention * (-1.0f) + 2.0f;
     return x * attention + residual * inverse;
 }
@@ -56,24 +57,24 @@ ERes2NetV2Block::ERes2NetV2Block(
     }
 }
 
-tensor::Tensor ERes2NetV2Block::forward(tensor::Context& context, const tensor::Tensor& input) {
-    tensor::Tensor residual = shortcut.has_value() ? shortcut->forward(context, input) : input;
-    tensor::Tensor expanded = hard_relu(context, first.forward(context, input));
+tensor::Tensor ERes2NetV2Block::forward(const tensor::Tensor& input) {
+    tensor::Tensor residual = shortcut.has_value() ? shortcut->forward(input) : input;
+    tensor::Tensor expanded = hard_relu(first.forward(input));
     tensor::Tensor previous;
     tensor::Tensor joined;
     for (int i = 0; i < scale_; ++i) {
         tensor::Tensor current = expanded.slice(1, i * width_, (i + 1) * width_).contiguous();
         if (i > 0) {
             current = use_aff_
-                ? fusions[static_cast<size_t>(i - 1)].forward(context, previous, current)
+                ? fusions[static_cast<size_t>(i - 1)].forward(previous, current)
                 : (previous + current);
         }
-        current = hard_relu(context, branches[static_cast<size_t>(i)].forward(context, current));
+        current = hard_relu(branches[static_cast<size_t>(i)].forward(current));
         previous = current;
         joined = joined.defined() ? tensor::Tensor::cat({joined, current}, 1) : current;
     }
-    tensor::Tensor projected = output.forward(context, joined);
-    return hard_relu(context, projected + residual);
+    tensor::Tensor projected = output.forward(joined);
+    return hard_relu(projected + residual);
 }
 
 ERes2NetV2Stage::ERes2NetV2Stage(
@@ -90,10 +91,10 @@ ERes2NetV2Stage::ERes2NetV2Stage(
     }
 }
 
-tensor::Tensor ERes2NetV2Stage::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor ERes2NetV2Stage::forward(const tensor::Tensor& input) {
     tensor::Tensor x = input;
     for (size_t i = 0; i < blocks.size(); ++i) {
-        x = blocks[i].forward(context, x);
+        x = blocks[i].forward(x);
     }
     return x;
 }
@@ -148,15 +149,16 @@ bool ERes2NetV2::load(const std::string& path, ggml_backend_t selected_backend) 
     return true;
 }
 
-tensor::Tensor ERes2NetV2::forward(tensor::Context& context, const tensor::Tensor& fbank) {
+tensor::Tensor ERes2NetV2::forward(const tensor::Tensor& fbank) {
+    tensor::Context& context = tensor::require_context(fbank);
     ggml_context* ctx = context.native_handle();
-    tensor::Tensor stem = input.forward(context, fbank).relu();
-    tensor::Tensor first_stage = stage1.forward(context, stem);
-    tensor::Tensor second_stage = stage2.forward(context, first_stage);
-    tensor::Tensor third_stage = stage3.forward(context, second_stage);
-    tensor::Tensor fourth_stage = stage4.forward(context, third_stage);
-    tensor::Tensor downsampled = stage3_downsample.forward(context, third_stage);
-    tensor::Tensor fused = output_fusion.forward(context, fourth_stage, downsampled);
+    tensor::Tensor stem = input.forward(fbank).relu();
+    tensor::Tensor first_stage = stage1.forward(stem);
+    tensor::Tensor second_stage = stage2.forward(first_stage);
+    tensor::Tensor third_stage = stage3.forward(second_stage);
+    tensor::Tensor fourth_stage = stage4.forward(third_stage);
+    tensor::Tensor downsampled = stage3_downsample.forward(third_stage);
+    tensor::Tensor fused = output_fusion.forward(fourth_stage, downsampled);
     ggml_tensor* temporal_mean = ggml_mean(ctx, fused.as_ggml_4d());
     const int64_t nelems = ggml_nelements(temporal_mean);
     return tensor::Tensor::from_ggml(
@@ -174,7 +176,7 @@ bool ERes2NetV2Runner::encode(
     tensor::Context context(backend_, policy);
     tensor::Tensor input_tensor = context.input<float>(
         "speaker_encoder.fbank", {1, 1, 80, frame_count});
-    tensor::Tensor output = model_.forward(context, input_tensor);
+    tensor::Tensor output = model_.forward(input_tensor);
     if (!output.defined() || output.numel() != 20480) return false;
     try {
         runtime::Executor executor(backend_, workspace_, policy);

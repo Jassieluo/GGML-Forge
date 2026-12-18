@@ -111,11 +111,10 @@ bool G2pEnModel::load(const std::string& path, ggml_backend_t backend) {
 }
 
 tensor::Tensor G2pEnModel::encode(
-    tensor::Context& context,
     const tensor::Tensor& input_ids,
     const tensor::Tensor& h0
 ) {
-    tensor::Tensor emb = enc_emb(context, input_ids);
+    tensor::Tensor emb = enc_emb(input_ids);
     if (emb.dtype() != GGML_TYPE_F32) {
         emb = emb.cast(GGML_TYPE_F32).contiguous();
     }
@@ -124,22 +123,21 @@ tensor::Tensor G2pEnModel::encode(
     tensor::Tensor h = h0;
     for (int64_t t = 0; t < seq_len; ++t) {
         tensor::Tensor x_t = emb.slice(0, t, t + 1).contiguous();
-        h = enc_gru(context, x_t, h);
+        h = enc_gru(x_t, h);
     }
     return h;
 }
 
 std::pair<tensor::Tensor, tensor::Tensor> G2pEnModel::decode_step(
-    tensor::Context& context,
     const tensor::Tensor& token_id,
     const tensor::Tensor& hidden
 ) {
-    tensor::Tensor x = dec_emb(context, token_id);
+    tensor::Tensor x = dec_emb(token_id);
     if (x.dtype() != GGML_TYPE_F32) {
         x = x.cast(GGML_TYPE_F32).contiguous();
     }
-    tensor::Tensor h_new = dec_gru(context, x, hidden);
-    tensor::Tensor logits = fc(context, h_new);
+    tensor::Tensor h_new = dec_gru(x, hidden);
+    tensor::Tensor logits = fc(h_new);
     return {h_new, logits};
 }
 
@@ -156,7 +154,7 @@ bool G2pEnRunner::ensure_decoder_graph() {
             const int hidden_dim = model_.hidden_dim;
             dec_token_id_ = dec_context.input<int32_t>("g2p_en.dec_token", {1});
             dec_h_in_ = dec_context.input<float>("g2p_en.dec_h_in", {1, hidden_dim});
-            auto [h_out, logits] = model_.decode_step(dec_context, dec_token_id_, dec_h_in_);
+            auto [h_out, logits] = model_.decode_step(dec_token_id_, dec_h_in_);
             dec_h_out_ = h_out;
             dec_logits_ = logits;
             runtime::Executor ex(backend_, nullptr);
@@ -190,7 +188,7 @@ std::vector<std::string> G2pEnRunner::predict(const std::string& word) {
         "g2p_en.enc_ids", {static_cast<int64_t>(input_ids.size())});
     tensor::Tensor h0_tensor = enc_context.input<float>(
         "g2p_en.enc_h0", {1, hidden_dim});
-    tensor::Tensor h_enc = model_.encode(enc_context, ids_tensor, h0_tensor);
+    tensor::Tensor h_enc = model_.encode(ids_tensor, h0_tensor);
 
     std::vector<float> h_buf(static_cast<size_t>(hidden_dim), 0.0f);
     try {

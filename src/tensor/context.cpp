@@ -103,9 +103,36 @@ void ContextStorage::reset() {
 
 Context::Context(ggml_backend_t backend, runtime::ComputePolicy policy)
     : storage_(std::make_shared<detail::ContextStorage>()) {
+    storage_->owner = this;
     storage_->backend = backend;
     storage_->compute_policy = policy;
     storage_->ensure_capacity(256);
+}
+
+Context::~Context() {
+    if (storage_ && storage_->owner == this) {
+        storage_->owner = nullptr;
+    }
+}
+
+Context::Context(Context&& other) noexcept
+    : storage_(std::move(other.storage_)) {
+    if (storage_) {
+        storage_->owner = this;
+    }
+}
+
+Context& Context::operator=(Context&& other) noexcept {
+    if (this != &other) {
+        if (storage_ && storage_->owner == this) {
+            storage_->owner = nullptr;
+        }
+        storage_ = std::move(other.storage_);
+        if (storage_) {
+            storage_->owner = this;
+        }
+    }
+    return *this;
 }
 
 detail::ContextStorage& Context::require_storage() const {
@@ -135,24 +162,24 @@ void Context::set_backend(ggml_backend_t backend) noexcept {
     }
 }
 
-Context::BackendGuard::BackendGuard(Context* context, ggml_backend_t target) noexcept
-    : context_(context) {
-    if (context_ != nullptr && target != nullptr) {
-        prev_ = context_->backend();
-        context_->set_backend(target);
+Context::BackendGuard::BackendGuard(Context* context, ggml_backend_t target) noexcept {
+    if (context != nullptr && target != nullptr) {
+        storage_ = context->storage();
+        prev_ = context->backend();
+        context->set_backend(target);
         active_ = true;
     }
 }
 
 Context::BackendGuard::BackendGuard(BackendGuard&& other) noexcept
-    : context_(std::exchange(other.context_, nullptr)),
+    : storage_(std::move(other.storage_)),
       prev_(std::exchange(other.prev_, nullptr)),
       active_(std::exchange(other.active_, false)) {}
 
 Context::BackendGuard& Context::BackendGuard::operator=(BackendGuard&& other) noexcept {
     if (this != &other) {
         restore();
-        context_ = std::exchange(other.context_, nullptr);
+        storage_ = std::move(other.storage_);
         prev_ = std::exchange(other.prev_, nullptr);
         active_ = std::exchange(other.active_, false);
     }
@@ -164,9 +191,13 @@ Context::BackendGuard::~BackendGuard() {
 }
 
 void Context::BackendGuard::restore() noexcept {
-    if (active_ && context_ != nullptr) {
-        context_->set_backend(prev_);
+    if (active_) {
+        std::shared_ptr<detail::ContextStorage> st = storage_.lock();
+        if (st != nullptr) {
+            st->backend = prev_;
+        }
     }
+    storage_.reset();
     active_ = false;
 }
 
@@ -321,6 +352,60 @@ std::pair<ggml_context*, ggml_cgraph*> Context::build_cgraph_exact(
         ggml_build_forward_expand(cgraph, out);
     }
     return {graph_ctx, cgraph};
+}
+
+Context& require_context(const Tensor& value) {
+    if (!value.defined()) {
+        throw std::invalid_argument("tensor::require_context: tensor is undefined");
+    }
+    Context* ctx = value.ctx();
+    if (ctx == nullptr) {
+        throw std::logic_error("tensor::require_context: tensor has no active tensor::Context");
+    }
+    return *ctx;
+}
+
+Tensor empty_like(const Tensor& like, Context* ctx, const std::string& name) {
+    if (!like.defined()) {
+        throw std::invalid_argument("tensor::empty_like: reference tensor is undefined");
+    }
+    Context& target = ctx != nullptr ? *ctx : require_context(like);
+    return target.empty(name, like.shape(), like.dtype());
+}
+
+Tensor zeros_like(const Tensor& like, Context* ctx, const std::string& name) {
+    if (!like.defined()) {
+        throw std::invalid_argument("tensor::zeros_like: reference tensor is undefined");
+    }
+    Context& target = ctx != nullptr ? *ctx : require_context(like);
+    Tensor result = target.empty(name, like.shape(), like.dtype());
+    target.record_zero_constant(result.raw());
+    return result;
+}
+
+Tensor ones_like(const Tensor& like, Context* ctx, const std::string& name) {
+    if (!like.defined()) {
+        throw std::invalid_argument("tensor::ones_like: reference tensor is undefined");
+    }
+    Context& target = ctx != nullptr ? *ctx : require_context(like);
+    switch (like.dtype()) {
+        case GGML_TYPE_F32:
+            return target.full<float>(name, like.shape(), 1.0f);
+        case GGML_TYPE_F16:
+            return target.full<ggml_fp16_t>(name, like.shape(), ggml_fp32_to_fp16(1.0f));
+        case GGML_TYPE_F64:
+            return target.full<double>(name, like.shape(), 1.0);
+        case GGML_TYPE_I8:
+            return target.full<int8_t>(name, like.shape(), int8_t{1});
+        case GGML_TYPE_I16:
+            return target.full<int16_t>(name, like.shape(), int16_t{1});
+        case GGML_TYPE_I32:
+            return target.full<int32_t>(name, like.shape(), int32_t{1});
+        case GGML_TYPE_I64:
+            return target.full<int64_t>(name, like.shape(), int64_t{1});
+        default:
+            throw std::invalid_argument("tensor::ones_like: unsupported tensor dtype");
+    }
 }
 
 } // namespace tensor

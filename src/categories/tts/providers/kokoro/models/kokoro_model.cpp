@@ -80,7 +80,8 @@ void read_param_f32(const nn::Parameter& p, std::vector<float>& out) {
     }
 }
 
-tensor::Tensor leaky_relu_t(tensor::Context& context, const tensor::Tensor& x, float slope) {
+tensor::Tensor leaky_relu_t(const tensor::Tensor& x, float slope) {
+    tensor::Context& context = tensor::require_context(x);
     ggml_tensor* out = ggml_leaky_relu(context.native_handle(), x.as_ggml_1d(), slope, false);
     if (!out) {
         throw std::runtime_error("kokoro leaky_relu returned nullptr");
@@ -104,8 +105,8 @@ void KokoroAlbert::configure(int layers, int hidden, int heads, float eps) {
     eproj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
-tensor::Tensor KokoroAlbert::forward(
-    tensor::Context& context, const tensor::Tensor& input_ids) {
+tensor::Tensor KokoroAlbert::forward(const tensor::Tensor& input_ids) {
+    tensor::Context& context = tensor::require_context(input_ids);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int64_t seq_len = input_ids.size(0);
 
@@ -115,27 +116,27 @@ tensor::Tensor KokoroAlbert::forward(
     std::vector<int32_t> type_vals(static_cast<size_t>(seq_len), 0);
     tensor::Tensor type_ids = context.constant<int32_t>("albert.tok_type", {seq_len}, type_vals);
 
-    tensor::Tensor h = we.forward(context, input_ids) +
-        pe.forward(context, pos_ids) +
-        te.forward(context, type_ids);
-    h = eproj.forward(context, eln.forward(context, h)); // [T, 768]
+    tensor::Tensor h = we.forward(input_ids) +
+        pe.forward(pos_ids) +
+        te.forward(type_ids);
+    h = eproj.forward(eln.forward(h)); // [T, 768]
 
     const int head_dim = hidden_size / num_heads; // 64
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const tensor::Tensor empty_mask;
 
     for (int l = 0; l < num_layers; ++l) {
-        tensor::Tensor Q = q.forward(context, h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
-        tensor::Tensor K = k.forward(context, h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
-        tensor::Tensor V = v.forward(context, h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
+        tensor::Tensor Q = q.forward(h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
+        tensor::Tensor K = k.forward(h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
+        tensor::Tensor V = v.forward(h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
 
-        tensor::Tensor att = nn::F::attention(context, Q, K, V, empty_mask, nullptr, scale, -1);
+        tensor::Tensor att = nn::F::attention(Q, K, V, empty_mask, nullptr, scale, -1);
         att = att.transpose(0, 1).contiguous().reshape({seq_len, hidden_size});
-        att = dense.forward(context, att);
-        h = att_ln.forward(context, att + h);
+        att = dense.forward(att);
+        h = att_ln.forward(att + h);
 
-        tensor::Tensor ff = ffn_out.forward(context, ffn.forward(context, h).gelu());
-        h = full_ln.forward(context, ff + h);
+        tensor::Tensor ff = ffn_out.forward(ffn.forward(h).gelu());
+        h = full_ln.forward(ff + h);
     }
     return h; // [T, 768]
 }
@@ -151,16 +152,16 @@ void KokoroTextEncoder::configure(int kernel_size) {
     n2.eps = 1e-5f;
 }
 
-tensor::Tensor KokoroTextEncoder::forward(
-    tensor::Context& context, const tensor::Tensor& input_ids) {
+tensor::Tensor KokoroTextEncoder::forward(const tensor::Tensor& input_ids) {
+    tensor::Context& context = tensor::require_context(input_ids);
     tensor::Context::BackendGuard guard = enter_backend(context);
     // emb.forward -> [T, 512]; switch to [C, T] = [512, T] for Conv1d
-    tensor::Tensor x = emb.forward(context, input_ids).transpose(0, 1).contiguous();
+    tensor::Tensor x = emb.forward(input_ids).transpose(0, 1).contiguous();
 
     auto run_block = [&](nn::Conv1d& conv, nn::LayerNorm& norm, const tensor::Tensor& in_cl) {
-        tensor::Tensor h = conv.forward(context, in_cl).transpose(0, 1).contiguous(); // [T, 512]
-        h = norm.forward(context, h);
-        h = leaky_relu_t(context, h, 0.2f);
+        tensor::Tensor h = conv.forward(in_cl).transpose(0, 1).contiguous(); // [T, 512]
+        h = norm.forward(h);
+        h = leaky_relu_t(h, 0.2f);
         return h.transpose(0, 1).contiguous(); // [512, T]
     };
 
@@ -169,13 +170,14 @@ tensor::Tensor KokoroTextEncoder::forward(
     x = run_block(c2, n2, x);
 
     // BiLSTM expects [T, 512]
-    return lstm.forward(context, x.transpose(0, 1).contiguous()); // [T, 512]
+    return lstm.forward(x.transpose(0, 1).contiguous()); // [T, 512]
 }
 
 tensor::Tensor KokoroAdaLayerNorm::forward(
-    tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style) {
+    const tensor::Tensor& x, const tensor::Tensor& style) {
+    tensor::Context& context = tensor::require_same_context(x, style);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = fc.forward(context, style.unsqueeze(0)); // [1, 2*C]
+    tensor::Tensor h = fc.forward(style.unsqueeze(0)); // [1, 2*C]
     std::vector<tensor::Tensor> parts = h.chunk(2, -1);
     tensor::Tensor scale = parts[0] + 1.0f;
     ggml_tensor* normed_raw = ggml_norm(context.native_handle(), x.as_ggml_2d(), eps);
@@ -187,7 +189,8 @@ tensor::Tensor KokoroAdaLayerNorm::forward(
 }
 
 tensor::Tensor KokoroDurationEncoder::forward(
-    tensor::Context& context, const tensor::Tensor& d_en, const tensor::Tensor& style) {
+    const tensor::Tensor& d_en, const tensor::Tensor& style) {
+    tensor::Context& context = tensor::require_same_context(d_en, style);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int64_t T = d_en.size(0);
     const int64_t S = style.size(0); // 128
@@ -196,16 +199,16 @@ tensor::Tensor KokoroDurationEncoder::forward(
     tensor::Tensor s_broad = tensor::Tensor::from_ggml(context, s_broad_raw, {T, S});
 
     tensor::Tensor x = tensor::Tensor::cat({d_en, s_broad}, 1); // [T, 640]
-    x = l0.forward(context, x);                                 // [T, 512]
-    x = n0.forward(context, x, style);                          // [T, 512]
+    x = l0.forward(x);                                          // [T, 512]
+    x = n0.forward(x, style);                                   // [T, 512]
     x = tensor::Tensor::cat({x, s_broad}, 1);                   // [T, 640]
 
-    x = l1.forward(context, x);
-    x = n1.forward(context, x, style);
+    x = l1.forward(x);
+    x = n1.forward(x, style);
     x = tensor::Tensor::cat({x, s_broad}, 1);
 
-    x = l2.forward(context, x);
-    x = n2.forward(context, x, style);
+    x = l2.forward(x);
+    x = n2.forward(x, style);
     return tensor::Tensor::cat({x, s_broad}, 1); // [T, 640]
 }
 
@@ -236,20 +239,21 @@ void KokoroAdainResBlk1d::configure(int in_c, int out_c, bool do_upsample) {
 }
 
 tensor::Tensor KokoroAdainResBlk1d::forward(
-    tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style) {
+    const tensor::Tensor& x, const tensor::Tensor& style) {
+    tensor::Context& context = tensor::require_same_context(x, style);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int64_t L = x.size(1);
 
     // Residual branch: x is [C, L]
-    tensor::Tensor r = norm1.forward(context, x, style);
-    r = leaky_relu_t(context, r, 0.2f);
+    tensor::Tensor r = norm1.forward(x, style);
+    r = leaky_relu_t(r, 0.2f);
     if (upsample && pool.has_value()) {
-        r = pool->forward(context, r); // [dim_in, 2*L]
+        r = pool->forward(r); // [dim_in, 2*L]
     }
-    r = conv1.forward(context, r);
-    r = norm2.forward(context, r, style);
-    r = leaky_relu_t(context, r, 0.2f);
-    r = conv2.forward(context, r);
+    r = conv1.forward(r);
+    r = norm2.forward(r, style);
+    r = leaky_relu_t(r, 0.2f);
+    r = conv2.forward(r);
 
     // Shortcut branch
     tensor::Tensor sc = x;
@@ -259,10 +263,10 @@ tensor::Tensor KokoroAdainResBlk1d::forward(
         rcfg.input_size[0] = static_cast<int32_t>(L);
         rcfg.output_size[0] = static_cast<int32_t>(2 * L);
         rcfg.mode = ggml_ops_ext::ops_resize_mode::nearest;
-        sc = nn::F::resize1d(context, sc, rcfg);
+        sc = nn::F::resize1d(sc, rcfg);
     }
     if (c1x1.has_value()) {
-        sc = c1x1->forward(context, sc);
+        sc = c1x1->forward(sc);
     }
 
     return (r + sc) * 0.7071067811865475f; // 1 / sqrt(2)
@@ -287,24 +291,24 @@ void KokoroProsodyPredictor::configure(int hidden_dim) {
 }
 
 void KokoroProsodyPredictor::forward_f0n(
-    tensor::Context& context,
     const tensor::Tensor& en,
     const tensor::Tensor& style,
     tensor::Tensor& out_f0,
     tensor::Tensor& out_n) {
+    tensor::Context& context = tensor::require_same_context(en, style);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor x = shared.forward(context, en);          // [F, 512]
+    tensor::Tensor x = shared.forward(en);                 // [F, 512]
     tensor::Tensor x_cl = x.transpose(0, 1).contiguous();    // [512, F]
 
-    tensor::Tensor f0 = f0_0.forward(context, x_cl, style);
-    f0 = f0_1.forward(context, f0, style);
-    f0 = f0_2.forward(context, f0, style);
-    out_f0 = f0_proj.forward(context, f0); // [1, 2*F]
+    tensor::Tensor f0 = f0_0.forward(x_cl, style);
+    f0 = f0_1.forward(f0, style);
+    f0 = f0_2.forward(f0, style);
+    out_f0 = f0_proj.forward(f0); // [1, 2*F]
 
-    tensor::Tensor n = n_0.forward(context, x_cl, style);
-    n = n_1.forward(context, n, style);
-    n = n_2.forward(context, n, style);
-    out_n = n_proj.forward(context, n); // [1, 2*F]
+    tensor::Tensor n = n_0.forward(x_cl, style);
+    n = n_1.forward(n, style);
+    n = n_2.forward(n, style);
+    out_n = n_proj.forward(n); // [1, 2*F]
 }
 
 void KokoroAdaINResBlock1::configure(int kernel_size, const int dilations[3], bool high_sens_conv) {
@@ -348,24 +352,25 @@ void KokoroAdaINResBlock1::configure(int kernel_size, const int dilations[3], bo
 }
 
 tensor::Tensor KokoroAdaINResBlock1::forward(
-    tensor::Context& context, const tensor::Tensor& x_in, const tensor::Tensor& style) {
+    const tensor::Tensor& x_in, const tensor::Tensor& style) {
+    tensor::Context& context = tensor::require_same_context(x_in, style);
     tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
     tensor::Tensor x = x_in;
     for (int i = 0; i < 3; ++i) {
         const size_t idx = static_cast<size_t>(i);
-        tensor::Tensor xt = n1[idx].forward(context, x, style);
+        tensor::Tensor xt = n1[idx].forward(x, style);
         ggml_tensor* alpha1 = a1[idx].tensor();
         ggml_tensor* s1 = ggml_ops_snake_beta(ctx, xt.as_ggml_2d(), alpha1, alpha1, b);
         if (!s1) throw std::runtime_error("KokoroAdaINResBlock1 snake_beta returned nullptr");
-        xt = c1[idx].forward(context, tensor::Tensor::from_ggml(context, s1, xt.shape()));
+        xt = c1[idx].forward(tensor::Tensor::from_ggml(context, s1, xt.shape()));
 
-        xt = n2[idx].forward(context, xt, style);
+        xt = n2[idx].forward(xt, style);
         ggml_tensor* alpha2 = a2[idx].tensor();
         ggml_tensor* s2 = ggml_ops_snake_beta(ctx, xt.as_ggml_2d(), alpha2, alpha2, b);
         if (!s2) throw std::runtime_error("KokoroAdaINResBlock1 snake_beta returned nullptr");
-        xt = c2[idx].forward(context, tensor::Tensor::from_ggml(context, s2, xt.shape()));
+        xt = c2[idx].forward(tensor::Tensor::from_ggml(context, s2, xt.shape()));
         x = xt + x;
     }
     return x;
@@ -418,19 +423,19 @@ void KokoroGenerator::configure(const KokoroConfig& cfg) {
 }
 
 tensor::Tensor KokoroGenerator::forward(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     const tensor::Tensor& har,
     const tensor::Tensor& style) {
+    tensor::Context& context = tensor::require_same_context(x_in, har, style);
     tensor::Context::BackendGuard guard = enter_backend(context);
     tensor::Tensor x = x_in;
     for (int i = 0; i < 2; ++i) {
         const size_t idx = static_cast<size_t>(i);
-        x = leaky_relu_t(context, x, 0.1f);
-        tensor::Tensor xs_src = nc[idx].forward(context, har);
-        xs_src = nr[idx].forward(context, xs_src, style);
+        x = leaky_relu_t(x, 0.1f);
+        tensor::Tensor xs_src = nc[idx].forward(har);
+        xs_src = nr[idx].forward(xs_src, style);
 
-        x = ups[idx].forward(context, x);
+        x = ups[idx].forward(x);
         if (i == 1) {
             // ReflectionPad1d((1, 0)) matches istftnet.py:312
             ggml_ops_ext::ops_pad_nd_config pcfg;
@@ -439,19 +444,19 @@ tensor::Tensor KokoroGenerator::forward(
             pcfg.padding_before[0] = 1;
             pcfg.padding_after[0] = 0;
             pcfg.mode = ggml_ops_ext::ops_pad_mode::reflect;
-            x = nn::F::pad1d(context, x, pcfg);
+            x = nn::F::pad1d(x, pcfg);
         }
         x = x + xs_src;
 
-        tensor::Tensor sum = rb[idx * 3].forward(context, x, style) +
-            rb[idx * 3 + 1].forward(context, x, style) +
-            rb[idx * 3 + 2].forward(context, x, style);
+        tensor::Tensor sum = rb[idx * 3].forward(x, style) +
+            rb[idx * 3 + 1].forward(x, style) +
+            rb[idx * 3 + 2].forward(x, style);
         x = sum * (1.0f / 3.0f);
     }
 
     // PyTorch Generator.forward uses F.leaky_relu(x) (default negative_slope = 0.01) before conv_post.
-    x = leaky_relu_t(context, x, 0.01f);
-    return cpost.forward(context, x); // [22, 120*F + 1]
+    x = leaky_relu_t(x, 0.01f);
+    return cpost.forward(x); // [22, 120*F + 1]
 }
 
 void KokoroDecoder::configure(const KokoroConfig& cfg) {
@@ -470,27 +475,27 @@ void KokoroDecoder::configure(const KokoroConfig& cfg) {
 }
 
 tensor::Tensor KokoroDecoder::forward_features(
-    tensor::Context& context,
     const tensor::Tensor& asr_cl,
     const tensor::Tensor& f0_2f,
     const tensor::Tensor& n_2f,
     const tensor::Tensor& style) {
+    tensor::Context& context = tensor::require_same_context(asr_cl, f0_2f, n_2f, style);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor F0 = f0c.forward(context, f0_2f); // [1, F]
-    tensor::Tensor N = nc.forward(context, n_2f);    // [1, F]
+    tensor::Tensor F0 = f0c.forward(f0_2f); // [1, F]
+    tensor::Tensor N = nc.forward(n_2f);    // [1, F]
 
     tensor::Tensor x = tensor::Tensor::cat({asr_cl, F0, N}, 0); // [514, F]
-    x = enc.forward(context, x, style); // [1024, F]
+    x = enc.forward(x, style); // [1024, F]
 
-    tensor::Tensor asr_res = asr.forward(context, asr_cl); // [64, F]
+    tensor::Tensor asr_res = asr.forward(asr_cl); // [64, F]
     auto cat_skip = [&](const tensor::Tensor& cur) -> tensor::Tensor {
         return tensor::Tensor::cat({cur, asr_res, F0, N}, 0); // [1090, F]
     };
 
-    x = d0.forward(context, cat_skip(x), style);
-    x = d1.forward(context, cat_skip(x), style);
-    x = d2.forward(context, cat_skip(x), style);
-    x = d3.forward(context, cat_skip(x), style); // upsample -> [512, 2*F]
+    x = d0.forward(cat_skip(x), style);
+    x = d1.forward(cat_skip(x), style);
+    x = d2.forward(cat_skip(x), style);
+    x = d3.forward(cat_skip(x), style); // upsample -> [512, 2*F]
     return x;
 }
 
@@ -854,12 +859,12 @@ std::vector<float> KokoroModel::synthesize_tokens(
             std::vector<float> s_pros_vec(ref_s_256.begin() + 128, ref_s_256.begin() + 256);
             tensor::Tensor s_pros_t = ctx.constant<float>("k.s_pros", {S_dim}, s_pros_vec);
 
-            tensor::Tensor bert_dur = bert.forward(ctx, ids_t);        // [T, 768]
-            tensor::Tensor d_en = bert_enc.forward(ctx, bert_dur);     // [T, 512]
-            tensor::Tensor d_t = pred.de.forward(ctx, d_en, s_pros_t); // [T, 640]
-            tensor::Tensor lstm_x = pred.lstm.forward(ctx, d_t);       // [T, 512]
-            tensor::Tensor dur_logits = pred.dproj.forward(ctx, lstm_x); // [T, 50]
-            tensor::Tensor t_en_t = te.forward(ctx, ids_t);            // [T, 512]
+            tensor::Tensor bert_dur = bert.forward(ids_t);        // [T, 768]
+            tensor::Tensor d_en = bert_enc.forward(bert_dur);     // [T, 512]
+            tensor::Tensor d_t = pred.de.forward(d_en, s_pros_t); // [T, 640]
+            tensor::Tensor lstm_x = pred.lstm.forward(d_t);       // [T, 512]
+            tensor::Tensor dur_logits = pred.dproj.forward(lstm_x); // [T, 50]
+            tensor::Tensor t_en_t = te.forward(ids_t);            // [T, 512]
 
             runtime::Executor ex(target, workspace, policy);
             runtime::Graph graph = ex.build(ctx, {t_en_t, d_t, dur_logits});
@@ -924,8 +929,8 @@ std::vector<float> KokoroModel::synthesize_tokens(
 
             tensor::Tensor f0_t;
             tensor::Tensor n_t;
-            pred.forward_f0n(ctx, en_t, s_pros_t, f0_t, n_t); // both [1, 2*F]
-            tensor::Tensor feat_t = dec.forward_features(ctx, asr_t, f0_t, n_t, s_dec_t); // [512, 2*F]
+            pred.forward_f0n(en_t, s_pros_t, f0_t, n_t); // both [1, 2*F]
+            tensor::Tensor feat_t = dec.forward_features(asr_t, f0_t, n_t, s_dec_t); // [512, 2*F]
 
             runtime::Executor ex(target, workspace, policy);
             runtime::Graph graph = ex.build(ctx, {feat_t, f0_t});
@@ -957,7 +962,7 @@ std::vector<float> KokoroModel::synthesize_tokens(
             std::vector<float> s_dec_vec(ref_s_256.begin(), ref_s_256.begin() + 128);
             tensor::Tensor s_dec_t = ctx.constant<float>("k.s_dec", {S_dim}, s_dec_vec);
 
-            tensor::Tensor out_t = dec.gen.forward(ctx, feat_t, har_t, s_dec_t); // [22, T_stft]
+            tensor::Tensor out_t = dec.gen.forward(feat_t, har_t, s_dec_t); // [22, T_stft]
             runtime::Executor ex(target, workspace, policy);
             runtime::Graph graph = ex.build(ctx, out_t);
             graph.run();

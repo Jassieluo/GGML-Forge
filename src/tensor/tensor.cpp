@@ -195,6 +195,17 @@ Tensor resolve_binary_shapes(const Tensor& a, const Tensor& b, int op_kind) {
 
 } // namespace
 
+Tensor::Tensor(Context* ctx, ggml_tensor* raw, Shape shape, bool contiguous)
+    : raw_(raw),
+      storage_(ctx != nullptr ? ctx->storage() : std::shared_ptr<detail::ContextStorage>{}),
+      shape_(std::move(shape)),
+      contiguous_(contiguous) {}
+
+Context* Tensor::ctx() const noexcept {
+    std::shared_ptr<detail::ContextStorage> st = storage_.lock();
+    return st != nullptr ? st->owner : nullptr;
+}
+
 Tensor Tensor::from_ggml(Context& ctx, ggml_tensor* raw) {
     if (raw == nullptr) {
         throw std::invalid_argument("tensor::Tensor::from_ggml: raw tensor cannot be null");
@@ -220,10 +231,11 @@ Tensor Tensor::create(Context& ctx, const std::string& name, const Shape& pt_sha
 }
 
 Context& Tensor::require_ctx(const char* op_name) const {
-    if (!defined() || ctx_ == nullptr) {
+    Context* c = ctx();
+    if (!defined() || c == nullptr) {
         throw std::invalid_argument(std::string(op_name) + ": undefined or context-less tensor");
     }
-    return *ctx_;
+    return *c;
 }
 
 int Tensor::normalize_dim(int dim, bool allow_end) const {
@@ -694,7 +706,7 @@ Tensor Tensor::matmul(const Tensor& other) const {
         b_prod *= b_out[i];
     }
 
-    Context& ctx = *ctx_;
+    Context& ctx = require_ctx("tensor::Tensor::matmul");
     ggml_context* gctx = ctx.native_handle();
     Tensor b_t = other.transpose(-2, -1);
 

@@ -135,7 +135,7 @@ public:
                 "classification.input",
                 {1, 3, static_cast<int64_t>(config_.input_height),
                  static_cast<int64_t>(config_.input_width)});
-            tensor::Tensor logits = network_->forward(context, input);
+            tensor::Tensor logits = network_->forward(input);
             if (!logits.defined() ||
                 logits.numel() != static_cast<int64_t>(config_.class_count)) {
                 return false;

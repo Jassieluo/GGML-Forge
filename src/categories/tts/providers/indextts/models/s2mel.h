@@ -43,7 +43,7 @@ struct S2MelLRBlock : public nn::Module {
         c.padding = 1;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_cl);
+    tensor::Tensor forward(const tensor::Tensor& x_cl);
 };
 
 struct LengthRegulator : public nn::Module {
@@ -61,7 +61,6 @@ struct LengthRegulator : public nn::Module {
 
     // Input: feat [T_in, 1024], returns cond [target_len, 512].
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& feat_td,
         int target_len);
 };
@@ -80,7 +79,6 @@ struct DiTAdaNorm : public nn::Module {
 
     // weight * RMSNorm(x, eps) + bias, where [weight, bias] = proj(emb).
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& emb);
 };
@@ -123,7 +121,6 @@ struct DiTBlock : public nn::Module {
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& t_emb,
         const tensor::Tensor& pos_t,
@@ -137,8 +134,8 @@ struct S2MelTimestep : public nn::Module {
 
     NN_MODULE(l0, l2)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& t_freq) {
-        return l2.forward(context, l0.forward(context, t_freq).silu());
+    tensor::Tensor forward(const tensor::Tensor& t_freq) {
+        return l2.forward(l0.forward(t_freq).silu());
     }
 };
 
@@ -173,7 +170,6 @@ struct S2MelWaveNet : public nn::Module {
 
     // x_bcl: [B, 512, T], g_bcl: [B, 512, 1] -> returns [B, 512, T]
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x_bcl,
         const tensor::Tensor& g_bcl);
 };

@@ -14,14 +14,14 @@
 namespace indextts {
 
 tensor::Tensor BigVGANAliasFreeAct::forward(
-    tensor::Context& context, const tensor::Tensor& x_cl
+    const tensor::Tensor& x_cl
 ) {
     // alias_free_activation1d expects F32/F16 matching tensors on CPU/CUDA; keep F32 for parity
     const tensor::Tensor x_f32 = (x_cl.dtype() == GGML_TYPE_F32)
         ? x_cl
         : x_cl.cast(GGML_TYPE_F32);
     return nn::functional::alias_free_activation1d(
-        context, x_f32,
+        x_f32,
         up_filter.tensor(), down_filter.tensor(),
         alpha.tensor(), beta.tensor());
 }
@@ -43,14 +43,14 @@ BigVGANResBlock::BigVGANResBlock(int k) : kernel(k) {
 }
 
 tensor::Tensor BigVGANResBlock::forward(
-    tensor::Context& context, const tensor::Tensor& x_cl
+    const tensor::Tensor& x_cl
 ) {
     tensor::Tensor cur = x_cl;
     for (int i = 0; i < 3; ++i) {
-        tensor::Tensor xt = act[static_cast<size_t>(2 * i)].forward(context, cur);
-        xt = c1[static_cast<size_t>(i)].forward(context, xt);
-        xt = act[static_cast<size_t>(2 * i + 1)].forward(context, xt);
-        xt = c2[static_cast<size_t>(i)].forward(context, xt);
+        tensor::Tensor xt = act[static_cast<size_t>(2 * i)].forward(cur);
+        xt = c1[static_cast<size_t>(i)].forward(xt);
+        xt = act[static_cast<size_t>(2 * i + 1)].forward(xt);
+        xt = c2[static_cast<size_t>(i)].forward(xt);
         cur = cur + xt;
     }
     return cur;
@@ -121,17 +121,17 @@ std::vector<float> IndexBigVGANModel::decode(
     tensor::Tensor x = context.constant<float>(
         "bg.mel", {80, n_frames}, std::span<const float>(mel_80, static_cast<size_t>(n_frames) * 80));
 
-    x = self->conv_pre.forward(context, x);
+    x = self->conv_pre.forward(x);
     for (size_t s = 0; s < self->ups.size(); ++s) {
-        x = self->ups[s].forward(context, x);
-        tensor::Tensor sum = self->resblocks[s * 3].forward(context, x);
-        sum = sum + self->resblocks[s * 3 + 1].forward(context, x);
-        sum = sum + self->resblocks[s * 3 + 2].forward(context, x);
+        x = self->ups[s].forward(x);
+        tensor::Tensor sum = self->resblocks[s * 3].forward(x);
+        sum = sum + self->resblocks[s * 3 + 1].forward(x);
+        sum = sum + self->resblocks[s * 3 + 2].forward(x);
         x = sum * (1.0f / 3.0f);
     }
 
-    x = self->post_act.forward(context, x);
-    x = self->conv_post.forward(context, x); // [1, T_out]
+    x = self->post_act.forward(x);
+    x = self->conv_post.forward(x); // [1, T_out]
     x = x.reshape({x.size(1)});
     ggml_tensor* clamped = ggml_clamp(context.native_handle(), x.as_ggml_1d(), -1.0f, 1.0f);
     const tensor::Tensor out = tensor::Tensor::from_ggml(context, clamped, x.shape());

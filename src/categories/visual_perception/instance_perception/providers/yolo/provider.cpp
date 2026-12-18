@@ -213,7 +213,7 @@ public:
                 "yolo.input",
                 {1, 3, static_cast<int64_t>(config_.input_height),
                  static_cast<int64_t>(config_.input_width)});
-            family_v8::Outputs outputs = network_->forward_outputs(context, input);
+            family_v8::Outputs outputs = network_->forward_outputs(input);
             if (!outputs.predictions.defined() ||
                 (request.task == INSTANCE_TASK_MASKS && !outputs.prototypes.defined())) {
                 return false;

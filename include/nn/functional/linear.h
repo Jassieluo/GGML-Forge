@@ -21,7 +21,6 @@ ggml_tensor* linear(
 } // namespace detail
 
 tensor::Tensor linear(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     const tensor::Tensor& bias = {});

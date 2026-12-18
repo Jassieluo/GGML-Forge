@@ -32,7 +32,6 @@ ggml_tensor* relative_position_values(
 } // namespace detail
 
 tensor::Tensor attention(
-    tensor::Context& ctx,
     const tensor::Tensor& q,
     const tensor::Tensor& k,
     const tensor::Tensor& v,
@@ -43,6 +42,7 @@ tensor::Tensor attention(
     if (!q.defined() || !k.defined() || !v.defined()) {
         throw std::invalid_argument("nn::F::attention: q, k, v must not be empty");
     }
+    tensor::Context& ctx = tensor::require_same_context(q, k, v, mask);
     ggml_tensor* out = detail::attention(
         ctx.native_handle(),
         q.as_ggml_nd(),

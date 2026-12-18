@@ -18,7 +18,8 @@ struct FoldedBN1d : public nn::Module {
 
     NN_MODULE(scale, shift)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_cl) {
+    tensor::Tensor forward(const tensor::Tensor& x_cl) {
+        tensor::Context& context = tensor::require_context(x_cl);
         ggml_context* ctx = context.native_handle();
         const int64_t C = scale.tensor()->ne[0];
         ggml_tensor* s = ggml_reshape_2d(ctx, scale.tensor(), 1, C);
@@ -61,10 +62,10 @@ struct CampResBlock : public nn::Module {
         }
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x) {
-        tensor::Tensor out = conv1.forward(context, x).relu();
-        out = conv2.forward(context, out);
-        const tensor::Tensor res = sc ? sc->forward(context, x) : x;
+    tensor::Tensor forward(const tensor::Tensor& x) {
+        tensor::Tensor out = conv1.forward(x).relu();
+        out = conv2.forward(out);
+        const tensor::Tensor res = sc ? sc->forward(x) : x;
         return (out + res).relu();
     }
 };
@@ -86,7 +87,7 @@ struct CampLayer : public nn::Module {
         l2.stride = 1; l2.padding = 0;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_cl);
+    tensor::Tensor forward(const tensor::Tensor& x_cl);
 };
 
 struct CampDenseLayer : public nn::Module {
@@ -104,7 +105,7 @@ struct CampDenseLayer : public nn::Module {
         l1.padding = 0;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_cl);
+    tensor::Tensor forward(const tensor::Tensor& x_cl);
 };
 
 struct CampDenseBlock : public nn::Module {
@@ -123,9 +124,9 @@ struct CampDenseBlock : public nn::Module {
         }
     }
 
-    tensor::Tensor forward(tensor::Context& context, tensor::Tensor x_cl) {
+    tensor::Tensor forward(tensor::Tensor x_cl) {
         for (size_t i = 0; i < layers.size(); ++i) {
-            const tensor::Tensor y = layers[i].forward(context, x_cl);
+            const tensor::Tensor y = layers[i].forward(x_cl);
             x_cl = tensor::Tensor::cat({x_cl, y}, 0);
         }
         return x_cl;
@@ -143,8 +144,8 @@ struct CampTransit : public nn::Module {
         conv.padding = 0;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_cl) {
-        return conv.forward(context, bn.forward(context, x_cl).relu());
+    tensor::Tensor forward(const tensor::Tensor& x_cl) {
+        return conv.forward(bn.forward(x_cl).relu());
     }
 };
 

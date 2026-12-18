@@ -18,7 +18,7 @@ public:
     NN_MODULE(weight, bias)
 
     TemporalGLU();
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 class ReferenceEncoder final : public nn::Module {
@@ -38,7 +38,7 @@ public:
         q_proj, k_proj, v_proj, attention_out, output)
 
     ReferenceEncoder();
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& mel);
+    tensor::Tensor forward(const tensor::Tensor& mel);
 };
 
 } // namespace gpt_sovits::vits

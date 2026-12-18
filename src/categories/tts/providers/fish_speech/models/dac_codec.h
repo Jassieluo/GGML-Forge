@@ -41,7 +41,7 @@ struct DACResidualUnit : public nn::Module {
     NN_MODULE(act1, conv1, act2, conv2)
 
     void configure(int dilation);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct DACWindowTransformer : public nn::Module {
@@ -59,7 +59,7 @@ struct DACWindowTransformer : public nn::Module {
         int n_layer, int model_dim, int heads, int hdim, int win_size,
         float rope_base = 10000.0f, float eps = 1e-5f);
     // Input & output in [C, L]
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_cl);
+    tensor::Tensor forward(const tensor::Tensor& input_cl);
 };
 
 struct DACEncoderBlock : public nn::Module {
@@ -73,7 +73,7 @@ struct DACEncoderBlock : public nn::Module {
     NN_MODULE(res1, res2, res3, act, downconv, tr)
 
     void configure(int stride, int in_dim, int n_t_layer);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct DACConvNeXtBlock : public nn::Module {
@@ -87,7 +87,7 @@ struct DACConvNeXtBlock : public nn::Module {
     NN_MODULE(dwconv, norm, pwconv1, pwconv2, gamma)
 
     void configure(int dim);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_cl);
+    tensor::Tensor forward(const tensor::Tensor& input_cl);
 };
 
 struct DACDownsampleStage : public nn::Module {
@@ -97,7 +97,7 @@ struct DACDownsampleStage : public nn::Module {
     NN_MODULE(conv, block)
 
     void configure(int dim, int factor);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_cl);
+    tensor::Tensor forward(const tensor::Tensor& input_cl);
 };
 
 struct DACUpsampleStage : public nn::Module {
@@ -107,7 +107,7 @@ struct DACUpsampleStage : public nn::Module {
     NN_MODULE(conv, block)
 
     void configure(int dim, int factor);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_cl);
+    tensor::Tensor forward(const tensor::Tensor& input_cl);
 };
 
 struct DACCodebook : public nn::Module {
@@ -156,7 +156,7 @@ struct DACDecoderBlock : public nn::Module {
     NN_MODULE(act, upconv, res1, res2, res3)
 
     void configure(int stride);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 struct DACEncoder : public nn::Module {
@@ -168,7 +168,7 @@ struct DACEncoder : public nn::Module {
     NN_MODULE(conv_in, blocks, act_out, conv_out)
 
     void configure(const DACConfig& cfg);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& audio_cl);
+    tensor::Tensor forward(const tensor::Tensor& audio_cl);
 };
 
 struct DACDecoder : public nn::Module {
@@ -180,7 +180,7 @@ struct DACDecoder : public nn::Module {
     NN_MODULE(conv_in, blocks, act_out, conv_out)
 
     void configure(const DACConfig& cfg);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& latents_cl);
+    tensor::Tensor forward(const tensor::Tensor& latents_cl);
 };
 
 class DACCodec : public nn::Module {

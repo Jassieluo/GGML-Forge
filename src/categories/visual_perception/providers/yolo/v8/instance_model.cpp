@@ -21,7 +21,8 @@ int convolution_outputs(const io::Source& source, const std::string& name) {
     return shape.size() == 4 && shape[3] > 0 ? static_cast<int>(shape[3]) : 0;
 }
 
-tensor::Tensor upscale_2x_nearest(tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor upscale_2x_nearest(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     ggml_tensor* up = ggml_upscale(
         context.native_handle(), x.as_ggml_4d(), 2, GGML_SCALE_MODE_NEAREST);
     if (!up) {
@@ -31,7 +32,8 @@ tensor::Tensor upscale_2x_nearest(tensor::Context& context, const tensor::Tensor
         context, up, {x.size(0), x.size(1), x.size(2) * 2, x.size(3) * 2});
 }
 
-tensor::Tensor max_pool_5x5_stride1_pad2(tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor max_pool_5x5_stride1_pad2(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     ggml_tensor* pooled = ggml_pool_2d(
         context.native_handle(), x.as_ggml_4d(), GGML_OP_POOL_MAX, 5, 5, 1, 1, 2, 2);
     if (!pooled) {
@@ -154,9 +156,10 @@ Config Config::from_source(const io::Source& source, int expected_classes,
 Conv::Conv(int, int, int kernel, int stride)
     : conv(stride, kernel / 2) {}
 
-tensor::Tensor Conv::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Conv::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    return conv.forward(context, input).silu();
+    return conv.forward(input).silu();
 }
 
 Bottleneck::Bottleneck(int channels, bool shortcut)
@@ -164,9 +167,10 @@ Bottleneck::Bottleneck(int channels, bool shortcut)
       cv1(channels, channels, 3),
       cv2(channels, channels, 3) {}
 
-tensor::Tensor Bottleneck::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Bottleneck::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor output = cv2.forward(context, cv1.forward(context, input));
+    tensor::Tensor output = cv2.forward(cv1.forward(input));
     return shortcut_ ? (input + output) : output;
 }
 
@@ -181,31 +185,33 @@ C2f::C2f(int input_channels, int output_channels, int hidden_channels,
     }
 }
 
-tensor::Tensor C2f::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor C2f::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
     (void)hidden_channels_;
-    std::vector<tensor::Tensor> parts = cv1.forward(context, input).chunk(2, 1);
+    std::vector<tensor::Tensor> parts = cv1.forward(input).chunk(2, 1);
     tensor::Tensor last = parts[1];
     parts.reserve(2 + m.size());
     for (Bottleneck& block : m) {
-        last = block.forward(context, last);
+        last = block.forward(last);
         parts.push_back(last);
     }
-    return cv2.forward(context, tensor::Tensor::cat(parts, 1));
+    return cv2.forward(tensor::Tensor::cat(parts, 1));
 }
 
 Sppf::Sppf(int input_channels, int output_channels)
     : cv1(input_channels, input_channels / 2, 1),
       cv2(input_channels * 2, output_channels, 1) {}
 
-tensor::Tensor Sppf::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Sppf::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor first = cv1.forward(context, input);
-    tensor::Tensor second = max_pool_5x5_stride1_pad2(context, first);
-    tensor::Tensor third = max_pool_5x5_stride1_pad2(context, second);
-    tensor::Tensor fourth = max_pool_5x5_stride1_pad2(context, third);
+    tensor::Tensor first = cv1.forward(input);
+    tensor::Tensor second = max_pool_5x5_stride1_pad2(first);
+    tensor::Tensor third = max_pool_5x5_stride1_pad2(second);
+    tensor::Tensor fourth = max_pool_5x5_stride1_pad2(third);
     tensor::Tensor joined = tensor::Tensor::cat({first, second, third, fourth}, 1);
-    return cv2.forward(context, joined);
+    return cv2.forward(joined);
 }
 
 HeadBranch::HeadBranch(int input_channels, int hidden_channels, int output_channels)
@@ -215,9 +221,10 @@ HeadBranch::HeadBranch(int input_channels, int hidden_channels, int output_chann
     (void)output_channels;
 }
 
-tensor::Tensor HeadBranch::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor HeadBranch::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    return output_.forward(context, second_.forward(context, first_.forward(context, input)));
+    return output_.forward(second_.forward(first_.forward(input)));
 }
 
 Proto::Proto(const Config& config)
@@ -228,12 +235,13 @@ Proto::Proto(const Config& config)
     upsample.stride[1] = 2;
 }
 
-tensor::Tensor Proto::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Proto::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor value = cv1.forward(context, input);
-    value = upsample.forward(context, value);
-    value = cv2.forward(context, value);
-    return cv3.forward(context, value);
+    tensor::Tensor value = cv1.forward(input);
+    value = upsample.forward(value);
+    value = cv2.forward(value);
+    return cv3.forward(value);
 }
 
 Detect::Detect(const Config& config)
@@ -276,21 +284,23 @@ Detect::Detect(const Config& config)
 }
 
 tensor::Tensor Detect::forward_scale(
-    tensor::Context& context, const tensor::Tensor& input, size_t scale) {
+    const tensor::Tensor& input, size_t scale) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor boxes = cv2[scale].forward(context, input);
-    tensor::Tensor classes = cv3[scale].forward(context, input);
+    tensor::Tensor boxes = cv2[scale].forward(input);
+    tensor::Tensor classes = cv3[scale].forward(input);
     if (cv4.has_value()) {
-        tensor::Tensor extra = (*cv4)[scale].forward(context, input);
+        tensor::Tensor extra = (*cv4)[scale].forward(input);
         return tensor::Tensor::cat({boxes, classes, extra}, 1);
     }
     return tensor::Tensor::cat({boxes, classes}, 1);
 }
 
 tensor::Tensor Detect::forward_prototypes(
-    tensor::Context& context, const tensor::Tensor& input) {
+    const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    return proto.has_value() ? proto->forward(context, input) : tensor::Tensor{};
+    return proto.has_value() ? proto->forward(input) : tensor::Tensor{};
 }
 
 Graph::Graph(const Config& config)
@@ -324,33 +334,34 @@ Graph::Graph(const Config& config)
                config.repeats[21], false),
       layer22_(config) {}
 
-tensor::Tensor Graph::forward(tensor::Context& context, const tensor::Tensor& input) {
-    return forward_outputs(context, input).predictions;
+tensor::Tensor Graph::forward(const tensor::Tensor& input) {
+    return forward_outputs(input).predictions;
 }
 
-Outputs Graph::forward_outputs(tensor::Context& context, const tensor::Tensor& input) {
+Outputs Graph::forward_outputs(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor x0 = layer0_.forward(context, input);
-    tensor::Tensor x1 = layer1_.forward(context, x0);
-    tensor::Tensor x2 = layer2_.forward(context, x1);
-    tensor::Tensor x3 = layer3_.forward(context, x2);
-    tensor::Tensor x4 = layer4_.forward(context, x3);
-    tensor::Tensor x5 = layer5_.forward(context, x4);
-    tensor::Tensor x6 = layer6_.forward(context, x5);
-    tensor::Tensor x7 = layer7_.forward(context, x6);
-    tensor::Tensor x8 = layer8_.forward(context, x7);
-    tensor::Tensor x9 = layer9_.forward(context, x8);
+    tensor::Tensor x0 = layer0_.forward(input);
+    tensor::Tensor x1 = layer1_.forward(x0);
+    tensor::Tensor x2 = layer2_.forward(x1);
+    tensor::Tensor x3 = layer3_.forward(x2);
+    tensor::Tensor x4 = layer4_.forward(x3);
+    tensor::Tensor x5 = layer5_.forward(x4);
+    tensor::Tensor x6 = layer6_.forward(x5);
+    tensor::Tensor x7 = layer7_.forward(x6);
+    tensor::Tensor x8 = layer8_.forward(x7);
+    tensor::Tensor x9 = layer9_.forward(x8);
     tensor::Tensor x12 = layer12_.forward(
-        context, tensor::Tensor::cat({upscale_2x_nearest(context, x9), x6}, 1));
+        tensor::Tensor::cat({upscale_2x_nearest(x9), x6}, 1));
     tensor::Tensor x15 = layer15_.forward(
-        context, tensor::Tensor::cat({upscale_2x_nearest(context, x12), x4}, 1));
-    tensor::Tensor x16 = layer16_.forward(context, x15);
-    tensor::Tensor x18 = layer18_.forward(context, tensor::Tensor::cat({x16, x12}, 1));
-    tensor::Tensor x19 = layer19_.forward(context, x18);
-    tensor::Tensor x21 = layer21_.forward(context, tensor::Tensor::cat({x19, x9}, 1));
+        tensor::Tensor::cat({upscale_2x_nearest(x12), x4}, 1));
+    tensor::Tensor x16 = layer16_.forward(x15);
+    tensor::Tensor x18 = layer18_.forward(tensor::Tensor::cat({x16, x12}, 1));
+    tensor::Tensor x19 = layer19_.forward(x18);
+    tensor::Tensor x21 = layer21_.forward(tensor::Tensor::cat({x19, x9}, 1));
 
     auto flatten = [&](const tensor::Tensor& feature, size_t scale) -> tensor::Tensor {
-        tensor::Tensor value = layer22_.forward_scale(context, feature, scale).contiguous();
+        tensor::Tensor value = layer22_.forward_scale(feature, scale).contiguous();
         return value.reshape({layer22_.prediction_channels(), value.size(2) * value.size(3)});
     };
     tensor::Tensor p3 = flatten(x15, 0);
@@ -358,19 +369,19 @@ Outputs Graph::forward_outputs(tensor::Context& context, const tensor::Tensor& i
     tensor::Tensor p5 = flatten(x21, 2);
     Outputs outputs;
     outputs.predictions = tensor::Tensor::cat({p3, p4, p5}, 1);
-    outputs.prototypes = layer22_.forward_prototypes(context, x15);
+    outputs.prototypes = layer22_.forward_prototypes(x15);
     return outputs;
 }
 
 Model::Model(Config config)
     : config_(std::move(config)), model(config_) {}
 
-tensor::Tensor Model::forward(tensor::Context& context, const tensor::Tensor& input) {
-    return model.forward(context, input);
+tensor::Tensor Model::forward(const tensor::Tensor& input) {
+    return model.forward(input);
 }
 
-Outputs Model::forward_outputs(tensor::Context& context, const tensor::Tensor& input) {
-    return model.forward_outputs(context, input);
+Outputs Model::forward_outputs(const tensor::Tensor& input) {
+    return model.forward_outputs(input);
 }
 
 } // namespace visual_perception::yolo::v8

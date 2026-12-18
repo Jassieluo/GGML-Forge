@@ -57,7 +57,6 @@ ggml_tensor* conv_transpose3d(
 } // namespace detail
 
 tensor::Tensor conv1d(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     const tensor::Tensor& bias = {},
@@ -67,7 +66,6 @@ tensor::Tensor conv1d(
     int groups = 1);
 
 tensor::Tensor conv_transpose1d(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     const tensor::Tensor& bias = {},
@@ -76,7 +74,6 @@ tensor::Tensor conv_transpose1d(
     int groups = 1);
 
 tensor::Tensor conv2d(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     const tensor::Tensor& bias = {},

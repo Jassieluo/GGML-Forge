@@ -25,8 +25,8 @@
 namespace gpt_sovits {
 namespace {
 
-tensor::Tensor conv1d_tc(nn::Conv1d& conv, tensor::Context& context, const tensor::Tensor& x_tc) {
-    return conv.forward(context, x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
+tensor::Tensor conv1d_tc(nn::Conv1d& conv, const tensor::Tensor& x_tc) {
+    return conv.forward(x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
 }
 
 } // namespace
@@ -334,11 +334,11 @@ bool VITSModel::load(const std::string& path, ggml_backend_t backend) {
 }
 
 VITSModel::EncodeResult VITSModel::encode_semantic_base(
-    tensor::Context& context,
     const tensor::Tensor& phone_ids,
     const tensor::Tensor& prompt_semantics,
     const tensor::Tensor& refer_audio
 ) {
+    tensor::Context& context = tensor::require_same_context(phone_ids, prompt_semantics, refer_audio);
     EncodeResult res;
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Starting encode_semantic_base..." << std::endl;
 
@@ -347,7 +347,7 @@ VITSModel::EncodeResult VITSModel::encode_semantic_base(
         std::cerr << "[VITS] Error: Missing quantizer codebook!" << std::endl;
         return res;
     }
-    tensor::Tensor decoded = quantizer.codebook.forward(context, prompt_semantics);
+    tensor::Tensor decoded = quantizer.codebook.forward(prompt_semantics);
     if (!decoded.defined()) {
         std::cerr << "[VITS] Error: VQ decode failed!" << std::endl;
         return res;
@@ -359,7 +359,7 @@ VITSModel::EncodeResult VITSModel::encode_semantic_base(
     // later artifacts carry 25 Hz semantics that must be expanded to 50 Hz.
     tensor::Tensor interp = decoded;
     if (profile.semantic_frame_stride == 2) {
-        interp = nn::F::interpolate_nearest_2x(context, decoded);
+        interp = nn::F::interpolate_nearest_2x(decoded);
     } else if (profile.semantic_frame_stride != 1) {
         std::cerr << "[VITS] Unsupported semantic frame stride: "
                   << profile.semantic_frame_stride << std::endl;
@@ -369,7 +369,7 @@ VITSModel::EncodeResult VITSModel::encode_semantic_base(
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 2 interpolation done." << std::endl;
 
     // Step 3: SSL Projection - 768 -> 192 channels via enc_p.ssl_proj
-    tensor::Tensor y = conv1d_tc(semantic.ssl_projection, context, interp);
+    tensor::Tensor y = conv1d_tc(semantic.ssl_projection, interp);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 3 SSL Projection done." << std::endl;
 
     // Step 4: Load speaker embedding (ge)
@@ -387,26 +387,26 @@ VITSModel::EncodeResult VITSModel::encode_semantic_base(
 
     tensor::Tensor ge_512 = ge;
     if (speaker.has_value() && speaker->output_projection.weight.is_bound() && ge.defined()) {
-        ge_512 = speaker->output_projection.forward(context, ge);
+        ge_512 = speaker->output_projection.forward(ge);
     }
     res.ge_512 = ge_512;
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 4 speaker embedding done." << std::endl;
 
     // Step 5: encoder_ssl (3 layers) on ssl features
-    tensor::Tensor y_enc = semantic.ssl_encoder.forward(context, y);
+    tensor::Tensor y_enc = semantic.ssl_encoder.forward(y);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 5 encoder_ssl done." << std::endl;
 
     // Step 6: encoder_text (6 layers) on phone embeddings
-    tensor::Tensor text_emb = semantic.text_embedding.forward(context, phone_ids);
-    tensor::Tensor text_enc = semantic.text_encoder.forward(context, text_emb);
+    tensor::Tensor text_emb = semantic.text_embedding.forward(phone_ids);
+    tensor::Tensor text_enc = semantic.text_encoder.forward(text_emb);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 6 encoder_text done." << std::endl;
 
     // Step 7: MRTE - cross-attention between y_enc and text_enc with speaker conditioning
-    tensor::Tensor mrte_out = semantic.mrte.forward(context, y_enc, text_enc, ge_512);
+    tensor::Tensor mrte_out = semantic.mrte.forward(y_enc, text_enc, ge_512);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 7 MRTE done." << std::endl;
 
     // Step 8: encoder2 (3 layers)
-    res.y2 = semantic.output_encoder.forward(context, mrte_out);
+    res.y2 = semantic.output_encoder.forward(mrte_out);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 8 encoder2 done." << std::endl;
 
     return res;

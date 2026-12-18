@@ -76,21 +76,21 @@ std::vector<float> IndexSemanticCodecModel::decode(
 
     // Transpose [T, 8] -> [8, T] for Conv1d out_project -> [1024, T]
     const tensor::Tensor emb_cl = emb.transpose(0, 1).contiguous();
-    const tensor::Tensor q_cl = self->vq_op.forward(context, emb_cl);    // [1024, T]
+    const tensor::Tensor q_cl = self->vq_op.forward(emb_cl);             // [1024, T]
 
     // VocosBackbone
-    tensor::Tensor h_cl = self->dec_emb.forward(context, q_cl);          // [384, T]
+    tensor::Tensor h_cl = self->dec_emb.forward(q_cl);                   // [384, T]
     tensor::Tensor h_td = h_cl.transpose(0, 1).contiguous();             // [T, 384]
-    h_td = self->dec_n.forward(context, h_td);
+    h_td = self->dec_n.forward(h_td);
     for (size_t i = 0; i < self->dec_b.size(); ++i) {
-        h_td = self->dec_b[i].forward(context, h_td);
+        h_td = self->dec_b[i].forward(h_td);
     }
-    h_td = self->dec_fn.forward(context, h_td);
-    h_td = self->dec_proj.forward(context, h_td);                        // [T, 1024]
+    h_td = self->dec_fn.forward(h_td);
+    h_td = self->dec_proj.forward(h_td);                                 // [T, 1024]
 
     // 2x nearest upsample along T + Conv1d(k=3, p=1)
-    const tensor::Tensor up_td = nn::functional::interpolate_nearest_2x(context, h_td); // [2*T, 1024]
-    const tensor::Tensor up_cl = self->up.forward(context, up_td.transpose(0, 1).contiguous()); // [1024, 2*T]
+    const tensor::Tensor up_td = nn::functional::interpolate_nearest_2x(h_td); // [2*T, 1024]
+    const tensor::Tensor up_cl = self->up.forward(up_td.transpose(0, 1).contiguous()); // [1024, 2*T]
     const tensor::Tensor out = up_cl.transpose(0, 1).contiguous();       // [2*T, 1024]
 
     runtime::Executor executor(target, workspace, policy);

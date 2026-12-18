@@ -50,13 +50,13 @@ ggml_tensor* linear(
 } // namespace detail
 
 tensor::Tensor linear(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight,
     const tensor::Tensor& bias) {
     if (!x.defined() || !weight.defined() || x.ndim() < 1) {
         throw std::invalid_argument("nn::F::linear: input and weight must not be empty");
     }
+    tensor::Context& ctx = tensor::require_same_context(x, weight, bias);
     ggml_tensor* x_raw = (x.ndim() == 1) ? x.as_ggml_1d() : x.flatten(0, -2).as_ggml_2d();
     ggml_tensor* w_raw = weight.as_ggml_2d();
     ggml_tensor* b_raw = bias.defined() ? bias.as_ggml_1d() : nullptr;

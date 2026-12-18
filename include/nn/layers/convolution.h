@@ -81,7 +81,7 @@ public:
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class ConvTranspose1d : public Module {
@@ -129,7 +129,7 @@ public:
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class CausalConv1d : public Module {
@@ -173,7 +173,7 @@ public:
 
     NN_MODULE(conv)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class CausalConvTranspose1d : public Module {
@@ -197,7 +197,7 @@ public:
 
     NN_MODULE(conv)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class Conv2d : public Module {
@@ -238,7 +238,7 @@ public:
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class ConvTranspose2d : public Module {
@@ -253,7 +253,7 @@ public:
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class Conv3d : public Module {
@@ -267,7 +267,7 @@ public:
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class ConvTranspose3d : public Module {
@@ -282,7 +282,7 @@ public:
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 } // namespace nn

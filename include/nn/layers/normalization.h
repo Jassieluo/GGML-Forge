@@ -56,9 +56,9 @@ public:
         fn("bias", self.beta);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
     tensor::Tensor forward_residual(
-        tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& residual);
+        const tensor::Tensor& input, const tensor::Tensor& residual);
 };
 
 class InstanceNorm : public Module {
@@ -80,7 +80,7 @@ public:
         fn("bias", self.beta);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class AdaLN : public Module {
@@ -91,7 +91,6 @@ public:
     explicit AdaLN(float epsilon) : eps(epsilon) {}
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& scale,
         const tensor::Tensor& shift);
@@ -120,7 +119,6 @@ public:
     NN_MODULE(linear)
 
     Output forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& embedding);
 };
@@ -140,7 +138,7 @@ public:
 
     NN_MODULE(weight)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class LayerScale : public Module {
@@ -155,7 +153,7 @@ public:
         fn(self.param_name_, self.gamma);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
 private:
     std::string param_name_ = "gamma";
@@ -187,7 +185,7 @@ public:
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class AdaIN1d : public Module {
@@ -202,7 +200,7 @@ public:
 
     // x_bcl: [C, L] or [B, C, L], style: [style_dim] or [B, style_dim]
     tensor::Tensor forward(
-        tensor::Context& context, const tensor::Tensor& x_bcl, const tensor::Tensor& style);
+        const tensor::Tensor& x_bcl, const tensor::Tensor& style);
 };
 
 } // namespace nn

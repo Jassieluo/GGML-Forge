@@ -15,6 +15,7 @@
 #include <limits>
 #include <numeric>
 #include <span>
+#include <stdexcept>
 
 namespace qwen3_tts {
 namespace {
@@ -75,7 +76,8 @@ void rvq_quantize_residual(
     }
 }
 
-tensor::Tensor elu_tensor(tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor elu_tensor(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     ggml_tensor* raw = ggml_elu(context.native_handle(), x.as_ggml_1d());
     return tensor::Tensor::from_ggml(context, raw, x.shape());
 }
@@ -89,33 +91,37 @@ void DecoderRVQGroup::configure(int n_q) {
 }
 
 tensor::Tensor DecoderRVQGroup::forward(
-    tensor::Context& context,
     const std::vector<tensor::Tensor>& indices_per_q
 ) {
+    if (indices_per_q.empty()) {
+        throw std::invalid_argument("DecoderRVQGroup::forward requires at least one tensor");
+    }
+    for (size_t i = 1; i < indices_per_q.size(); ++i) {
+        (void)tensor::require_same_context(indices_per_q.front(), indices_per_q[i]);
+    }
     tensor::Tensor sum;
     for (size_t i = 0; i < indices_per_q.size(); ++i) {
-        const tensor::Tensor e = vq.layers[i].codebook.forward(context, indices_per_q[i]); // [T, 256]
+        const tensor::Tensor e = vq.layers[i].codebook.forward(indices_per_q[i]); // [T, 256]
         sum = sum.defined() ? (sum + e) : e;
     }
     // Transpose [T, 256] -> [256, T] for Conv1d(256 -> 512, k=1)
     const tensor::Tensor sum_t = sum.transpose(0, 1).contiguous();
-    return output_proj.forward(context, sum_t); // [512, T]
+    return output_proj.forward(sum_t); // [512, T]
 }
 
 tensor::Tensor DecoderPreTransformerLayer::forward(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& pos_tensor,
     const tensor::Tensor& mask
 ) {
-    tensor::Tensor h = input_layernorm.forward(context, x);
-    h = self_attn.forward_full(context, h, pos_tensor, mask);
-    h = self_attn_layer_scale.forward(context, h);
+    tensor::Tensor h = input_layernorm.forward(x);
+    h = self_attn.forward_full(h, pos_tensor, mask);
+    h = self_attn_layer_scale.forward(h);
     const tensor::Tensor residual = x + h;
 
-    h = post_attention_layernorm.forward(context, residual);
-    h = mlp.forward(context, h);
-    h = mlp_layer_scale.forward(context, h);
+    h = post_attention_layernorm.forward(residual);
+    h = mlp.forward(h);
+    h = mlp_layer_scale.forward(h);
     return residual + h;
 }
 
@@ -137,13 +143,13 @@ void DecoderPreTransformer::configure(const Qwen3TTSTokenizerConfig& cfg) {
 }
 
 tensor::Tensor DecoderPreTransformer::forward(
-    tensor::Context& context,
     const tensor::Tensor& x, // [1024, T]
     const Qwen3TTSTokenizerConfig& cfg
 ) {
+    tensor::Context& context = tensor::require_context(x);
     const int T = static_cast<int>(x.size(1));
     tensor::Tensor h = x.transpose(0, 1).contiguous(); // [T, 1024]
-    h = input_proj.forward(context, h);                // [T, 512]
+    h = input_proj.forward(h);                         // [T, 512]
 
     std::vector<int32_t> pos(static_cast<size_t>(T));
     std::iota(pos.begin(), pos.end(), 0);
@@ -155,23 +161,24 @@ tensor::Tensor DecoderPreTransformer::forward(
         "dec.pre_tf.mask", {cfg.dec_num_heads, T, T}, std::span<const float>(mask_vec));
 
     for (size_t i = 0; i < layers.size(); ++i) {
-        h = layers[i].forward(context, h, pos_t, mask_t);
+        h = layers[i].forward(h, pos_t, mask_t);
     }
-    h = norm.forward(context, h);
-    h = output_proj.forward(context, h);               // [T, 1024]
+    h = norm.forward(h);
+    h = output_proj.forward(h);                        // [T, 1024]
     return h.transpose(0, 1).contiguous();             // [1024, T]
 }
 
 tensor::Tensor DecoderConvNeXtBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = dwconv.forward(context, input); // [1024, L]
+    tensor::Context& context = tensor::require_context(input);
+    tensor::Tensor h = dwconv.forward(input);          // [1024, L]
     h = h.transpose(0, 1).contiguous();                // [L, 1024]
-    h = norm.forward(context, h);
-    h = pwconv1.forward(context, h);                   // [L, 4096]
+    h = norm.forward(h);
+    h = pwconv1.forward(h);                            // [L, 4096]
     nn::GELU gelu(false);
-    h = gelu.forward(context, h);
-    h = pwconv2.forward(context, h);                   // [L, 1024]
+    h = gelu.forward(h);
+    h = pwconv2.forward(h);                            // [L, 1024]
     ggml_tensor* scaled = ggml_mul(context.native_handle(), h.as_ggml_2d(), gamma.tensor());
     h = tensor::Tensor::from_ggml(context, scaled, h.shape());
     h = h.transpose(0, 1).contiguous();                // [1024, L]
@@ -179,42 +186,43 @@ tensor::Tensor DecoderConvNeXtBlock::forward(
 }
 
 tensor::Tensor DecoderUpsampleStage::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    const tensor::Tensor h = upconv.forward(context, input);
-    return convnext.forward(context, h);
+    const tensor::Tensor h = upconv.forward(input);
+    return convnext.forward(h);
 }
 
 tensor::Tensor DecoderResidualUnit::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = act1.forward(context, input);
-    h = conv1.forward(context, h);
-    h = act2.forward(context, h);
-    h = conv2.forward(context, h);
+    tensor::Tensor h = act1.forward(input);
+    h = conv1.forward(h);
+    h = act2.forward(h);
+    h = conv2.forward(h);
     return input + h;
 }
 
 tensor::Tensor DecoderBlockInner::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = act0.forward(context, input);
-    h = upconv.forward(context, h);
-    h = res1.forward(context, h);
-    h = res2.forward(context, h);
-    return res3.forward(context, h);
+    tensor::Tensor h = act0.forward(input);
+    h = upconv.forward(h);
+    h = res1.forward(h);
+    h = res2.forward(h);
+    return res3.forward(h);
 }
 
 tensor::Tensor DecoderAcousticStack::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = conv_in.forward(context, input);
-    h = block1.forward(context, h);
-    h = block2.forward(context, h);
-    h = block3.forward(context, h);
-    h = block4.forward(context, h);
-    h = snake_out.forward(context, h);
-    h = conv_out.forward(context, h);
+    tensor::Context& context = tensor::require_context(input);
+    tensor::Tensor h = conv_in.forward(input);
+    h = block1.forward(h);
+    h = block2.forward(h);
+    h = block3.forward(h);
+    h = block4.forward(h);
+    h = snake_out.forward(h);
+    h = conv_out.forward(h);
     ggml_tensor* clamped = ggml_clamp(context.native_handle(), h.as_ggml_1d(), -1.0f, 1.0f);
     return tensor::Tensor::from_ggml(context, clamped, h.shape());
 }
@@ -242,67 +250,71 @@ void Qwen3TTSDecoder12Hz::configure(const Qwen3TTSTokenizerConfig& cfg) {
 }
 
 tensor::Tensor Qwen3TTSDecoder12Hz::forward_chunk(
-    tensor::Context& context,
     const std::vector<tensor::Tensor>& codes_per_q,
     const Qwen3TTSTokenizerConfig& cfg
 ) {
+    if (codes_per_q.empty()) {
+        throw std::invalid_argument("Qwen3TTSDecoder12Hz::forward_chunk requires at least one tensor");
+    }
+    for (size_t i = 1; i < codes_per_q.size(); ++i) {
+        (void)tensor::require_same_context(codes_per_q.front(), codes_per_q[i]);
+    }
     const std::vector<tensor::Tensor> first_vec = {codes_per_q[0]};
     const std::vector<tensor::Tensor> rest_vec(codes_per_q.begin() + 1, codes_per_q.end());
-    const tensor::Tensor q1 = quantizer.rvq_first.forward(context, first_vec);
-    const tensor::Tensor q2 = quantizer.rvq_rest.forward(context, rest_vec);
+    const tensor::Tensor q1 = quantizer.rvq_first.forward(first_vec);
+    const tensor::Tensor q2 = quantizer.rvq_rest.forward(rest_vec);
     tensor::Tensor hidden = q1 + q2;                                   // [512, T]
 
-    hidden = pre_conv.forward(context, hidden);                        // [1024, T]
-    hidden = pre_transformer.forward(context, hidden, cfg);            // [1024, T]
+    hidden = pre_conv.forward(hidden);                                 // [1024, T]
+    hidden = pre_transformer.forward(hidden, cfg);                     // [1024, T]
     for (size_t i = 0; i < upsample.size(); ++i) {
-        hidden = upsample[i].forward(context, hidden);
+        hidden = upsample[i].forward(hidden);
     }
-    return decoder.forward(context, hidden);                           // [1, T * 1920]
+    return decoder.forward(hidden);                                    // [1, T * 1920]
 }
 
 // ---------------- Encoder Methods (Mimi 12Hz) ----------------
 
 tensor::Tensor MimiResnetBlockInner::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = elu_tensor(context, input);
-    h = conv1.forward(context, h);
-    h = elu_tensor(context, h);
-    return conv2.forward(context, h);
+    tensor::Tensor h = elu_tensor(input);
+    h = conv1.forward(h);
+    h = elu_tensor(h);
+    return conv2.forward(h);
 }
 
 tensor::Tensor MimiSeanetLayers::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = conv_in.forward(context, input);
-    h = down0.forward(context, elu_tensor(context, res0.forward(context, h)));
-    h = down1.forward(context, elu_tensor(context, res1.forward(context, h)));
-    h = down2.forward(context, elu_tensor(context, res2.forward(context, h)));
-    h = down3.forward(context, elu_tensor(context, res3.forward(context, h)));
-    return conv_out.forward(context, elu_tensor(context, h));
+    tensor::Tensor h = conv_in.forward(input);
+    h = down0.forward(elu_tensor(res0.forward(h)));
+    h = down1.forward(elu_tensor(res1.forward(h)));
+    h = down2.forward(elu_tensor(res2.forward(h)));
+    h = down3.forward(elu_tensor(res3.forward(h)));
+    return conv_out.forward(elu_tensor(h));
 }
 
-tensor::Tensor MimiMLP::forward(tensor::Context& context, const tensor::Tensor& input) {
-    tensor::Tensor h = fc1.forward(context, input);
+tensor::Tensor MimiMLP::forward(const tensor::Tensor& input) {
+    tensor::Tensor h = fc1.forward(input);
     nn::GELU gelu(false);
-    h = gelu.forward(context, h);
-    return fc2.forward(context, h);
+    h = gelu.forward(h);
+    return fc2.forward(h);
 }
 
 tensor::Tensor MimiTransformerLayer::forward(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& pos_tensor,
     const tensor::Tensor& mask
 ) {
-    tensor::Tensor h = input_layernorm.forward(context, x);
-    h = self_attn.forward_full(context, h, pos_tensor, mask);
-    h = self_attn_layer_scale.forward(context, h);
+    tensor::Tensor h = input_layernorm.forward(x);
+    h = self_attn.forward_full(h, pos_tensor, mask);
+    h = self_attn_layer_scale.forward(h);
     const tensor::Tensor residual = x + h;
 
-    h = post_attention_layernorm.forward(context, residual);
-    h = mlp.forward(context, h);
-    h = mlp_layer_scale.forward(context, h);
+    h = post_attention_layernorm.forward(residual);
+    h = mlp.forward(h);
+    h = mlp_layer_scale.forward(h);
     return residual + h;
 }
 
@@ -323,10 +335,10 @@ void MimiTransformer::configure(const Qwen3TTSTokenizerConfig& cfg) {
 }
 
 tensor::Tensor MimiTransformer::forward(
-    tensor::Context& context,
     const tensor::Tensor& x, // [512, T_enc]
     const Qwen3TTSTokenizerConfig& cfg
 ) {
+    tensor::Context& context = tensor::require_context(x);
     const int T = static_cast<int>(x.size(1));
     tensor::Tensor h = x.transpose(0, 1).contiguous(); // [T_enc, 512]
 
@@ -340,7 +352,7 @@ tensor::Tensor MimiTransformer::forward(
         "enc.tf.mask", {cfg.enc_num_heads, T, T}, std::span<const float>(mask_vec));
 
     for (size_t i = 0; i < layers.size(); ++i) {
-        h = layers[i].forward(context, h, pos_t, mask_t);
+        h = layers[i].forward(h, pos_t, mask_t);
     }
     return h.transpose(0, 1).contiguous();             // [512, T_enc]
 }
@@ -536,7 +548,7 @@ std::vector<float> Qwen3TTSSpeechTokenizer12Hz::decode(
                 "dec.q" + std::to_string(g), {chunk_frames}, std::span<const int32_t>(col));
         }
 
-        const tensor::Tensor wav_tensor = decoder.forward_chunk(ctx, q_tensors, config);
+        const tensor::Tensor wav_tensor = decoder.forward_chunk(q_tensors, config);
         runtime::Executor executor(b, workspace, policy);
         runtime::Graph graph = executor.build(ctx, wav_tensor);
         graph.run();
@@ -577,12 +589,12 @@ std::vector<int32_t> Qwen3TTSSpeechTokenizer12Hz::encode(
     const tensor::Tensor wav_t = ctx.constant<float>(
         "enc.audio", {1, static_cast<int64_t>(sample_count)},
         std::span<const float>(audio_24k, sample_count));
-    tensor::Tensor h = encoder.encoder.forward(ctx, wav_t);           // [512, T_enc]
-    h = encoder.encoder_transformer.forward(ctx, h, config);          // [512, T_enc]
-    h = encoder.downsample.forward(ctx, h);                           // [512, T_frames]
+    tensor::Tensor h = encoder.encoder.forward(wav_t);                // [512, T_enc]
+    h = encoder.encoder_transformer.forward(h, config);               // [512, T_enc]
+    h = encoder.downsample.forward(h);                                // [512, T_frames]
 
-    const tensor::Tensor sem_in = encoder.quantizer.semantic.input_proj.forward(ctx, h); // [256, T_frames]
-    const tensor::Tensor aco_in = encoder.quantizer.acoustic.input_proj.forward(ctx, h); // [256, T_frames]
+    const tensor::Tensor sem_in = encoder.quantizer.semantic.input_proj.forward(h); // [256, T_frames]
+    const tensor::Tensor aco_in = encoder.quantizer.acoustic.input_proj.forward(h); // [256, T_frames]
     const tensor::Tensor sem_t = sem_in.transpose(0, 1).contiguous(); // [T_frames, 256]
     const tensor::Tensor aco_t = aco_in.transpose(0, 1).contiguous(); // [T_frames, 256]
 

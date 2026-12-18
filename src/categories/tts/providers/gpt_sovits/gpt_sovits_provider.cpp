@@ -932,7 +932,7 @@ static void gpt_sovits_get_or_create_prompt_cache(
                 }
 
                 tensor::Tensor ge_tensor = impl->vits->compute_speaker_embedding(
-                    ge_context, mel_spec_tensor, sv_emb_tensor);
+                    mel_spec_tensor, sv_emb_tensor);
 
                 if (ge_tensor.defined()) {
                     try {
@@ -1029,7 +1029,6 @@ static void gpt_sovits_get_or_create_prompt_cache(
                 "prompt_speaker_embedding", {1, current_ge_dim});
 
             VITSModel::EncodeResult enc_res = impl->vits->encode_semantic_base(
-                prompt_vits_context,
                 prompt_phone_tensor,
                 prompt_semantics_tensor,
                 ge_tensor);
@@ -1038,7 +1037,7 @@ static void gpt_sovits_get_or_create_prompt_cache(
                 VITSModelCFM* cfm_model = dynamic_cast<VITSModelCFM*>(impl->vits.get());
                 if (cfm_model) {
                     tensor::Tensor cond_text = cfm_model->condition_features(
-                        prompt_vits_context, enc_res.y2, enc_res.ge);
+                        enc_res.y2, enc_res.ge);
                     if (!cond_text.defined()) {
                         ggml_free(ctx_graph);
                         return;
@@ -1416,7 +1415,6 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
             "speaker_embedding", {1, current_ge_dim});
 
         tensor::Tensor synth_audio = impl->vits->forward(
-            vits_context,
             target_phone_tensor,
             tensor::Tensor{}, // phone_lengths
             tensor::Tensor{}, // target_word2ph

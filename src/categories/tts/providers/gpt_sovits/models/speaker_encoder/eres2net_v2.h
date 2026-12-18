@@ -18,7 +18,7 @@ struct SpeakerAFF : public nn::Module {
     NN_MODULE(first, second)
 
     tensor::Tensor forward(
-        tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& residual);
+        const tensor::Tensor& x, const tensor::Tensor& residual);
 };
 
 struct ERes2NetV2Block : public nn::Module {
@@ -39,7 +39,7 @@ struct ERes2NetV2Block : public nn::Module {
         int scale = 4,
         int expansion = 4);
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 
 private:
     int width_ = 0;
@@ -59,7 +59,7 @@ struct ERes2NetV2Stage : public nn::Module {
         int stride,
         bool use_aff);
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+    tensor::Tensor forward(const tensor::Tensor& input);
 };
 
 class ERes2NetV2 : public nn::Module {
@@ -77,7 +77,7 @@ public:
     ERes2NetV2();
 
     bool load(const std::string& path, ggml_backend_t backend);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& fbank);
+    tensor::Tensor forward(const tensor::Tensor& fbank);
 };
 
 class ERes2NetV2Runner {

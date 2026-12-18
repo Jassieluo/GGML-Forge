@@ -43,13 +43,11 @@ public:
     NN_MODULE(q_proj, k_proj, v_proj, out_proj, q_norm, k_norm)
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input,
         const tensor::Tensor& mask = {},
         const tensor::Tensor& position = {});
 
     tensor::Tensor forward_cross(
-        tensor::Context& context,
         const tensor::Tensor& query_input,
         const tensor::Tensor& kv_input,
         const tensor::Tensor& mask = {},
@@ -82,13 +80,11 @@ public:
     void reset_packed_projections();
 
     tensor::Tensor prefill(
-        tensor::Context& context,
         const tensor::Tensor& input,
         KVCache& cache,
         const tensor::Tensor& mask = {});
 
     tensor::Tensor decode(
-        tensor::Context& context,
         const tensor::Tensor& input,
         KVCache& cache,
         const tensor::Tensor& position,

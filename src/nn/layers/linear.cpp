@@ -6,13 +6,14 @@
 
 namespace nn {
 
-tensor::Tensor Linear::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Linear::forward(const tensor::Tensor& input) {
     if (!input.defined()) {
         throw std::invalid_argument("nn::Linear::forward: input tensor is empty");
     }
     if (input.ndim() < 1) {
         throw std::invalid_argument("nn::Linear::forward: input must have at least 1 dimension");
     }
+    tensor::Context& context = tensor::require_context(input);
     ggml_backend_t target = resolve_backend(context);
     const runtime::ComputePolicy& policy = context.compute_policy();
     ggml_tensor* raw = (input.ndim() == 1)

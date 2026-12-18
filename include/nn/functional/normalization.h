@@ -30,20 +30,17 @@ ggml_tensor* l2_normalize(
 } // namespace detail
 
 tensor::Tensor layer_norm(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& gamma = {},
     const tensor::Tensor& beta = {},
     float eps = 1e-5f);
 
 tensor::Tensor rms_norm(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     const tensor::Tensor& weight = {},
     float eps = 1e-5f);
 
 tensor::Tensor group_norm(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     int groups,
     const tensor::Tensor& weight = {},
@@ -51,7 +48,6 @@ tensor::Tensor group_norm(
     float eps = 1e-5f);
 
 tensor::Tensor l2_normalize(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     int dim = -1,
     float eps = 1e-12f);

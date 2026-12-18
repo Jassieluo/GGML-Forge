@@ -101,19 +101,19 @@ bool KVCache::allocate(
 }
 
 tensor::Tensor KVCache::prefill_attention(
-    tensor::Context& context,
     int layer,
     const tensor::Tensor& query,
     const tensor::Tensor& new_key,
     const tensor::Tensor& new_value,
     float scale,
     const tensor::Tensor& mask) {
-    ggml_backend_t target = backend_ ? backend_ : context.backend();
-    if (!k || !v || !target) throw std::logic_error("KVCache must be allocated before prefill");
-    if (layer < 0 || layer >= n_layers) throw std::out_of_range("KVCache layer is out of range");
     if (!query.defined() || !new_key.defined() || !new_value.defined()) {
         throw std::invalid_argument("KVCache prefill tensors cannot be empty");
     }
+    tensor::Context& context = tensor::require_same_context(query, new_key, new_value, mask);
+    ggml_backend_t target = backend_ ? backend_ : context.backend();
+    if (!k || !v || !target) throw std::logic_error("KVCache must be allocated before prefill");
+    if (layer < 0 || layer >= n_layers) throw std::out_of_range("KVCache layer is out of range");
 
     ggml_tensor* q_raw = query.as_ggml_3d();
     ggml_tensor* k_raw = new_key.as_ggml_3d();
@@ -153,7 +153,6 @@ tensor::Tensor KVCache::prefill_attention(
 }
 
 tensor::Tensor KVCache::decode_attention(
-    tensor::Context& context,
     int layer,
     const tensor::Tensor& query,
     const tensor::Tensor& new_key,
@@ -162,13 +161,15 @@ tensor::Tensor KVCache::decode_attention(
     const tensor::Tensor& valid_length,
     float scale,
     const tensor::Tensor& mask) {
-    ggml_backend_t target = backend_ ? backend_ : context.backend();
-    if (!k || !v || !target) throw std::logic_error("KVCache must be allocated before decode");
-    if (layer < 0 || layer >= n_layers) throw std::out_of_range("KVCache layer is out of range");
     if (!query.defined() || !new_key.defined() || !new_value.defined() ||
         !position.defined() || !valid_length.defined()) {
         throw std::invalid_argument("KVCache decode tensors cannot be null");
     }
+    tensor::Context& context = tensor::require_same_context(
+        query, new_key, new_value, position, valid_length, mask);
+    ggml_backend_t target = backend_ ? backend_ : context.backend();
+    if (!k || !v || !target) throw std::logic_error("KVCache must be allocated before decode");
+    if (layer < 0 || layer >= n_layers) throw std::out_of_range("KVCache layer is out of range");
 
     ggml_tensor* q_raw = query.as_ggml_3d();
     ggml_tensor* k_raw = new_key.as_ggml_3d();

@@ -73,7 +73,6 @@ struct EmoConformerAttn : public nn::Module {
     EmoConformerAttn(int h, int dk) : n_head(h), d_k(dk) {}
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_emb);
 };
@@ -95,7 +94,7 @@ struct EmoConformerConv : public nn::Module {
         pw2.stride = 1; pw2.padding = 0;
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 struct EmoConformerFFN : public nn::Module {
@@ -104,8 +103,8 @@ struct EmoConformerFFN : public nn::Module {
 
     NN_MODULE(w1, w2)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x) {
-        return w2.forward(context, w1.forward(context, x).silu());
+    tensor::Tensor forward(const tensor::Tensor& x) {
+        return w2.forward(w1.forward(x).silu());
     }
 };
 
@@ -126,7 +125,6 @@ struct EmoConformerLayer : public nn::Module {
           cm(d) {}
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& pos_emb);
 };
@@ -146,7 +144,6 @@ struct EmoPerceiverLayer : public nn::Module {
     EmoPerceiverLayer(int h, int dh) : heads(h), dim_head(dh) {}
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& latents,
         const tensor::Tensor& ctx_feat);
 };
@@ -172,7 +169,6 @@ struct GPT2Block : public nn::Module {
           n_head(h), head_dim(d / h), dim(d) {}
 
     tensor::Tensor forward_full(
-        tensor::Context& context,
         const tensor::Tensor& x,
         const tensor::Tensor& mask,
         nn::KVCache* kv,
@@ -180,7 +176,6 @@ struct GPT2Block : public nn::Module {
     );
 
     tensor::Tensor forward_decode(
-        tensor::Context& context,
         const tensor::Tensor& x,
         nn::KVCache& kv,
         int layer_idx,

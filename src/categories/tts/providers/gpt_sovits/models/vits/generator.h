@@ -38,7 +38,7 @@ public:
     NN_MODULE(alpha, beta, up_filter, down_filter)
 
     AliasFreeActivation();
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 class GeneratorResidualBlock final : public nn::Module {
@@ -55,7 +55,7 @@ public:
         fn("activations", self.activations_);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 
 private:
     int kernel_ = 0;
@@ -80,7 +80,6 @@ public:
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& latent,
         const tensor::Tensor& speaker);
     const ConvParameter& upsample(size_t index) const { return upsample_[index]; }

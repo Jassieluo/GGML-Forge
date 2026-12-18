@@ -171,7 +171,7 @@ bool test_gpu_f16_compute_policy(ggml_backend_t cpu) {
     auto run_conv = [&](const runtime::ComputePolicy& policy, bool expect_f16_node, std::vector<float>& out) -> bool {
         tensor::Context ctx(gpu, policy);
         tensor::Tensor x = ctx.input<float>("x", {1, 32, 24});
-        tensor::Tensor y = model.conv(ctx, x);
+        tensor::Tensor y = model.conv(x);
         TEST_CHECK(y.defined() && y.dtype() == GGML_TYPE_F32);
         runtime::Workspace ws(gpu);
         runtime::Executor exec(gpu, &ws, policy);
@@ -219,7 +219,7 @@ bool test_shared_workspace_and_compute_policy(ggml_backend_t cpu) {
     tensor::Context ctx_a(cpu, runtime::ComputePolicy::default_policy());
     tensor::Tensor xa = ctx_a.input<float>("x", {1, 32});
     tensor::Tensor wa = ctx_a.constant<ggml_fp16_t>("w", {16, 32}, w_vals);
-    tensor::Tensor out_default = nn::F::linear(ctx_a, xa, wa);
+    tensor::Tensor out_default = nn::F::linear(xa, wa);
     TEST_CHECK(out_default.raw()->src[0]->type == GGML_TYPE_F32);
 
     tensor::Context ctx_b(cpu, runtime::ComputePolicy::fast_cpu());
@@ -227,7 +227,7 @@ bool test_shared_workspace_and_compute_policy(ggml_backend_t cpu) {
     tensor::Tensor wb = ctx_b.constant<ggml_fp16_t>("w", {16, 32}, w_vals);
     nn::Linear layer(wb.raw(), nullptr);
     layer.to(cpu);
-    tensor::Tensor out_fast = layer(ctx_b, xb);
+    tensor::Tensor out_fast = layer(xb);
     TEST_CHECK(out_fast.raw()->src[0]->type == GGML_TYPE_F16);
 
     runtime::Graph ga = exec_a.build(ctx_a, out_default);
@@ -254,7 +254,7 @@ bool test_auto_hook_without_manual_acquire(ggml_backend_t cpu) {
     std::vector<float> x_data(4 * 6, 1.0f);
     tensor::Tensor w = ctx.constant<float>("w", {2, 4, 3}, w_data);
     tensor::Tensor x = ctx.input<float>("x", {1, 4, 6});
-    tensor::Tensor y = nn::F::conv1d(ctx, x, w);
+    tensor::Tensor y = nn::F::conv1d(x, w);
     TEST_CHECK((y.shape() == tensor::Shape{1, 2, 4}));
 
     runtime::Executor exec(cpu);
@@ -402,7 +402,7 @@ bool test_forge_quantize_roundtrip(const fs::path& exe_dir, ggml_backend_t cpu) 
         tensor::Context run_ctx(cpu);
         std::vector<float> conv_in(256 * 6, 0.1f);
         tensor::Tensor cx = run_ctx.input<float>("cx", {1, 256, 6});
-        tensor::Tensor cy = q_model.conv(run_ctx, cx);
+        tensor::Tensor cy = q_model.conv(cx);
         TEST_CHECK((cy.shape() == tensor::Shape{1, 64, 4}));
 
         runtime::Workspace ws(cpu);

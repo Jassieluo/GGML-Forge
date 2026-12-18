@@ -121,7 +121,7 @@ int main() {
             nn::Conv2d depthwise;
             depthwise.groups = 2;
             depthwise.weight.bind(conv_weight);
-            tensor::Tensor conv_output = depthwise(conv_context, conv_input);
+            tensor::Tensor conv_output = depthwise(conv_input);
             require(conv_output.defined(), "nn::Conv2d rejected depthwise weights");
             require((conv_output.shape() == tensor::Shape{1, 2, 1, 2}), "nn::Conv2d output shape mismatch");
 

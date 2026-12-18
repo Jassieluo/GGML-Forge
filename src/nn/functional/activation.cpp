@@ -41,13 +41,13 @@ int normalize_pt_dim(int ndim, int dim) {
 }
 
 tensor::Tensor apply_gated(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     int dim,
     ggml_tensor* (*op)(ggml_context*, ggml_tensor*, int)) {
     if (!x.defined() || x.ndim() < 1) {
         throw std::invalid_argument("nn::F gated activation input tensor is empty");
     }
+    tensor::Context& ctx = tensor::require_context(x);
     const int d = normalize_pt_dim(x.ndim(), dim);
     const int ggml_axis = (x.ndim() <= 4) ? (x.ndim() - 1 - d) : -1;
     tensor::Tensor work = x;
@@ -71,18 +71,20 @@ tensor::Tensor apply_gated(
 
 } // namespace
 
-tensor::Tensor mish(tensor::Context& ctx, const tensor::Tensor& x) {
+tensor::Tensor mish(const tensor::Tensor& x) {
     if (!x.defined()) throw std::invalid_argument("nn::F::mish: input tensor is empty");
+    tensor::Context& ctx = tensor::require_context(x);
     ggml_tensor* raw = x.as_ggml_1d();
     ggml_tensor* out = detail::mish(ctx.native_handle(), raw, ctx.backend());
     if (!out) throw std::runtime_error("nn::F::mish returned nullptr");
     return tensor::Tensor::from_ggml(ctx, out, x.shape());
 }
 
-tensor::Tensor gated_tanh_sigmoid(tensor::Context& ctx, const tensor::Tensor& x, int channels) {
+tensor::Tensor gated_tanh_sigmoid(const tensor::Tensor& x, int channels) {
     if (!x.defined() || x.ndim() < 1 || x.size(-1) != 2 * channels) {
         throw std::invalid_argument("nn::F::gated_tanh_sigmoid: expected last dim == 2 * channels");
     }
+    tensor::Context& ctx = tensor::require_context(x);
     ggml_tensor* raw = (x.ndim() > 4) ? x.flatten(0, -2).as_ggml_2d() : x.as_ggml_nd();
     ggml_tensor* out = detail::gated_tanh_sigmoid(ctx.native_handle(), raw, channels, ctx.backend());
     if (!out) throw std::runtime_error("nn::F::gated_tanh_sigmoid returned nullptr");
@@ -92,7 +94,6 @@ tensor::Tensor gated_tanh_sigmoid(tensor::Context& ctx, const tensor::Tensor& x,
 }
 
 tensor::Tensor alias_free_activation1d(
-    tensor::Context& ctx,
     const tensor::Tensor& x,
     ggml_tensor* up_filter,
     ggml_tensor* down_filter,
@@ -101,6 +102,7 @@ tensor::Tensor alias_free_activation1d(
     if (!x.defined() || (x.ndim() != 2 && x.ndim() != 3)) {
         throw std::invalid_argument("nn::F::alias_free_activation1d: expected [C, L] or [B, C, L]");
     }
+    tensor::Context& ctx = tensor::require_context(x);
     ggml_tensor* raw = (x.ndim() == 3) ? x.as_ggml_3d() : x.as_ggml_2d();
     ggml_tensor* out = detail::alias_free_activation1d(
         ctx.native_handle(), raw, up_filter, down_filter, alpha, beta, ctx.backend());
@@ -108,16 +110,16 @@ tensor::Tensor alias_free_activation1d(
     return tensor::Tensor::from_ggml(ctx, out, x.shape());
 }
 
-tensor::Tensor swiglu(tensor::Context& ctx, const tensor::Tensor& x, int dim) {
-    return apply_gated(ctx, x, dim, detail::swiglu);
+tensor::Tensor swiglu(const tensor::Tensor& x, int dim) {
+    return apply_gated(x, dim, detail::swiglu);
 }
 
-tensor::Tensor geglu(tensor::Context& ctx, const tensor::Tensor& x, int dim) {
-    return apply_gated(ctx, x, dim, detail::geglu);
+tensor::Tensor geglu(const tensor::Tensor& x, int dim) {
+    return apply_gated(x, dim, detail::geglu);
 }
 
-tensor::Tensor reglu(tensor::Context& ctx, const tensor::Tensor& x, int dim) {
-    return apply_gated(ctx, x, dim, detail::reglu);
+tensor::Tensor reglu(const tensor::Tensor& x, int dim) {
+    return apply_gated(x, dim, detail::reglu);
 }
 
 } // namespace nn::functional

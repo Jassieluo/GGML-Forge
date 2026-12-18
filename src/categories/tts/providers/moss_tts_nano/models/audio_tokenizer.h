@@ -62,7 +62,6 @@ struct CodecTransformerLayer : public nn::Module {
     }
 
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x,          // [T, d_model]
         const tensor::Tensor& pos_tensor, // [T] I32
         const tensor::Tensor& mask        // [T, T] F32 causal+window mask
@@ -88,7 +87,6 @@ struct CodecProjectedTransformer : public nn::Module {
 
     void configure(int num_layers, int d, int heads, int ctx_win, float theta);
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& x // [T, in_dim]
     );
 };

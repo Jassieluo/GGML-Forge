@@ -169,9 +169,9 @@ struct DualARModel::DecodeScratch {
         tensor::Tensor h = slow_in;
         for (size_t i = 0; i < owner.layers.size(); ++i) {
             h = owner.layers[i].forward_decode(
-                ctx, h, *slow_kv, static_cast<int>(i), pos_view, len_view);
+                h, *slow_kv, static_cast<int>(i), pos_view, len_view);
         }
-        tensor::Tensor slow_norm_out = owner.norm.forward(ctx, h); // [1, dim]
+        tensor::Tensor slow_norm_out = owner.norm.forward(h); // [1, dim]
         ggml_tensor* active_logits_raw = nn::functional::detail::linear(
             ctx.native_handle(), slow_norm_out.as_ggml_2d(),
             owner.active_lm_head_, nullptr, backend, policy);
@@ -180,7 +180,7 @@ struct DualARModel::DecodeScratch {
 
         tensor::Tensor fast_hid = owner.config.norm_fastlayer_input ? slow_norm_out : h;
         if (owner.fast_project_in.has_value()) {
-            fast_hid = owner.fast_project_in->forward(ctx, fast_hid);
+            fast_hid = owner.fast_project_in->forward(fast_hid);
         }
 
         slow_out = tensor::Tensor::cat({fast_hid, active_logits}, 1); // [1, fast_dim + active_vocab]
@@ -200,7 +200,7 @@ struct DualARModel::DecodeScratch {
         tensor::Tensor h = fast_in;
         for (size_t i = 0; i < owner.fast_layers.size(); ++i) {
             h = owner.fast_layers[i].forward_decode(
-                ctx, h, *fast_kv, static_cast<int>(i), pos_view, len_view);
+                h, *fast_kv, static_cast<int>(i), pos_view, len_view);
         }
         fast_out = h;
         runtime::Executor exec(backend, nullptr, policy);
@@ -216,13 +216,13 @@ struct DualARModel::DecodeScratch {
         tensor::Tensor pos_view = fast_tok_ctrl.slice(0, 0, 1);
         tensor::Tensor len_view = fast_tok_ctrl.slice(0, 1, 2);
 
-        tensor::Tensor h = owner.fast_embeddings.forward(ctx, fast_tok_id);
+        tensor::Tensor h = owner.fast_embeddings.forward(fast_tok_id);
         for (size_t i = 0; i < owner.fast_layers.size(); ++i) {
             h = owner.fast_layers[i].forward_decode(
-                ctx, h, *fast_kv, static_cast<int>(i), pos_view, len_view);
+                h, *fast_kv, static_cast<int>(i), pos_view, len_view);
         }
-        h = owner.fast_norm.forward(ctx, h);
-        fast_tok_out = owner.fast_output.forward(ctx, h); // [1, codebook_size]
+        h = owner.fast_norm.forward(h);
+        fast_tok_out = owner.fast_output.forward(h); // [1, codebook_size]
         runtime::Executor exec(backend, nullptr, policy);
         fast_tok_graph = exec.build(ctx, fast_tok_out, {.persistent = true});
         return fast_tok_graph.is_valid();
@@ -525,11 +525,11 @@ DualARGenerateResult DualARModel::generate(
 
             for (size_t i = 0; i < layers.size(); ++i) {
                 x = layers[i].forward_full(
-                    ctx, x, pos_t, mask_t, scratch_->slow_kv.get(), static_cast<int>(i));
+                    x, pos_t, mask_t, scratch_->slow_kv.get(), static_cast<int>(i));
             }
 
             tensor::Tensor last_x = x.slice(0, T - 1, T); // [1, D]
-            tensor::Tensor slow_norm_out = norm.forward(ctx, last_x);
+            tensor::Tensor slow_norm_out = norm.forward(last_x);
             ggml_tensor* active_logits_raw = nn::functional::detail::linear(
                 ctx.native_handle(), slow_norm_out.as_ggml_2d(),
                 active_lm_head_, nullptr, b, policy);
@@ -537,7 +537,7 @@ DualARGenerateResult DualARModel::generate(
                 ctx, active_logits_raw, {1, active_V});
             tensor::Tensor fast_hid = config.norm_fastlayer_input ? slow_norm_out : last_x;
             if (fast_project_in.has_value()) {
-                fast_hid = fast_project_in->forward(ctx, fast_hid);
+                fast_hid = fast_project_in->forward(fast_hid);
             }
             tensor::Tensor packed = tensor::Tensor::cat({fast_hid, active_logits}, 1);
 

@@ -31,12 +31,10 @@ struct G2pEnModel : public nn::Module {
     bool read_metadata(const struct gguf_context* ctx_gguf);
 
     tensor::Tensor encode(
-        tensor::Context& context,
         const tensor::Tensor& input_ids,
         const tensor::Tensor& h0);
 
     std::pair<tensor::Tensor, tensor::Tensor> decode_step(
-        tensor::Context& context,
         const tensor::Tensor& token_id,
         const tensor::Tensor& hidden);
 };

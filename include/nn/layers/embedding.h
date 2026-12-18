@@ -29,7 +29,7 @@ public:
 
     NN_MODULE(weight)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_ids);
+    tensor::Tensor forward(const tensor::Tensor& input_ids);
 };
 
 // Host-resident quantized/F16/F32 embedding lookup table backed by an io::Source.

@@ -53,44 +53,44 @@ std::vector<float> make_sinusoidal_t(float t_val) {
 
 } // namespace
 
-tensor::Tensor S2MelLRBlock::forward(tensor::Context& context, const tensor::Tensor& x_cl) {
-    const tensor::Tensor h = c.forward(context, x_cl); // [C, L]
+tensor::Tensor S2MelLRBlock::forward(const tensor::Tensor& x_cl) {
+    tensor::Context& context = tensor::require_context(x_cl);
+    const tensor::Tensor h = c.forward(x_cl); // [C, L]
     const int64_t C = h.size(0);
     const tensor::Tensor normed = nn::functional::group_norm(
-        context, h.unsqueeze(0), 1,
+        h.unsqueeze(0), 1,
         context.wrap(nw.tensor(), {C}),
         context.wrap(nb.tensor(), {C}),
         1e-5f).squeeze(0);
-    return nn::functional::mish(context, normed);
+    return nn::functional::mish(normed);
 }
 
 tensor::Tensor LengthRegulator::forward(
-    tensor::Context& context,
     const tensor::Tensor& feat_td,
     int target_len
 ) {
-    const tensor::Tensor h_td = in_proj.forward(context, feat_td); // [T_in, 512]
-    const tensor::Tensor up_td = nn::functional::interpolate_nearest(context, h_td, target_len); // [target_len, 512]
+    const tensor::Tensor h_td = in_proj.forward(feat_td); // [T_in, 512]
+    const tensor::Tensor up_td = nn::functional::interpolate_nearest(h_td, target_len); // [target_len, 512]
     tensor::Tensor h_cl = up_td.transpose(0, 1).contiguous();      // [512, target_len]
     for (size_t i = 0; i < b.size(); ++i) {
-        h_cl = b[i].forward(context, h_cl);
+        h_cl = b[i].forward(h_cl);
     }
-    h_cl = out.forward(context, h_cl);
+    h_cl = out.forward(h_cl);
     return h_cl.transpose(0, 1).contiguous();                      // [target_len, 512]
 }
 
 tensor::Tensor DiTAdaNorm::forward(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& emb
 ) {
+    tensor::Context& context = tensor::require_same_context(x, emb);
     ggml_context* ctx = context.native_handle();
     // x: [B, S, D], emb: [B, 1, D] -> wb [B, 1, 2*D]
-    const tensor::Tensor wb = proj.forward(context, emb);
+    const tensor::Tensor wb = proj.forward(emb);
     const tensor::Tensor w = wb.slice(2, 0, dim).contiguous();
     const tensor::Tensor b = wb.slice(2, dim, 2 * dim).contiguous();
     const tensor::Tensor n = nn::functional::rms_norm(
-        context, x, context.wrap(nw.tensor(), {dim}), eps);
+        x, context.wrap(nw.tensor(), {dim}), eps);
     ggml_tensor* n_raw = n.as_ggml_3d();
     ggml_tensor* modulated = ggml_add(
         ctx,
@@ -100,24 +100,24 @@ tensor::Tensor DiTAdaNorm::forward(
 }
 
 tensor::Tensor DiTBlock::forward(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     const tensor::Tensor& t_emb,
     const tensor::Tensor& pos_t,
     const tensor::Tensor& skip_x
 ) {
+    tensor::Context& context = tensor::require_same_context(x_in, t_emb, pos_t, skip_x);
     tensor::Context::BackendGuard guard = enter_backend(context);
     tensor::Tensor x = x_in;
     if (skip_in && skip_x.defined()) {
-        x = skip_in->forward(context, tensor::Tensor::cat({x, skip_x}, 2));
+        x = skip_in->forward(tensor::Tensor::cat({x, skip_x}, 2));
     }
 
     const int64_t B = x.size(0);
     const int64_t S = x.size(1);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    const tensor::Tensor hn = an.forward(context, x, t_emb);
-    const tensor::Tensor qkv = wqkv.forward(context, hn); // [B, S, 3*dim]
+    const tensor::Tensor hn = an.forward(x, t_emb);
+    const tensor::Tensor qkv = wqkv.forward(hn); // [B, S, 3*dim]
     tensor::Tensor q_t = qkv.slice(2, 0, dim).contiguous().reshape({B, S, n_head, head_dim});
     tensor::Tensor k_t = qkv.slice(2, dim, 2 * dim).contiguous().reshape({B, S, n_head, head_dim});
     const tensor::Tensor v_t = qkv.slice(2, 2 * dim, 3 * dim).contiguous().reshape({B, S, n_head, head_dim});
@@ -138,35 +138,35 @@ tensor::Tensor DiTBlock::forward(
     const tensor::Tensor K = k_t.permute({0, 2, 1, 3}).contiguous();
     const tensor::Tensor V = v_t.permute({0, 2, 1, 3}).contiguous();
 
-    const tensor::Tensor att = nn::functional::attention(context, Q, K, V, {}, nullptr, scale, -1)
+    const tensor::Tensor att = nn::functional::attention(Q, K, V, {}, nullptr, scale, -1)
                                    .permute({0, 2, 1, 3})
                                    .contiguous()
                                    .reshape({B, S, dim});
-    const tensor::Tensor h = x + wo.forward(context, att);
+    const tensor::Tensor h = x + wo.forward(att);
 
-    const tensor::Tensor fn_out = fn.forward(context, h, t_emb);
-    const tensor::Tensor gate = w1.forward(context, fn_out).silu();
-    const tensor::Tensor up = w3.forward(context, fn_out);
-    const tensor::Tensor ff = w2.forward(context, gate * up);
+    const tensor::Tensor fn_out = fn.forward(h, t_emb);
+    const tensor::Tensor gate = w1.forward(fn_out).silu();
+    const tensor::Tensor up = w3.forward(fn_out);
+    const tensor::Tensor ff = w2.forward(gate * up);
     return h + ff;
 }
 
 tensor::Tensor S2MelWaveNet::forward(
-    tensor::Context& context,
     const tensor::Tensor& x_bcl,
     const tensor::Tensor& g_bcl
 ) {
+    tensor::Context& context = tensor::require_same_context(x_bcl, g_bcl);
     ggml_context* ctx = context.native_handle();
     const int64_t T = x_bcl.size(2);
-    const tensor::Tensor g_all = cond.forward(context, g_bcl); // [B, 2*hidden*n_layers, 1]
+    const tensor::Tensor g_all = cond.forward(g_bcl); // [B, 2*hidden*n_layers, 1]
     tensor::Tensor output;
     tensor::Tensor x = x_bcl;
 
     const int n_layers = static_cast<int>(L.size());
     for (int i = 0; i < n_layers; ++i) {
         const tensor::Tensor padded = pad1d_cl(
-            context, x, 2, 2, ggml_ops_ext::ops_pad_mode::reflect, 0.0f);
-        const tensor::Tensor x_in = L[static_cast<size_t>(i)].in_c.forward(context, padded); // [B, 1024, T]
+            x, 2, 2, ggml_ops_ext::ops_pad_mode::reflect, 0.0f);
+        const tensor::Tensor x_in = L[static_cast<size_t>(i)].in_c.forward(padded); // [B, 1024, T]
 
         const tensor::Tensor g_i = g_all.slice(
             1, static_cast<int64_t>(i) * 2 * hidden, static_cast<int64_t>(i + 1) * 2 * hidden
@@ -177,10 +177,10 @@ tensor::Tensor S2MelWaveNet::forward(
                                              .permute({0, 2, 1})
                                              .contiguous(); // [B, T, 1024]
 
-        const tensor::Tensor acts_btc = nn::functional::gated_tanh_sigmoid(context, added_btc, hidden); // [B, T, 512]
+        const tensor::Tensor acts_btc = nn::functional::gated_tanh_sigmoid(added_btc, hidden); // [B, T, 512]
         const tensor::Tensor acts_bcl = acts_btc.permute({0, 2, 1}).contiguous(); // [B, 512, T]
 
-        const tensor::Tensor rs = L[static_cast<size_t>(i)].rs_c.forward(context, acts_bcl);
+        const tensor::Tensor rs = L[static_cast<size_t>(i)].rs_c.forward(acts_bcl);
         if (i < n_layers - 1) {
             const tensor::Tensor res_act = rs.slice(1, 0, hidden).contiguous();
             const tensor::Tensor skip_act = rs.slice(1, hidden, 2 * hidden).contiguous();
@@ -245,7 +245,7 @@ std::vector<float> IndexS2MelModel::regulate_length(
     const tensor::Tensor feat = context.constant<float>(
         "lr.in", {n_in, cfg_.content_in_channels},
         std::span<const float>(feat_1024, static_cast<size_t>(n_in) * cfg_.content_in_channels));
-    const tensor::Tensor cond = self->lr.forward(context, feat, target_len); // [target_len, 512]
+    const tensor::Tensor cond = self->lr.forward(feat, target_len); // [target_len, 512]
 
     runtime::Executor executor(target, workspace, policy);
     runtime::Graph graph = executor.build(context, cond);
@@ -337,14 +337,14 @@ std::vector<float> IndexS2MelModel::infer_cfm(
     const tensor::Tensor x_in_b2 = tensor::Tensor::from_ggml(context, x_in_b2_raw, {2, T, C_mel});
 
     IndexS2MelModel* self = const_cast<IndexS2MelModel*>(this);
-    const tensor::Tensor emb_t1 = self->t1.forward(context, t_freq_t);     // [2, 1, 512]
-    const tensor::Tensor emb_t2 = self->t2.forward(context, t_freq_t);     // [2, 1, 512]
-    const tensor::Tensor cond_p = self->cond_proj.forward(context, cond_raw_t); // [2, T, 512]
+    const tensor::Tensor emb_t1 = self->t1.forward(t_freq_t);     // [2, 1, 512]
+    const tensor::Tensor emb_t2 = self->t2.forward(t_freq_t);     // [2, 1, 512]
+    const tensor::Tensor cond_p = self->cond_proj.forward(cond_raw_t); // [2, T, 512]
     ggml_tensor* style_rep_raw = ggml_repeat(ctx, style_t.as_ggml_3d(), style_rep_target.as_ggml_3d());
     const tensor::Tensor style_rep = tensor::Tensor::from_ggml(context, style_rep_raw, {2, T, D_s});
 
     const tensor::Tensor x_merged = tensor::Tensor::cat({x_in_b2, px_t, cond_p, style_rep}, 2); // [2, T, 864]
-    tensor::Tensor h = self->merge.forward(context, x_merged);              // [2, T, 512]
+    tensor::Tensor h = self->merge.forward(x_merged);              // [2, T, 512]
 
     // 13-layer UViT Transformer
     std::vector<tensor::Tensor> skip_stack;
@@ -355,22 +355,22 @@ std::vector<float> IndexS2MelModel::infer_cfm(
             skip_x = skip_stack.back();
             skip_stack.pop_back();
         }
-        h = self->tr[static_cast<size_t>(i)].forward(context, h, emb_t1, pos_t, skip_x);
+        h = self->tr[static_cast<size_t>(i)].forward(h, emb_t1, pos_t, skip_x);
         if (i < mid) {
             skip_stack.push_back(h);
         }
     }
-    tensor::Tensor x_res = self->tr_norm.forward(context, h, emb_t1);        // [2, T, 512]
-    x_res = self->skip_lin.forward(context, tensor::Tensor::cat({x_res, x_in_b2}, 2)); // [2, T, 512]
+    tensor::Tensor x_res = self->tr_norm.forward(h, emb_t1);        // [2, T, 512]
+    x_res = self->skip_lin.forward(tensor::Tensor::cat({x_res, x_in_b2}, 2)); // [2, T, 512]
 
     // WaveNet post-net: [B, T, D] -> [B, D, T]
-    const tensor::Tensor wn_in_bcl = self->conv1.forward(context, x_res).permute({0, 2, 1}).contiguous(); // [2, 512, T]
+    const tensor::Tensor wn_in_bcl = self->conv1.forward(x_res).permute({0, 2, 1}).contiguous(); // [2, 512, T]
     const tensor::Tensor g_bcl = emb_t2.permute({0, 2, 1}).contiguous();                                  // [2, 512, 1]
-    const tensor::Tensor wn_out_btc = self->wn.forward(context, wn_in_bcl, g_bcl).permute({0, 2, 1}).contiguous(); // [2, T, 512]
-    const tensor::Tensor x_post = wn_out_btc + self->res_proj.forward(context, x_res);
+    const tensor::Tensor wn_out_btc = self->wn.forward(wn_in_bcl, g_bcl).permute({0, 2, 1}).contiguous(); // [2, T, 512]
+    const tensor::Tensor x_post = wn_out_btc + self->res_proj.forward(x_res);
 
     // FinalLayer: shift, scale = adaLN_modulation(silu(emb_t1)).chunk(2); x*(1+scale)+shift
-    const tensor::Tensor fl_ss = self->fl_mod.forward(context, emb_t1.silu()); // [2, 1, 1024]
+    const tensor::Tensor fl_ss = self->fl_mod.forward(emb_t1.silu()); // [2, 1, 1024]
     const tensor::Tensor shift = fl_ss.slice(2, 0, D_c).contiguous();
     const tensor::Tensor scale_p = fl_ss.slice(2, D_c, 2 * D_c).contiguous();
     ggml_tensor* normed_raw = ggml_norm(ctx, x_post.as_ggml_3d(), 1e-6f);
@@ -380,8 +380,8 @@ std::vector<float> IndexS2MelModel::infer_cfm(
         ggml_mul(ctx, normed_raw, ggml_repeat(ctx, scale_1.as_ggml_3d(), normed_raw)),
         ggml_repeat(ctx, shift.as_ggml_3d(), normed_raw));
     const tensor::Tensor mod_x = tensor::Tensor::from_ggml(context, mod_x_raw, x_post.shape());
-    const tensor::Tensor fl_out = self->fl_lin.forward(context, mod_x);     // [2, T, 512]
-    const tensor::Tensor out_bcl = self->conv2.forward(context, fl_out.permute({0, 2, 1}).contiguous()); // [2, 80, T]
+    const tensor::Tensor fl_out = self->fl_lin.forward(mod_x);     // [2, T, 512]
+    const tensor::Tensor out_bcl = self->conv2.forward(fl_out.permute({0, 2, 1}).contiguous()); // [2, 80, T]
     const tensor::Tensor out_btc = out_bcl.permute({0, 2, 1}).contiguous(); // [2, T, 80]
     const tensor::Tensor out_f32 = (out_btc.dtype() == GGML_TYPE_F32) ? out_btc : out_btc.cast(GGML_TYPE_F32);
     const tensor::Tensor d0 = out_f32.slice(0, 0, 1).contiguous();          // [1, T, 80]

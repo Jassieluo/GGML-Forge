@@ -68,7 +68,6 @@ double slaney_mel_to_hz(double mel) {
 }
 
 tensor::Tensor reflect_pad_1d_symmetric(
-    tensor::Context& context,
     const tensor::Tensor& input,
     int pad
 ) {
@@ -84,7 +83,7 @@ tensor::Tensor reflect_pad_1d_symmetric(
         zcfg.padding_before[0] = 0;
         zcfg.padding_after[0] = static_cast<int32_t>(pad - cur_len + 1);
         zcfg.mode = ggml_ops_ext::ops_pad_mode::constant;
-        cur = nn::functional::pad1d(context, cur, zcfg);
+        cur = nn::functional::pad1d(cur, zcfg);
         cur_len = cur.size(-1);
     }
     ggml_ops_ext::ops_pad_nd_config rcfg;
@@ -93,7 +92,7 @@ tensor::Tensor reflect_pad_1d_symmetric(
     rcfg.padding_before[0] = pad;
     rcfg.padding_after[0] = pad;
     rcfg.mode = ggml_ops_ext::ops_pad_mode::reflect;
-    return nn::functional::pad1d(context, cur, rcfg);
+    return nn::functional::pad1d(cur, rcfg);
 }
 
 } // namespace
@@ -190,12 +189,13 @@ std::vector<float> compute_speaker_mel(
 }
 
 tensor::Tensor TimeDelayNetBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const int pad = ((kernel_size - 1) * dilation) / 2;
-    const tensor::Tensor padded = reflect_pad_1d_symmetric(context, input, pad);
-    return conv.forward(context, padded).relu();
+    const tensor::Tensor padded = reflect_pad_1d_symmetric(input, pad);
+    return conv.forward(padded).relu();
 }
 
 Res2NetBlock::Res2NetBlock(int scale_val, int kernel_size, int dilation) : scale(scale_val) {
@@ -206,7 +206,7 @@ Res2NetBlock::Res2NetBlock(int scale_val, int kernel_size, int dilation) : scale
 }
 
 tensor::Tensor Res2NetBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
     const int channel_dim = input.ndim() - 2;
     const int64_t channels = input.size(channel_dim);
@@ -221,10 +221,10 @@ tensor::Tensor Res2NetBlock::forward(
         if (i == 0) {
             chunks.push_back(part);
         } else if (i == 1) {
-            chunks.push_back(blocks[0].forward(context, part));
+            chunks.push_back(blocks[0].forward(part));
         } else {
             const tensor::Tensor added = part + chunks.back();
-            chunks.push_back(blocks[static_cast<size_t>(i - 1)].forward(context, added));
+            chunks.push_back(blocks[static_cast<size_t>(i - 1)].forward(added));
         }
     }
 
@@ -232,8 +232,9 @@ tensor::Tensor Res2NetBlock::forward(
 }
 
 tensor::Tensor SqueezeExcitationBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
+    tensor::Context& context = tensor::require_context(input);
     ggml_context* ctx = context.native_handle();
     ggml_tensor* in_raw = input.as_ggml_nd();
     // Mean over time (ne[0]): GGML [L, C] -> [1, C] (PyTorch [C, 1])
@@ -241,8 +242,8 @@ tensor::Tensor SqueezeExcitationBlock::forward(
     tensor::Shape mean_shape = input.shape();
     mean_shape.back() = 1;
     tensor::Tensor s = tensor::Tensor::from_ggml(context, mean_raw, std::move(mean_shape));
-    s = conv1.forward(context, s).relu();
-    s = conv2.forward(context, s).sigmoid();
+    s = conv1.forward(s).relu();
+    s = conv2.forward(s).sigmoid();
     ggml_tensor* out_raw = ggml_mul(ctx, in_raw, s.as_ggml_nd());
     return tensor::Tensor::from_ggml(context, out_raw, input.shape());
 }
@@ -256,18 +257,19 @@ SqueezeExcitationRes2NetBlock::SqueezeExcitationRes2NetBlock(int scale, int kern
 }
 
 tensor::Tensor SqueezeExcitationRes2NetBlock::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
-    tensor::Tensor h = tdnn1.forward(context, input);
-    h = res2net_block.forward(context, h);
-    h = tdnn2.forward(context, h);
-    h = se_block.forward(context, h);
+    tensor::Tensor h = tdnn1.forward(input);
+    h = res2net_block.forward(h);
+    h = tdnn2.forward(h);
+    h = se_block.forward(h);
     return h + input;
 }
 
 tensor::Tensor AttentiveStatisticsPooling::forward(
-    tensor::Context& context, const tensor::Tensor& input
+    const tensor::Tensor& input
 ) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_context* ctx = context.native_handle();
     ggml_tensor* in_raw = input.as_ggml_nd(); // GGML [T, C, N]
@@ -288,8 +290,8 @@ tensor::Tensor AttentiveStatisticsPooling::forward(
     tensor::Shape attn_shape = input.shape();
     attn_shape[attn_shape.size() - 2] = 3 * C;
     tensor::Tensor attn = tensor::Tensor::from_ggml(context, attn_raw, std::move(attn_shape));
-    attn = tdnn.forward(context, attn).tanh();                         // conv + ReLU + tanh -> [128, T]
-    attn = conv.forward(context, attn);                                // [C, T]
+    attn = tdnn.forward(attn).tanh();                                  // conv + ReLU + tanh -> [128, T]
+    attn = conv.forward(attn);                                         // [C, T]
     ggml_tensor* attn_w = ggml_soft_max(ctx, attn.as_ggml_nd());        // softmax over ne[0]=T
 
     // Weighted mean and std
@@ -307,18 +309,19 @@ tensor::Tensor AttentiveStatisticsPooling::forward(
 }
 
 tensor::Tensor Qwen3TTSSpeakerEncoder::forward(
-    tensor::Context& context, const tensor::Tensor& mel
+    const tensor::Tensor& mel
 ) {
+    tensor::Context& context = tensor::require_context(mel);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    const tensor::Tensor h0 = blocks.tdnn0.forward(context, mel);
-    const tensor::Tensor h1 = blocks.se1.forward(context, h0);
-    const tensor::Tensor h2 = blocks.se2.forward(context, h1);
-    const tensor::Tensor h3 = blocks.se3.forward(context, h2);
+    const tensor::Tensor h0 = blocks.tdnn0.forward(mel);
+    const tensor::Tensor h1 = blocks.se1.forward(h0);
+    const tensor::Tensor h2 = blocks.se2.forward(h1);
+    const tensor::Tensor h3 = blocks.se3.forward(h2);
 
     tensor::Tensor agg = tensor::Tensor::cat({h1, h2, h3}, mel.ndim() - 2); // [1536, T]
-    agg = mfa.forward(context, agg);
-    agg = asp.forward(context, agg);                                        // [3072, 1]
-    const tensor::Tensor out = fc.forward(context, agg);                    // [enc_dim, 1]
+    agg = mfa.forward(agg);
+    agg = asp.forward(agg);                                                 // [3072, 1]
+    const tensor::Tensor out = fc.forward(agg);                             // [enc_dim, 1]
     return out.reshape({enc_dim});
 }
 
@@ -341,7 +344,7 @@ bool Qwen3TTSSpeakerEncoder::extract_embedding(
     tensor::Context ctx(target, policy);
     const tensor::Tensor mel_tensor = ctx.constant<float>(
         "mel", {128, n_frames}, std::span<const float>(mel));
-    const tensor::Tensor emb_tensor = forward(ctx, mel_tensor);
+    const tensor::Tensor emb_tensor = forward(mel_tensor);
 
     runtime::Executor executor(target, workspace, policy);
     runtime::Graph graph = executor.build(ctx, emb_tensor);

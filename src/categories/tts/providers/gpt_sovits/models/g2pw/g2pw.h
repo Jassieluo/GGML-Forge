@@ -47,7 +47,6 @@ struct G2pWModel : public nn::Module {
 
     // Returns {pos_logits [n_queries, num_pos], phoneme_logits [n_queries, n_labels]}
     std::pair<tensor::Tensor, tensor::Tensor> forward_queries(
-        tensor::Context& context,
         const tensor::Tensor& input_ids,
         const tensor::Tensor& position_ids,
         const tensor::Tensor& token_type_ids,

@@ -6,7 +6,8 @@
 namespace visual_perception::depth::fastdepth {
 namespace {
 
-tensor::Tensor upscale_2x_nearest(tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor upscale_2x_nearest(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     ggml_tensor* up = ggml_upscale(
         context.native_handle(), x.as_ggml_4d(), 2, GGML_SCALE_MODE_NEAREST);
     if (!up) {
@@ -24,9 +25,10 @@ ConvAct::ConvAct(int kernel, int stride, int padding, int groups, Activation act
     conv.groups = groups;
 }
 
-tensor::Tensor ConvAct::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor ConvAct::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor value = conv.forward(context, input);
+    tensor::Tensor value = conv.forward(input);
     if (!value.defined()) {
         throw std::runtime_error("FastDepth convolution layout rejected");
     }
@@ -46,9 +48,10 @@ Separable::Separable(int channels, int kernel, int stride, int padding, Activati
     : depthwise(kernel, stride, padding, channels, activation),
       pointwise(1, 1, 0, 1, activation) {}
 
-tensor::Tensor Separable::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Separable::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    return pointwise.forward(context, depthwise.forward(context, input));
+    return pointwise.forward(depthwise.forward(input));
 }
 
 Model::Model()
@@ -68,27 +71,28 @@ Model::Model()
     decoder.emplace_back(56, 5, 1, 2, Activation::relu);
 }
 
-tensor::Tensor Model::forward(tensor::Context& context, const tensor::Tensor& input) {
+tensor::Tensor Model::forward(const tensor::Tensor& input) {
+    tensor::Context& context = tensor::require_context(input);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor value = stem.forward(context, input);
+    tensor::Tensor value = stem.forward(input);
     tensor::Tensor skip112;
     tensor::Tensor skip56;
     tensor::Tensor skip28;
     for (size_t i = 0; i < encoder.size(); ++i) {
-        value = encoder[i].forward(context, value);
+        value = encoder[i].forward(value);
         if (i == 0) skip112 = value;
         if (i == 2) skip56 = value;
         if (i == 4) skip28 = value;
     }
-    value = upscale_2x_nearest(context, decoder[0].forward(context, value));
-    value = upscale_2x_nearest(context, decoder[1].forward(context, value));
+    value = upscale_2x_nearest(decoder[0].forward(value));
+    value = upscale_2x_nearest(decoder[1].forward(value));
     value = value + skip28;
-    value = upscale_2x_nearest(context, decoder[2].forward(context, value));
+    value = upscale_2x_nearest(decoder[2].forward(value));
     value = value + skip56;
-    value = upscale_2x_nearest(context, decoder[3].forward(context, value));
+    value = upscale_2x_nearest(decoder[3].forward(value));
     value = value + skip112;
-    value = upscale_2x_nearest(context, decoder[4].forward(context, value));
-    return output.forward(context, value);
+    value = upscale_2x_nearest(decoder[4].forward(value));
+    return output.forward(value);
 }
 
 } // namespace visual_perception::depth::fastdepth

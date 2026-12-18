@@ -21,7 +21,7 @@ public:
     NN_MODULE(gamma, beta)
 
     LayerNorm();
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 class EncoderLayer final : public nn::Module {
@@ -44,7 +44,7 @@ public:
         norm1, norm2, ffn1, ffn2)
 
     EncoderLayer(int heads, int head_dim);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 
 private:
     int heads_ = 0;
@@ -60,7 +60,7 @@ public:
         fn("layers", self.layers_);
     }
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 
 private:
     std::vector<EncoderLayer> layers_;
@@ -70,7 +70,6 @@ class MRTE final : public nn::Module {
 public:
     MRTE();
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& semantic,
         const tensor::Tensor& text,
         const tensor::Tensor& speaker);

@@ -28,7 +28,7 @@ struct HubertFeatureExtractor : public nn::Module {
             layers[i].stride = strides[i];
         }
     }
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 struct HubertFeatureProjection : public nn::Module {
@@ -37,7 +37,7 @@ struct HubertFeatureProjection : public nn::Module {
 
     NN_MODULE(norm, projection)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 struct HubertPositionEncoder : public nn::Module {
@@ -48,7 +48,7 @@ struct HubertPositionEncoder : public nn::Module {
 
     NN_MODULE(weight, bias)
 
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
+    tensor::Tensor forward(const tensor::Tensor& x);
 };
 
 // CNHuBERT Graph Builder
@@ -79,7 +79,7 @@ struct HubertModel : public nn::Module {
     }
 
     bool load(const std::string& path, ggml_backend_t backend);
-    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& audio);
+    tensor::Tensor forward(const tensor::Tensor& audio);
 };
 
 class HubertRunner {

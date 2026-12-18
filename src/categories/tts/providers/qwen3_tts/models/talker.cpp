@@ -81,8 +81,9 @@ void dump_i32_bin(const std::string& dir, const std::string& name, const int32_t
     if (out) out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(count * sizeof(int32_t)));
 }
 
-tensor::Tensor repeat_rows(tensor::Context& context, const tensor::Tensor& row, int64_t count) {
+tensor::Tensor repeat_rows(const tensor::Tensor& row, int64_t count) {
     if (count == 1) return row;
+    tensor::Context& context = tensor::require_context(row);
     ggml_context* ctx = context.native_handle();
     const int64_t cols = row.size(1);
     ggml_tensor* shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, count);
@@ -315,12 +316,12 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
         const tensor::Tensor len_view = talker_decode.ctrl.slice(0, 17, 18);
         const tensor::Tensor tr_view = talker_decode.ctrl.slice(0, 18, 19);
 
-        tensor::Tensor step_emb = owner.talker.model.codec_embedding.forward(ctx, c0_view);
+        tensor::Tensor step_emb = owner.talker.model.codec_embedding.forward(c0_view);
         for (int g = 1; g < num_code_groups; ++g) {
             const tensor::Tensor cg_view = talker_decode.ctrl.slice(0, g, g + 1);
             const tensor::Tensor g_emb = owner.talker.code_predictor.model
                 .codec_embedding[static_cast<size_t>(g - 1)]
-                .forward(ctx, cg_view);
+                .forward(cg_view);
             step_emb = step_emb + g_emb;
         }
 
@@ -333,10 +334,10 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
         tensor::Tensor dh = step_emb;
         for (int l = 0; l < owner.config.talker_num_layers; ++l) {
             dh = owner.talker.model.layers[static_cast<size_t>(l)].forward_decode(
-                ctx, dh, *talker_kv, l, pos_view, len_view);
+                dh, *talker_kv, l, pos_view, len_view);
         }
-        dh = owner.talker.model.norm.forward(ctx, dh);
-        const tensor::Tensor decode_logits = owner.talker.codec_head.forward(ctx, dh);
+        dh = owner.talker.model.norm.forward(dh);
+        const tensor::Tensor decode_logits = owner.talker.codec_head.forward(dh);
         talker_decode.out_pack = tensor::Tensor::cat({decode_logits, dh}, 1);
 
         runtime::Executor executor(backend, nullptr, policy);
@@ -383,18 +384,18 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
                 "cp.prefill.mask", {owner.config.cp_num_heads, 2, cp_kv_cap},
                 std::span<const float>(mask_vals));
 
-            const tensor::Tensor c0_emb = owner.talker.model.codec_embedding.forward(ctx, c0_id);
+            const tensor::Tensor c0_emb = owner.talker.model.codec_embedding.forward(c0_id);
             const tensor::Tensor seq = tensor::Tensor::cat({step.past_hidden, c0_emb}, 0); // [2, talker_hidden]
-            tensor::Tensor h = cp.project_input(ctx, seq);
+            tensor::Tensor h = cp.project_input(seq);
 
             for (int l = 0; l < owner.config.cp_num_layers; ++l) {
                 h = cp.model.layers[static_cast<size_t>(l)].forward_decode(
-                    ctx, h, *cp_kv, l, cp_prefill_pos, cp_prefill_two,
+                    h, *cp_kv, l, cp_prefill_pos, cp_prefill_two,
                     cp_prefill_mask, cp_prefill_zero);
             }
-            h = cp.model.norm.forward(ctx, h);
+            h = cp.model.norm.forward(h);
             const tensor::Tensor last = h.slice(0, 1, 2).contiguous(); // [1, cp_hidden]
-            step.logits = cp.lm_head[0].forward(ctx, last);
+            step.logits = cp.lm_head[0].forward(last);
 
             runtime::Executor executor(backend, nullptr, policy);
             step.graph = executor.build(ctx, step.logits, {.persistent = true});
@@ -412,15 +413,15 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
             const tensor::Tensor valid_len_t = step.ctrl.slice(0, 2, 3);
 
             const tensor::Tensor emb = cp.model.codec_embedding[static_cast<size_t>(i - 1)]
-                .forward(ctx, tok_id);
-            tensor::Tensor h = cp.project_input(ctx, emb);
+                .forward(tok_id);
+            tensor::Tensor h = cp.project_input(emb);
 
             for (int l = 0; l < owner.config.cp_num_layers; ++l) {
                 h = cp.model.layers[static_cast<size_t>(l)].forward_decode(
-                    ctx, h, *cp_kv, l, pos_t, valid_len_t);
+                    h, *cp_kv, l, pos_t, valid_len_t);
             }
-            h = cp.model.norm.forward(ctx, h);
-            step.logits = cp.lm_head[static_cast<size_t>(i)].forward(ctx, h);
+            h = cp.model.norm.forward(h);
+            step.logits = cp.lm_head[static_cast<size_t>(i)].forward(h);
 
             runtime::Executor executor(backend, nullptr, policy);
             step.graph = executor.build(ctx, step.logits, {.persistent = true});
@@ -715,7 +716,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
                 prefill_ctx, rows,
                 {static_cast<int64_t>(ids.size()), talker.model.text_embedding.weight.tensor()->ne[0]});
         }
-        return talker.text_projection.forward(prefill_ctx, e);
+        return talker.text_projection.forward(e);
     };
 
     const std::vector<int32_t> special_ids = {
@@ -731,7 +732,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     const tensor::Tensor c_pref_ids = prefill_ctx.constant<int32_t>(
         "codec_prefill_0", {static_cast<int64_t>(codec_prefill_ids.size())},
         std::span<const int32_t>(codec_prefill_ids));
-    tensor::Tensor codec_in_emb = talker.model.codec_embedding.forward(prefill_ctx, c_pref_ids);
+    tensor::Tensor codec_in_emb = talker.model.codec_embedding.forward(c_pref_ids);
 
     if (use_speaker_vec) {
         const tensor::Tensor spk_t = prefill_ctx.constant<float>(
@@ -740,18 +741,18 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     } else if (preset_spk_id >= 0) {
         const tensor::Tensor spk_id_t = prefill_ctx.constant<int32_t>(
             "speaker_id", {1}, std::span<const int32_t>(&preset_spk_id, 1));
-        const tensor::Tensor spk_t = talker.model.codec_embedding.forward(prefill_ctx, spk_id_t);
+        const tensor::Tensor spk_t = talker.model.codec_embedding.forward(spk_id_t);
         codec_in_emb = tensor::Tensor::cat({codec_in_emb, spk_t}, 0);
     }
 
     const int32_t pad_bos[2] = {config.codec_pad_id, config.codec_bos_id};
     const tensor::Tensor pad_bos_ids = prefill_ctx.constant<int32_t>(
         "codec_pad_bos", {2}, std::span<const int32_t>(pad_bos, 2));
-    const tensor::Tensor pad_bos_emb = talker.model.codec_embedding.forward(prefill_ctx, pad_bos_ids);
+    const tensor::Tensor pad_bos_emb = talker.model.codec_embedding.forward(pad_bos_ids);
     codec_in_emb = tensor::Tensor::cat({codec_in_emb, pad_bos_emb}, 0); // [L_c, D]
 
     // Combine (tts_pad*(L_c-2) + tts_bos) with codec_in_emb[:-1, :]
-    const tensor::Tensor tts_pads = repeat_rows(prefill_ctx, tts_pad_emb, L_c - 2);
+    const tensor::Tensor tts_pads = repeat_rows(tts_pad_emb, L_c - 2);
     const tensor::Tensor tts_prefill = tensor::Tensor::cat({tts_pads, tts_bos_emb}, 0);
     const tensor::Tensor codec_prefix_slice = codec_in_emb.slice(0, 0, L_c - 1).contiguous();
     const tensor::Tensor combined_prefix = tts_prefill + codec_prefix_slice;
@@ -779,7 +780,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
         for (int t = 0; t < T_ref; ++t) col_ids[static_cast<size_t>(t)] = prompt.ref_codes[static_cast<size_t>(t) * G + 0];
         const tensor::Tensor c0_t = prefill_ctx.constant<int32_t>(
             "icl_ref_c0", {T_ref}, std::span<const int32_t>(col_ids));
-        tensor::Tensor ref_sum = talker.model.codec_embedding.forward(prefill_ctx, c0_t);
+        tensor::Tensor ref_sum = talker.model.codec_embedding.forward(c0_t);
         for (int g = 1; g < G; ++g) {
             for (int t = 0; t < T_ref; ++t) {
                 col_ids[static_cast<size_t>(t)] = prompt.ref_codes[static_cast<size_t>(t) * G + g];
@@ -788,15 +789,15 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
                 "icl_ref_c" + std::to_string(g), {T_ref}, std::span<const int32_t>(col_ids));
             const tensor::Tensor g_emb = talker.code_predictor.model
                 .codec_embedding[static_cast<size_t>(g - 1)]
-                .forward(prefill_ctx, cg_t);
+                .forward(cg_t);
             ref_sum = ref_sum + g_emb;
         }
         const tensor::Tensor codec_part = tensor::Tensor::cat({codec_bos_emb, ref_sum}, 0); // [L_codec, D]
 
         if (prompt.non_streaming_mode) {
-            const tensor::Tensor cpad_rep = repeat_rows(prefill_ctx, codec_pad_emb, L_t);
+            const tensor::Tensor cpad_rep = repeat_rows(codec_pad_emb, L_t);
             const tensor::Tensor txt_with_cpad = text_part + cpad_rep;
-            const tensor::Tensor tpad_rep = repeat_rows(prefill_ctx, tts_pad_emb, L_codec);
+            const tensor::Tensor tpad_rep = repeat_rows(tts_pad_emb, L_codec);
             const tensor::Tensor codec_with_tpad = codec_part + tpad_rep;
             const tensor::Tensor icl_block = tensor::Tensor::cat({txt_with_cpad, codec_with_tpad}, 0);
             prompt_embed = tensor::Tensor::cat({prompt_embed, icl_block}, 0);
@@ -810,7 +811,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
         } else {
             tensor::Tensor text_padded = text_part;
             if (L_codec > L_t) {
-                const tensor::Tensor rep_pad = repeat_rows(prefill_ctx, tts_pad_emb, L_codec - L_t);
+                const tensor::Tensor rep_pad = repeat_rows(tts_pad_emb, L_codec - L_t);
                 text_padded = tensor::Tensor::cat({text_part, rep_pad}, 0);
             }
             const tensor::Tensor icl_block = text_padded + codec_part;
@@ -822,7 +823,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
         if (prompt.non_streaming_mode) {
             const int L_t = static_cast<int>(prompt.target_text_body.size()) + 1;
             const tensor::Tensor text_with_eos = tensor::Tensor::cat({tgt_emb, tts_eos_emb}, 0);
-            const tensor::Tensor cpad_rep = repeat_rows(prefill_ctx, codec_pad_emb, L_t);
+            const tensor::Tensor cpad_rep = repeat_rows(codec_pad_emb, L_t);
             const tensor::Tensor txt_block = text_with_eos + cpad_rep;
             const tensor::Tensor bos_block = tts_pad_emb + codec_bos_emb;
             prompt_embed = tensor::Tensor::cat({prompt_embed, txt_block, bos_block}, 0);
@@ -856,11 +857,11 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     tensor::Tensor h = prompt_embed;
     for (int l = 0; l < config.talker_num_layers; ++l) {
         h = talker.model.layers[static_cast<size_t>(l)].forward_prefill(
-            prefill_ctx, h, *scratch_->talker_kv, l, pos_t, mask_t);
+            h, *scratch_->talker_kv, l, pos_t, mask_t);
     }
-    h = talker.model.norm.forward(prefill_ctx, h);
+    h = talker.model.norm.forward(h);
     const tensor::Tensor prefill_last_hidden = h.slice(0, prefill_len - 1, prefill_len).contiguous();
-    const tensor::Tensor prefill_logits = talker.codec_head.forward(prefill_ctx, prefill_last_hidden);
+    const tensor::Tensor prefill_logits = talker.codec_head.forward(prefill_last_hidden);
     const tensor::Tensor prefill_out_pack = tensor::Tensor::cat({prefill_logits, prefill_last_hidden}, 1);
 
     runtime::Executor prefill_exec(b, workspace, compute_policy);

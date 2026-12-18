@@ -191,6 +191,75 @@ bool test_multi_backend_pinning(ggml_backend_t cpu, ggml_backend_t gpu) {
     return true;
 }
 
+bool test_context_move_safety_mismatch_and_like_factories(ggml_backend_t cpu, ggml_backend_t gpu) {
+    // 1. Move safety for Tensor::ctx() and BackendGuard
+    {
+        tensor::Context ctx(cpu);
+        tensor::Tensor x = ctx.input<float>("x", {2, 2});
+        tensor::Context::BackendGuard guard = gpu ? ctx.use_backend(gpu) : tensor::Context::BackendGuard{};
+
+        tensor::Context moved = std::move(ctx);
+        TEST_CHECK(x.ctx() == &moved);
+
+        if (gpu) {
+            TEST_CHECK(moved.backend() == gpu);
+            guard = tensor::Context::BackendGuard{};
+            TEST_CHECK(moved.backend() == cpu);
+        }
+
+        tensor::Tensor z = tensor::zeros_like(x);
+        tensor::Tensor o = tensor::ones_like(x);
+        tensor::Tensor f = tensor::full_like<float>(x, 2.5f);
+        tensor::Tensor e = tensor::empty_like(x);
+        TEST_CHECK(z.ctx() == &moved && o.ctx() == &moved && f.ctx() == &moved && e.ctx() == &moved);
+        TEST_CHECK(e.shape() == x.shape() && e.dtype() == x.dtype());
+
+        tensor::Tensor y = (x + z + o) * f;
+        runtime::Executor exec(cpu);
+        runtime::Graph graph = exec.build(moved, y);
+        const std::vector<float> xv = {1.0f, 2.0f, -3.0f, 0.5f};
+        graph.set_input(x, xv);
+        graph.run();
+        const std::vector<float> got = graph.read_output<float>(y);
+        TEST_CHECK(got.size() == 4);
+        for (size_t i = 0; i < 4; ++i) {
+            TEST_CHECK(near(got[i], (xv[i] + 1.0f) * 2.5f));
+        }
+    }
+
+    // 2. Explicit Context* override for *_like + Context mismatch detection
+    {
+        tensor::Context ctx_a(cpu);
+        tensor::Context ctx_b(cpu);
+        tensor::Tensor a = ctx_a.constant<float>("a", {1, 3}, {1.0f, 2.0f, 3.0f});
+        tensor::Tensor b = ctx_b.constant<float>("b", {1, 3}, {4.0f, 5.0f, 6.0f});
+
+        tensor::Tensor z_on_b = tensor::zeros_like(a, &ctx_b);
+        tensor::Tensor f_on_b = tensor::full_like<float>(a, 3.0f, &ctx_b);
+        TEST_CHECK(z_on_b.ctx() == &ctx_b);
+        TEST_CHECK(f_on_b.ctx() == &ctx_b);
+        TEST_CHECK((b + z_on_b).ctx() == &ctx_b);
+
+        bool threw_require = false;
+        try {
+            (void)tensor::require_same_context(a, b);
+        } catch (const std::invalid_argument&) {
+            threw_require = true;
+        }
+        TEST_CHECK(threw_require);
+
+        bool threw_add = false;
+        try {
+            (void)(a + b);
+        } catch (const std::invalid_argument&) {
+            threw_add = true;
+        }
+        TEST_CHECK(threw_add);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -212,6 +281,7 @@ int main() {
             ok = ok && test_persistent_hot_loop(gpu);
         }
         ok = ok && test_multi_backend_pinning(cpu, gpu);
+        ok = ok && test_context_move_safety_mismatch_and_like_factories(cpu, gpu);
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";
         ok = false;

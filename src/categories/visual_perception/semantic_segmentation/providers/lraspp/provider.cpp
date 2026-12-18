@@ -135,7 +135,7 @@ public:
             tensor::Tensor input = context.input<float>(
                 "segmentation.input",
                 {1, 3, static_cast<int64_t>(input_height), static_cast<int64_t>(input_width)});
-            tensor::Tensor logits = network_->forward(context, input);
+            tensor::Tensor logits = network_->forward(input);
             if (!logits.defined() || logits.ndim() != 4 ||
                 logits.size(1) != static_cast<int64_t>(config_.class_count) ||
                 logits.size(2) != static_cast<int64_t>(input_height) ||

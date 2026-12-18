@@ -142,7 +142,7 @@ bool run_kv_cache(ggml_backend_t backend, ggml_type cache_type, const char* type
         tensor::Tensor q = context.input<float>("q", {heads, prefill_len, head_dim});
         tensor::Tensor new_k = context.input<float>("k", {heads, prefill_len, head_dim});
         tensor::Tensor new_v = context.input<float>("v", {heads, prefill_len, head_dim});
-        tensor::Tensor out = cache.prefill_attention(context, 0, q, new_k, new_v, scale);
+        tensor::Tensor out = cache.prefill_attention(0, q, new_k, new_v, scale);
         runtime::Graph graph = executor.build(context, out);
         graph.set_input(q, q_data);
         graph.set_input(new_k, k_data);
@@ -171,7 +171,7 @@ bool run_kv_cache(ggml_backend_t backend, ggml_type cache_type, const char* type
         tensor::Tensor position = context.input<int32_t>("position", {1});
         tensor::Tensor valid_length = context.input<int32_t>("valid_length", {1});
         tensor::Tensor out = cache.decode_attention(
-            context, 0, q, new_k, new_v, position, valid_length, scale);
+            0, q, new_k, new_v, position, valid_length, scale);
         runtime::Graph graph = executor.build(context, out);
         graph.set_input(q, q1);
         graph.set_input(new_k, k1);
@@ -226,7 +226,7 @@ bool run_layer_norm_residual(ggml_backend_t backend, bool with_affine) {
     tensor::Tensor beta = with_affine ? context.constant<float>("beta", {width}, beta_data) : tensor::Tensor{};
 
     nn::LayerNorm norm(gamma.raw(), beta.raw(), eps);
-    tensor::Tensor out = norm.forward_residual(context, x, residual);
+    tensor::Tensor out = norm.forward_residual(x, residual);
     runtime::Graph graph = executor.build(context, out);
     graph.set_input(x, x_data);
     graph.set_input(residual, res_data);

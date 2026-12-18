@@ -110,18 +110,18 @@ int32_t sample_logits_top_k_top_p(
 } // namespace
 
 void MossGPT2Attention::project_qkv(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& pos_tensor,
     tensor::Tensor& out_q,
     tensor::Tensor& out_k,
     tensor::Tensor& out_v) {
+    tensor::Context& context = tensor::require_same_context(x, pos_tensor);
     ggml_context* ctx = context.native_handle();
     const bool was_2d = (x.ndim() == 2);
     const int64_t B = was_2d ? 1 : x.size(0);
     const int64_t S = x.size(-2);
 
-    tensor::Tensor qkv = c_attn.forward(context, x); // [S, 3*D] or [B, S, 3*D]
+    tensor::Tensor qkv = c_attn.forward(x); // [S, 3*D] or [B, S, 3*D]
     std::vector<tensor::Tensor> parts = qkv.chunk(3, -1);
 
     if (was_2d) {
@@ -162,22 +162,22 @@ void MossGPT2Attention::project_qkv(
 }
 
 tensor::Tensor MossGPT2Attention::finish_output(
-    tensor::Context& context, const tensor::Tensor& attn_out, int64_t S, int64_t B, bool was_2d) {
+    const tensor::Tensor& attn_out, int64_t S, int64_t B, bool was_2d) {
     if (was_2d) {
         tensor::Tensor merged = attn_out.transpose(0, 1).contiguous().reshape({S, hidden_size});
-        return c_proj.forward(context, merged);
+        return c_proj.forward(merged);
     }
     tensor::Tensor merged = attn_out.transpose(1, 2).contiguous().reshape({B, S, hidden_size});
-    return c_proj.forward(context, merged);
+    return c_proj.forward(merged);
 }
 
 tensor::Tensor MossGPT2Attention::forward_full(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& pos_tensor,
     const tensor::Tensor& mask,
     nn::KVCache* kv_cache,
     int layer_idx) {
+    tensor::Context& context = tensor::require_same_context(x, pos_tensor, mask);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const bool was_2d = (x.ndim() == 2);
     const int64_t B = was_2d ? 1 : x.size(0);
@@ -185,21 +185,21 @@ tensor::Tensor MossGPT2Attention::forward_full(
     tensor::Tensor q;
     tensor::Tensor k;
     tensor::Tensor v;
-    project_qkv(context, x, pos_tensor, q, k, v);
+    project_qkv(x, pos_tensor, q, k, v);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     tensor::Tensor attn_out = kv_cache
-        ? kv_cache->prefill_attention(context, layer_idx, q, k, v, scale, mask)
-        : nn::F::attention(context, q, k, v, mask, nullptr, scale, -1);
-    return finish_output(context, attn_out, S, B, was_2d);
+        ? kv_cache->prefill_attention(layer_idx, q, k, v, scale, mask)
+        : nn::F::attention(q, k, v, mask, nullptr, scale, -1);
+    return finish_output(attn_out, S, B, was_2d);
 }
 
 tensor::Tensor MossGPT2Attention::forward_decode(
-    tensor::Context& context,
     const tensor::Tensor& x,
     nn::KVCache& kv_cache,
     int layer_idx,
     const tensor::Tensor& pos_tensor,
     const tensor::Tensor& valid_len_tensor) {
+    tensor::Context& context = tensor::require_same_context(x, pos_tensor, valid_len_tensor);
     tensor::Context::BackendGuard guard = enter_backend(context);
     const bool was_2d = (x.ndim() == 2);
     const int64_t B = was_2d ? 1 : x.size(0);
@@ -207,17 +207,18 @@ tensor::Tensor MossGPT2Attention::forward_decode(
     tensor::Tensor q;
     tensor::Tensor k;
     tensor::Tensor v;
-    project_qkv(context, x, pos_tensor, q, k, v);
+    project_qkv(x, pos_tensor, q, k, v);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     tensor::Tensor attn_out = kv_cache.decode_attention(
-        context, layer_idx, q, k, v, pos_tensor, valid_len_tensor, scale);
-    return finish_output(context, attn_out, S, B, was_2d);
+        layer_idx, q, k, v, pos_tensor, valid_len_tensor, scale);
+    return finish_output(attn_out, S, B, was_2d);
 }
 
-tensor::Tensor MossGPT2MLP::forward(tensor::Context& context, const tensor::Tensor& x) {
+tensor::Tensor MossGPT2MLP::forward(const tensor::Tensor& x) {
+    tensor::Context& context = tensor::require_context(x);
     tensor::Context::BackendGuard guard = enter_backend(context);
-    tensor::Tensor h = fc_in.forward(context, x).gelu(); // activation_function == "gelu_new"
-    return fc_out.forward(context, h);
+    tensor::Tensor h = fc_in.forward(x).gelu(); // activation_function == "gelu_new"
+    return fc_out.forward(h);
 }
 
 void MossGPT2Block::configure(int hidden, int heads, float rope_base, float norm_eps, bool high_sensitivity) {
@@ -236,32 +237,32 @@ void MossGPT2Block::configure(int hidden, int heads, float rope_base, float norm
 }
 
 tensor::Tensor MossGPT2Block::forward_full(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     const tensor::Tensor& pos_tensor,
     const tensor::Tensor& mask,
     nn::KVCache* kv_cache,
     int layer_idx) {
+    tensor::Context& context = tensor::require_same_context(x_in, pos_tensor, mask);
     tensor::Context::BackendGuard guard = enter_backend(context);
     tensor::Tensor h = attn.forward_full(
-        context, ln1.forward(context, x_in), pos_tensor, mask, kv_cache, layer_idx);
+        ln1.forward(x_in), pos_tensor, mask, kv_cache, layer_idx);
     tensor::Tensor x = x_in + h;
-    tensor::Tensor f = mlp.forward(context, ln2.forward(context, x));
+    tensor::Tensor f = mlp.forward(ln2.forward(x));
     return x + f;
 }
 
 tensor::Tensor MossGPT2Block::forward_decode(
-    tensor::Context& context,
     const tensor::Tensor& x_in,
     nn::KVCache& kv_cache,
     int layer_idx,
     const tensor::Tensor& pos_tensor,
     const tensor::Tensor& valid_len_tensor) {
+    tensor::Context& context = tensor::require_same_context(x_in, pos_tensor, valid_len_tensor);
     tensor::Context::BackendGuard guard = enter_backend(context);
     tensor::Tensor h = attn.forward_decode(
-        context, ln1.forward(context, x_in), kv_cache, layer_idx, pos_tensor, valid_len_tensor);
+        ln1.forward(x_in), kv_cache, layer_idx, pos_tensor, valid_len_tensor);
     tensor::Tensor x = x_in + h;
-    tensor::Tensor f = mlp.forward(context, ln2.forward(context, x));
+    tensor::Tensor f = mlp.forward(ln2.forward(x));
     return x + f;
 }
 
@@ -364,9 +365,9 @@ struct MossTTSNanoLM::DecodeScratch {
             tensor::Tensor h = global_in;
             for (size_t i = 0; i < owner.global_layers.size(); ++i) {
                 h = owner.global_layers[i].forward_decode(
-                    ctx, h, *global_kv, static_cast<int>(i), pos_view, len_view);
+                    h, *global_kv, static_cast<int>(i), pos_view, len_view);
             }
-            global_out = owner.global_ln_f.forward(ctx, h);
+            global_out = owner.global_ln_f.forward(h);
             global_step_graph = exec.build(ctx, global_out, {.persistent = true});
             if (!global_step_graph.is_valid()) return false;
         }
@@ -381,9 +382,9 @@ struct MossTTSNanoLM::DecodeScratch {
             tensor::Tensor h = local_text_in;
             for (size_t i = 0; i < owner.local_layers.size(); ++i) {
                 h = owner.local_layers[i].forward_decode(
-                    ctx, h, *local_kv, static_cast<int>(i), pos_view, len_view);
+                    h, *local_kv, static_cast<int>(i), pos_view, len_view);
             }
-            h = owner.local_ln_f.forward(ctx, h);
+            h = owner.local_ln_f.forward(h);
             ggml_tensor* logits_raw = nn::functional::detail::linear(
                 ctx.native_handle(), h.as_ggml_2d(), text_cand_head, nullptr, b, policy);
             local_text_out = tensor::Tensor::from_ggml(ctx, logits_raw, {1, 2});
@@ -406,9 +407,9 @@ struct MossTTSNanoLM::DecodeScratch {
             tensor::Tensor h = local_audio_ins[idx];
             for (size_t i = 0; i < owner.local_layers.size(); ++i) {
                 h = owner.local_layers[i].forward_decode(
-                    ctx, h, *local_kv, static_cast<int>(i), pos_view, len_view);
+                    h, *local_kv, static_cast<int>(i), pos_view, len_view);
             }
-            h = owner.local_ln_f.forward(ctx, h);
+            h = owner.local_ln_f.forward(h);
             ggml_tensor* head_w = owner.audio_embeddings[idx].weight.tensor();
             ggml_tensor* logits_raw = nn::functional::detail::linear(
                 ctx.native_handle(), h.as_ggml_2d(), head_w, nullptr, b, policy);
@@ -588,10 +589,10 @@ MossLMGenerateResult MossTTSNanoLM::generate(
 
             for (size_t i = 0; i < global_layers.size(); ++i) {
                 x = global_layers[i].forward_full(
-                    ctx, x, pos_t, mask_t, scratch_->global_kv.get(), static_cast<int>(i));
+                    x, pos_t, mask_t, scratch_->global_kv.get(), static_cast<int>(i));
             }
             tensor::Tensor last_x = x.slice(0, prompt_len - 1, prompt_len); // [1, D]
-            tensor::Tensor out_h = global_ln_f.forward(ctx, last_x);
+            tensor::Tensor out_h = global_ln_f.forward(last_x);
 
             runtime::Executor ex(target_backend, workspace, policy);
             runtime::Graph graph = ex.build(ctx, out_h);

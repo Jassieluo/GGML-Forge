@@ -33,11 +33,12 @@ ggml_tensor* pad3d(
 } // namespace detail
 
 tensor::Tensor pad1d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pad_nd_config& config) {
     if (!input.defined() || (input.ndim() != 2 && input.ndim() != 3)) {
         throw std::invalid_argument("nn::F::pad1d: expected [C, L] or [B, C, L]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     ggml_tensor* raw = (input.ndim() == 3) ? input.as_ggml_3d() : input.as_ggml_2d();
     ggml_tensor* out = detail::pad1d(ctx.native_handle(), raw, config, ctx.backend());
     if (!out) throw std::runtime_error("nn::F::pad1d returned nullptr");
@@ -47,11 +48,12 @@ tensor::Tensor pad1d(
 }
 
 tensor::Tensor pad2d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pad_nd_config& config) {
     if (!input.defined() || (input.ndim() != 3 && input.ndim() != 4)) {
         throw std::invalid_argument("nn::F::pad2d: expected [C, H, W] or [B, C, H, W]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     ggml_tensor* raw = (input.ndim() == 4) ? input.as_ggml_4d() : input.as_ggml_3d();
     ggml_tensor* out = detail::pad2d(ctx.native_handle(), raw, config, ctx.backend());
     if (!out) throw std::runtime_error("nn::F::pad2d returned nullptr");
@@ -62,11 +64,12 @@ tensor::Tensor pad2d(
 }
 
 tensor::Tensor pad3d(
-    tensor::Context& ctx, const tensor::Tensor& input,
+    const tensor::Tensor& input,
     const ggml_ops_ext::ops_pad_nd_config& config) {
     if (!input.defined() || (input.ndim() != 4 && input.ndim() != 5)) {
         throw std::invalid_argument("nn::F::pad3d: expected [C, D, H, W] or [B, C, D, H, W]");
     }
+    tensor::Context& ctx = tensor::require_context(input);
     const bool has_batch = (input.ndim() == 5);
     const int64_t B = has_batch ? input.size(0) : 1;
     const int64_t C = input.size(has_batch ? 1 : 0);

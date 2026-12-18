@@ -7,8 +7,8 @@
 namespace gpt_sovits::vits {
 namespace {
 
-tensor::Tensor conv1d_tc(nn::Conv1d& conv, tensor::Context& context, const tensor::Tensor& x_tc) {
-    return conv.forward(context, x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
+tensor::Tensor conv1d_tc(nn::Conv1d& conv, const tensor::Tensor& x_tc) {
+    return conv.forward(x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
 }
 
 } // namespace
@@ -26,7 +26,7 @@ tensor::Tensor TimestepEmbedding::forward(tensor::Context& context, float value,
     }
     tensor::Tensor encoded = context.constant<float>(
         "vits.timestep", {frequency_dim}, frequencies);
-    return second.forward(context, first.forward(context, encoded).silu());
+    return second.forward(first.forward(encoded).silu());
 }
 
 ConvNeXtV2Block::ConvNeXtV2Block() {
@@ -36,17 +36,17 @@ ConvNeXtV2Block::ConvNeXtV2Block() {
 }
 
 tensor::Tensor ConvNeXtV2Block::forward(
-    tensor::Context& context,
     const tensor::Tensor& x,
     int intermediate_dim
 ) {
+    tensor::Context& context = tensor::require_context(x);
     ggml_context* ctx = context.native_handle();
     tensor::Tensor residual = x;
-    tensor::Tensor value = conv1d_tc(depthwise, context, x);
-    value = norm.forward(context, value);
-    value = pointwise_in.forward(context, value);
+    tensor::Tensor value = conv1d_tc(depthwise, x);
+    value = norm.forward(value);
+    value = pointwise_in.forward(value);
     nn::GELU gelu_erf(false);
-    value = gelu_erf.forward(context, value);
+    value = gelu_erf.forward(value);
 
     ggml_tensor* val_raw = value.as_ggml_2d();
     ggml_tensor* squared = ggml_sqr(ctx, val_raw);
@@ -61,7 +61,7 @@ tensor::Tensor ConvNeXtV2Block::forward(
         ggml_add(ctx, modulated, ggml_repeat(ctx, grn_beta.tensor(), modulated)),
         val_raw);
     tensor::Tensor out_t = tensor::Tensor::from_ggml(context, grn_out, value.shape());
-    return residual + pointwise_out.forward(context, out_t);
+    return residual + pointwise_out.forward(out_t);
 }
 
 PositionConvolution::PositionConvolution() {
@@ -71,20 +71,20 @@ PositionConvolution::PositionConvolution() {
     second.padding = 15;
 }
 
-tensor::Tensor PositionConvolution::forward(tensor::Context& context, const tensor::Tensor& x) {
-    tensor::Tensor h = nn::F::mish(context, conv1d_tc(first, context, x));
-    return nn::F::mish(context, conv1d_tc(second, context, h));
+tensor::Tensor PositionConvolution::forward(const tensor::Tensor& x) {
+    tensor::Tensor h = nn::F::mish(conv1d_tc(first, x));
+    return nn::F::mish(conv1d_tc(second, h));
 }
 
 AdaLNFinal::AdaLNFinal() = default;
 
 tensor::Tensor AdaLNFinal::forward(
-    tensor::Context& context,
     const tensor::Tensor& x,
     const tensor::Tensor& embedding,
     int dimension
 ) {
-    tensor::Tensor projected = linear.forward(context, embedding.silu()).reshape({1, 2 * dimension});
+    tensor::Context& context = tensor::require_same_context(x, embedding);
+    tensor::Tensor projected = linear.forward(embedding.silu()).reshape({1, 2 * dimension});
     std::vector<tensor::Tensor> parts = projected.chunk(2, -1);
     ggml_tensor* norm_raw = ggml_norm(context.native_handle(), x.as_ggml_2d(), 1e-6f);
     tensor::Tensor normalized = tensor::Tensor::from_ggml(context, norm_raw, x.shape());
@@ -131,68 +131,65 @@ tensor::Tensor FlowMatchingEstimator::embed_time(tensor::Context& context, float
 }
 
 tensor::Tensor FlowMatchingEstimator::encode_text(
-    tensor::Context& context,
     const tensor::Tensor& text,
     int64_t sequence_length
 ) {
+    tensor::Context& context = tensor::require_context(text);
     tensor::Tensor encoded =
         text + nn::F::sinusoidal_position_embedding(context, sequence_length, 512);
     for (ConvNeXtV2Block& block : text_blocks) {
-        encoded = block.forward(context, encoded, 1024);
+        encoded = block.forward(encoded, 1024);
     }
     return encoded;
 }
 
 tensor::Tensor FlowMatchingEstimator::trunk(
-    tensor::Context& context,
     const tensor::Tensor& state,
     const tensor::Tensor& prompt,
     const tensor::Tensor& text
 ) {
     tensor::Tensor input = tensor::Tensor::cat({state, prompt, text}, 1);
-    tensor::Tensor hidden = input_projection.forward(context, input);
-    return hidden + position_convolution.forward(context, hidden);
+    tensor::Tensor hidden = input_projection.forward(input);
+    return hidden + position_convolution.forward(hidden);
 }
 
 tensor::Tensor FlowMatchingEstimator::run_blocks(
-    tensor::Context& context,
     const tensor::Tensor& hidden,
     const tensor::Tensor& condition,
     const tensor::Tensor& positions,
     int start_block,
     int end_block
 ) {
+    (void)tensor::require_same_context(hidden, condition, positions);
     const int n_blocks = static_cast<int>(transformer_blocks.size());
     const int begin = std::max(0, start_block);
     const int end = std::min(n_blocks, end_block);
     tensor::Tensor h = hidden;
     for (int i = begin; i < end; ++i) {
         h = transformer_blocks[static_cast<size_t>(i)].forward(
-            context, h, condition, tensor::Tensor{}, positions);
+            h, condition, tensor::Tensor{}, positions);
     }
     return h;
 }
 
 tensor::Tensor FlowMatchingEstimator::head(
-    tensor::Context& context,
     const tensor::Tensor& hidden,
     const tensor::Tensor& condition
 ) {
-    tensor::Tensor h = final_norm.forward(context, hidden, condition, 1024);
-    return output_projection.forward(context, h);
+    tensor::Tensor h = final_norm.forward(hidden, condition, 1024);
+    return output_projection.forward(h);
 }
 
 tensor::Tensor FlowMatchingEstimator::velocity(
-    tensor::Context& context,
     const tensor::Tensor& state,
     const tensor::Tensor& prompt,
     const tensor::Tensor& condition,
     const tensor::Tensor& text,
     const tensor::Tensor& positions
 ) {
-    tensor::Tensor hidden = trunk(context, state, prompt, text);
-    hidden = run_blocks(context, hidden, condition, positions, 0, num_blocks());
-    return head(context, hidden, condition);
+    tensor::Tensor hidden = trunk(state, prompt, text);
+    hidden = run_blocks(hidden, condition, positions, 0, num_blocks());
+    return head(hidden, condition);
 }
 
 } // namespace gpt_sovits::vits

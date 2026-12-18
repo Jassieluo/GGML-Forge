@@ -38,7 +38,6 @@ struct BertModel : public nn::Module {
     bool load(const std::string& path, ggml_backend_t backend);
     bool read_metadata(const struct gguf_context* ctx_gguf);
     tensor::Tensor forward(
-        tensor::Context& context,
         const tensor::Tensor& input_ids,
         const tensor::Tensor& position_ids,
         const tensor::Tensor& token_type_ids);
