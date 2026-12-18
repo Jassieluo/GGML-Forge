@@ -2,11 +2,11 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <vector>
 #include <string>
 #include <mutex>
-#include <shared_mutex>
 #include <memory>
 #include <unordered_map>
 #include <atomic>
@@ -20,13 +20,36 @@ struct registered_backend {
     std::vector<ops_kernel_entry> kernels;
 };
 
+static constexpr int kNumVirtOps =
+    static_cast<int>(GGML_OP_OPS_VIRT_COUNT) - static_cast<int>(GGML_OP_OPS_VIRT_BASE);
+
+// Immutable, atomically published view of the registry. Registration only
+// happens while backend libraries load, so rebuilding a snapshot per
+// registration is cheap. Dispatch reads the snapshot without a lock and finds
+// candidate kernels by virtual op id instead of scanning the whole table.
+struct registry_snapshot {
+    struct backend_view {
+        std::string name_prefix;
+        const std::vector<ops_kernel_entry>* kernels = nullptr;
+        std::array<std::vector<const ops_kernel_entry*>, kNumVirtOps> by_op;
+    };
+    std::vector<backend_view> backends;
+};
+
 static std::deque<registered_backend> g_registered_backends;
-static std::shared_mutex g_registry_mutex;
+static std::mutex g_registry_mutex;
+static std::vector<std::unique_ptr<registry_snapshot>> g_registry_snapshots;
+static std::atomic<const registry_snapshot*> g_registry_snapshot{nullptr};
 static std::mutex g_hook_mutex;
 static size_t g_hook_users = 0;
 static std::mutex g_backend_lanes_mutex;
 static std::unordered_map<ggml_backend_t, std::weak_ptr<std::recursive_mutex>> g_backend_lanes;
 static thread_local bool tl_ops_vtable_failed = false;
+// Backends whose execution lane is already held by this thread (graph compute
+// wrappers take the lane once per graph; vtable adapters must not relock it).
+static thread_local std::vector<ggml_backend_t> tl_lane_held;
+
+static bool lane_held_by_this_thread(ggml_backend_t backend);
 
 #include "ggml-ops-ext-bridge.h"
 
@@ -47,34 +70,77 @@ static std::shared_ptr<std::recursive_mutex> backend_lane(ggml_backend_t backend
     return lane;
 }
 
-static const registered_backend* find_ops_backend_locked(const char* backend_name) {
-    if (!backend_name) return nullptr;
-    for (const auto& iface : g_registered_backends) {
-        const size_t prefix_len = iface.name_prefix.size();
-        if (std::strncmp(backend_name, iface.name_prefix.c_str(), prefix_len) == 0) {
-            return &iface;
+static std::unique_ptr<registry_snapshot> build_registry_snapshot() {
+    auto snapshot = std::make_unique<registry_snapshot>();
+    snapshot->backends.reserve(g_registered_backends.size());
+    for (const auto& registered : g_registered_backends) {
+        registry_snapshot::backend_view view;
+        view.name_prefix = registered.name_prefix;
+        view.kernels = &registered.kernels;
+        for (const auto& kernel : registered.kernels) {
+            const int index = kernel.op_id - static_cast<int>(GGML_OP_OPS_VIRT_BASE);
+            if (index >= 0 && index < kNumVirtOps) {
+                view.by_op[index].push_back(&kernel);
+            }
+        }
+        for (auto& candidates : view.by_op) {
+            std::stable_sort(candidates.begin(), candidates.end(),
+                             [](const ops_kernel_entry* a, const ops_kernel_entry* b) {
+                                 return a->priority > b->priority;
+                             });
+        }
+        snapshot->backends.push_back(std::move(view));
+    }
+    return snapshot;
+}
+
+static const registry_snapshot::backend_view* find_ops_backend(
+    const registry_snapshot* snapshot,
+    const char* backend_name
+) {
+    if (!snapshot || !backend_name) return nullptr;
+    for (const auto& view : snapshot->backends) {
+        const size_t prefix_len = view.name_prefix.size();
+        if (std::strncmp(backend_name, view.name_prefix.c_str(), prefix_len) == 0) {
+            return &view;
         }
     }
     return nullptr;
 }
 
 static const ops_kernel_entry* select_kernel(
-    const registered_backend* ops_backend,
+    const registry_snapshot::backend_view* ops_backend,
     const ops_request& request,
     ops_probe_result* selected_probe = nullptr
 ) {
     if (!ops_backend) return nullptr;
     const ops_kernel_entry* selected = nullptr;
     ops_probe_result best_probe;
-    for (const auto& kernel : ops_backend->kernels) {
-        if (kernel.op_id != request.op_id || !kernel.execute) continue;
-        const ops_probe_result probe = kernel.probe
-            ? kernel.probe(request)
-            : ops_probe_result(true);
-        if (!probe.supported) continue;
-        if (!selected || kernel.priority > selected->priority) {
-            selected = &kernel;
-            best_probe = probe;
+    const int index = request.op_id - static_cast<int>(GGML_OP_OPS_VIRT_BASE);
+    if (index >= 0 && index < kNumVirtOps) {
+        for (const ops_kernel_entry* kernel : ops_backend->by_op[index]) {
+            if (!kernel->execute) continue;
+            const ops_probe_result probe = kernel->probe
+                ? kernel->probe(request)
+                : ops_probe_result(true);
+            if (!probe.supported) continue;
+            if (!selected || kernel->priority > selected->priority) {
+                selected = kernel;
+                best_probe = probe;
+            }
+        }
+    } else if (ops_backend->kernels) {
+        // Compatibility: kernels may also be registered for standard ggml op ids.
+        for (const auto& kernel : *ops_backend->kernels) {
+            if (kernel.op_id != request.op_id || !kernel.execute) continue;
+            const ops_probe_result probe = kernel.probe
+                ? kernel.probe(request)
+                : ops_probe_result(true);
+            if (!probe.supported) continue;
+            if (!selected || kernel.priority > selected->priority) {
+                selected = &kernel;
+                best_probe = probe;
+            }
         }
     }
     if (selected_probe) *selected_probe = best_probe;
@@ -104,7 +170,7 @@ static bool ops_ext_supports_impl(
 
 bool register_ops_backend(const ops_backend_registration& registration) {
     if (!registration.backend_name_prefix || !registration.kernels || registration.n_kernels <= 0) return false;
-    std::unique_lock<std::shared_mutex> lock(g_registry_mutex);
+    std::lock_guard<std::mutex> lock(g_registry_mutex);
     for (const auto& registered : g_registered_backends) {
         if (registered.name_prefix == registration.backend_name_prefix) {
             return false;
@@ -114,6 +180,8 @@ bool register_ops_backend(const ops_backend_registration& registration) {
     backend.name_prefix = registration.backend_name_prefix;
     backend.kernels.assign(registration.kernels, registration.kernels + registration.n_kernels);
     g_registered_backends.push_back(std::move(backend));
+    g_registry_snapshots.push_back(build_registry_snapshot());
+    g_registry_snapshot.store(g_registry_snapshots.back().get(), std::memory_order_release);
     return true;
 }
 
@@ -130,8 +198,9 @@ ops_probe_result probe_ops_kernel(
 
 ops_probe_result probe_ops_kernel(const ops_request& request) {
     if (!request.device) return { false, 0, "device is null" };
-    std::shared_lock<std::shared_mutex> lock(g_registry_mutex);
-    const registered_backend* backend = find_ops_backend_locked(ggml_backend_dev_name(request.device));
+    const registry_snapshot* snapshot = g_registry_snapshot.load(std::memory_order_acquire);
+    const registry_snapshot::backend_view* backend =
+        find_ops_backend(snapshot, ggml_backend_dev_name(request.device));
     ops_probe_result probe;
     if (!select_kernel(backend, request, &probe)) {
         return { false, 0, "no compatible kernel" };
@@ -151,8 +220,9 @@ static ops_status execute_ops_kernel_impl(ggml_backend_t backend, struct ggml_te
     };
     ops_kernel_entry selected_kernel{};
     {
-        std::shared_lock<std::shared_mutex> lock(g_registry_mutex);
-        const registered_backend* registered = find_ops_backend_locked(ggml_backend_name(backend));
+        const registry_snapshot* snapshot = g_registry_snapshot.load(std::memory_order_acquire);
+        const registry_snapshot::backend_view* registered =
+            find_ops_backend(snapshot, ggml_backend_name(backend));
         const ops_kernel_entry* kernel = select_kernel(registered, request);
         if (!kernel) {
             return ops_status::error(ops_status_code::not_handled, "no compatible kernel");
@@ -163,7 +233,7 @@ static ops_status execute_ops_kernel_impl(ggml_backend_t backend, struct ggml_te
     // Backend kernels may throw (e.g. sycl::exception at submit); letting that
     // unwind through the extern "C" graph-compute boundary aborts the process.
     try {
-        if (take_lane) {
+        if (take_lane && !lane_held_by_this_thread(backend)) {
             ops_backend_lane_guard lane(backend);
             return selected_kernel.execute(context, node);
         }
@@ -181,16 +251,33 @@ ops_status execute_ops_kernel(ggml_backend_t backend, struct ggml_tensor* node) 
     return execute_ops_kernel_impl(backend, node, true);
 }
 
+static bool lane_held_by_this_thread(ggml_backend_t backend) {
+    for (ggml_backend_t held : tl_lane_held) {
+        if (held == backend) return true;
+    }
+    return false;
+}
+
 ops_backend_lane_guard::ops_backend_lane_guard(ggml_backend_t backend) {
     if (!backend) return;
     auto lane = backend_lane(backend);
+    backend_ = backend;
     lane_ = lane.get();
     owner_ = std::move(lane);
     static_cast<std::recursive_mutex*>(lane_)->lock();
+    tl_lane_held.push_back(backend);
 }
 
 ops_backend_lane_guard::~ops_backend_lane_guard() {
-    if (lane_) static_cast<std::recursive_mutex*>(lane_)->unlock();
+    if (lane_) {
+        for (auto it = tl_lane_held.begin(); it != tl_lane_held.end(); ++it) {
+            if (*it == backend_) {
+                tl_lane_held.erase(it);
+                break;
+            }
+        }
+        static_cast<std::recursive_mutex*>(lane_)->unlock();
+    }
 }
 
 static bool graph_has_virtual_ops(struct ggml_cgraph* graph) {
@@ -254,8 +341,11 @@ enum ggml_status ops_backend_sched_graph_compute(ggml_backend_sched_t sched,
         lanes.push_back(backend_lane(backend));
         lanes.back()->lock();
     }
+    const size_t lane_mark = tl_lane_held.size();
+    for (ggml_backend_t backend : backends) tl_lane_held.push_back(backend);
     tl_ops_vtable_failed = false;
     const enum ggml_status status = ggml_backend_sched_graph_compute(sched, graph);
+    tl_lane_held.resize(lane_mark);
     for (auto it = lanes.rbegin(); it != lanes.rend(); ++it) (*it)->unlock();
     if (tl_ops_vtable_failed) {
         tl_ops_vtable_failed = false;

@@ -121,6 +121,14 @@ forge_add_unit_test(
     ENABLE_SYCL_COMPILE
     NO_CTEST
 )
+forge_add_unit_test(
+    TARGET benchmark_dispatch
+    SOURCES benchmarks/benchmark_dispatch.cpp
+    INCLUDES ${_ops_common_includes}
+    ENABLE_OPS_BACKENDS
+    ENABLE_SYCL_COMPILE
+    NO_CTEST
+)
 
 # Focused development target for Forge-owned operators (used by *-ops-dev preset).
 add_custom_target(forge-ops-dev DEPENDS ${_ops_dev_targets})

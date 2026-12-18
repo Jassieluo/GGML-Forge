@@ -13,9 +13,10 @@ and an optional output tensor, so graph-time probes validate output dtype and
 shape while pre-build capability queries may omit the output.
 
 Each backend registers named kernels with a priority, probe, and execute
-function. Register kernels before acquiring the ops hook. The registry is
-guarded by a shared mutex: dispatch takes a short shared lock to select a
-kernel, then runs it unlocked. Kernel execution receives an
+function. Registration publishes an immutable registry snapshot atomically: a
+per-backend, per-op-id candidate index sorted by priority. Dispatch reads the
+snapshot without a lock and looks candidates up by virtual op id instead of
+scanning the whole kernel table. Kernel execution receives an
 `ops_execution_context`; streams, scratch memory, and thread counts belong to
 the backend instance or execution lane, never a process-global kernel cache.
 
@@ -76,13 +77,15 @@ and the contract carries width, height, depth, channels, groups, and batch.
 
 ## Concurrency
 
-The kernel registry is process-wide and shared by all runtimes. The ops runtime
-has no process-global prepared-weight cache; model-specific immutable
-transforms belong to the model instance. `ops_backend_graph_compute` assigns
-an execution lane to each backend instance: sessions sharing one backend are
-serialized for the whole graph, while distinct backend instances and
-heterogeneous devices remain concurrent. Custom kernel dispatch reuses the
-same recursive lane.
+The kernel registry is process-wide; every registration atomically publishes a
+new immutable snapshot shared by all runtimes. The ops runtime has no
+process-global prepared-weight cache; model-specific immutable transforms
+belong to the model instance. `ops_backend_graph_compute` assigns an execution
+lane to each backend instance: sessions sharing one backend are serialized for
+the whole graph, while distinct backend instances and heterogeneous devices
+remain concurrent. Custom kernel dispatch reuses the same recursive lane; when
+the calling thread already holds it (the normal graph-compute path), nested
+vtable adapters do not relock it.
 
 ## Development build and validation
 

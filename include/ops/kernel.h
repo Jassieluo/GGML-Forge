@@ -60,6 +60,7 @@ class ops_backend_lane_guard {
     ops_backend_lane_guard& operator=(const ops_backend_lane_guard&) = delete;
 
   private:
+    ggml_backend_t backend_ = nullptr;
     void* lane_ = nullptr;
     std::shared_ptr<void> owner_;
 };
