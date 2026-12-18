@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include "io/fs.h"
 #include <iostream>
 #include <memory>
 #include <string>
@@ -145,7 +146,7 @@ int main(int argc, char** argv) {
     uint32_t ref_sr = 0;
     std::string media_err;
     if (!domains::audio::load_wav_mono(
-            std::filesystem::u8path(ref_audio_path), ref_wav, ref_sr, media_err)) {
+            io::utf8_to_path(ref_audio_path), ref_wav, ref_sr, media_err)) {
         std::cerr << "Failed to load reference WAV: " << media_err << '\n';
         return 1;
     }
@@ -202,7 +203,7 @@ int main(int argc, char** argv) {
     }
     const double rms = std::sqrt(sum_sq / std::max<size_t>(1, audio_vec.size()));
 
-    const std::filesystem::path out_p = std::filesystem::u8path(output_path);
+    const std::filesystem::path out_p = io::utf8_to_path(output_path);
     if (out_p.has_parent_path()) std::filesystem::create_directories(out_p.parent_path());
     std::string io_err;
     if (!domains::audio::save_wav_pcm16_mono(out_p, audio_vec.data(), audio_vec.size(), static_cast<uint32_t>(sample_rate), io_err)) {

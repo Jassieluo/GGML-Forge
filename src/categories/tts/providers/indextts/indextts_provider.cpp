@@ -3,7 +3,9 @@
 
 #include "domains/audio/io/audio_io.h"
 #include "domains/audio/transforms/resample.h"
+#include "io/fs.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 #include "ops/ops.h"
 #include "providers/indextts/frontend/audio_features.h"
 #include "providers/indextts/frontend/tiktoken_tokenizer.h"
@@ -88,7 +90,7 @@ struct IndexTTSSharedState {
     ggml_backend_t s2mel_backend = nullptr;
     ggml_backend_t bigvgan_backend = nullptr;
 
-    nn::WorkspacePool workspaces;
+    runtime::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
 
@@ -221,7 +223,7 @@ private:
         std::vector<float> emo_wav;
         uint32_t emo_sr = 0;
         std::string err;
-        if (!domains::audio::load_wav_mono(std::filesystem::u8path(emo_path), emo_wav, emo_sr, err)) {
+        if (!domains::audio::load_wav_mono(io::utf8_to_path(emo_path), emo_wav, emo_sr, err)) {
             std::cerr << "[IndexTTS] Failed to load emo_audio '" << emo_path << "': " << err << '\n';
             return false;
         }

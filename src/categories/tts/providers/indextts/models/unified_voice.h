@@ -1,7 +1,8 @@
-#pragma once
+﻿#pragma once
 
 #include "nn/nn.h"
 #include "providers/indextts/models/common.h"
+#include "runtime/workspace.h"
 
 #include <functional>
 #include <memory>
@@ -55,159 +56,207 @@ struct GPTGenerateResult {
     bool hit_eos = false;
 };
 
-struct EmoConformerAttn : public nn::Module<EmoConformerAttn> {
-    nn::Linear& q = submodule<nn::Linear>("q");
-    nn::Linear& k = submodule<nn::Linear>("k");
-    nn::Linear& v = submodule<nn::Linear>("v");
-    nn::Linear& out = submodule<nn::Linear>("out");
-    nn::Linear& pos = submodule<nn::Linear>("pos");
-    nn::Parameter& pbu = parameter("pbu", nn::Parameter::required());
-    nn::Parameter& pbv = parameter("pbv", nn::Parameter::required());
+struct EmoConformerAttn : public nn::Module {
+    nn::Linear q;
+    nn::Linear k;
+    nn::Linear v;
+    nn::Linear out;
+    nn::Linear pos;
+    nn::Parameter pbu = nn::Parameter::required();
+    nn::Parameter pbv = nn::Parameter::required();
     int n_head = 4;
     int d_k = 128;
 
+    NN_MODULE(q, k, v, out, pos, pbu, pbv)
+
+    EmoConformerAttn() = default;
     EmoConformerAttn(int h, int dk) : n_head(h), d_k(dk) {}
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* pos_emb);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& pos_emb);
 };
 
-struct EmoConformerConv : public nn::Module<EmoConformerConv> {
-    nn::Conv1d& pw1 = submodule<nn::Conv1d>("pw1");
-    nn::Conv1d& dw = submodule<nn::Conv1d>("dw");
-    nn::LayerNorm& ln;
-    nn::Conv1d& pw2 = submodule<nn::Conv1d>("pw2");
+struct EmoConformerConv : public nn::Module {
+    nn::Conv1d pw1;
+    nn::Conv1d dw;
+    nn::LayerNorm ln;
+    nn::Conv1d pw2;
     int dim = 512;
 
+    NN_MODULE(pw1, dw, ln, pw2)
+
+    EmoConformerConv() = default;
     explicit EmoConformerConv(int d)
-        : ln(submodule<nn::LayerNorm>("ln", 1e-5f)), dim(d) {
+        : ln(1e-5f), dim(d) {
         pw1.stride = 1; pw1.padding = 0;
         dw.stride = 1; dw.padding = 7; dw.groups = d;
         pw2.stride = 1; pw2.padding = 0;
     }
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
 };
 
-struct EmoConformerFFN : public nn::Module<EmoConformerFFN> {
-    nn::Linear& w1 = submodule<nn::Linear>("w1");
-    nn::Linear& w2 = submodule<nn::Linear>("w2");
+struct EmoConformerFFN : public nn::Module {
+    nn::Linear w1;
+    nn::Linear w2;
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x) {
-        ggml_context* ctx = context.native_handle();
-        return w2.forward(context, ggml_silu(ctx, w1.forward(context, x)));
+    NN_MODULE(w1, w2)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x) {
+        return w2.forward(context, w1.forward(context, x).silu());
     }
 };
 
-struct EmoConformerLayer : public nn::Module<EmoConformerLayer> {
-    nn::LayerNorm& nm;
-    EmoConformerAttn& sa;
-    nn::LayerNorm& nc;
-    EmoConformerConv& cm;
-    nn::LayerNorm& nf;
-    EmoConformerFFN& ff = submodule<EmoConformerFFN>("ff");
-    nn::LayerNorm& no;
+struct EmoConformerLayer : public nn::Module {
+    nn::LayerNorm nm{1e-5f};
+    EmoConformerAttn sa;
+    nn::LayerNorm nc{1e-5f};
+    EmoConformerConv cm;
+    nn::LayerNorm nf{1e-5f};
+    EmoConformerFFN ff;
+    nn::LayerNorm no{1e-5f};
 
+    NN_MODULE(nm, sa, nc, cm, nf, ff, no)
+
+    EmoConformerLayer() = default;
     EmoConformerLayer(int d, int h)
-        : nm(submodule<nn::LayerNorm>("nm", 1e-5f)),
-          sa(submodule<EmoConformerAttn>("sa", h, d / h)),
-          nc(submodule<nn::LayerNorm>("nc", 1e-5f)),
-          cm(submodule<EmoConformerConv>("cm", d)),
-          nf(submodule<nn::LayerNorm>("nf", 1e-5f)),
-          no(submodule<nn::LayerNorm>("no", 1e-5f)) {}
+        : sa(h, d / h),
+          cm(d) {}
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* pos_emb, ggml_backend_t backend);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& pos_emb);
 };
 
-struct EmoPerceiverLayer : public nn::Module<EmoPerceiverLayer> {
-    nn::Linear& q = submodule<nn::Linear>("q");
-    nn::Linear& kv = submodule<nn::Linear>("kv");
-    nn::Linear& out = submodule<nn::Linear>("out");
-    nn::Linear& ff1 = submodule<nn::Linear>("ff1");
-    nn::Linear& ff2 = submodule<nn::Linear>("ff2");
+struct EmoPerceiverLayer : public nn::Module {
+    nn::Linear q;
+    nn::Linear kv;
+    nn::Linear out;
+    nn::Linear ff1;
+    nn::Linear ff2;
     int heads = 4;
     int dim_head = 64;
 
+    NN_MODULE(q, kv, out, ff1, ff2)
+
+    EmoPerceiverLayer() = default;
     EmoPerceiverLayer(int h, int dh) : heads(h), dim_head(dh) {}
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* latents, ggml_tensor* ctx_feat);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& latents,
+        const tensor::Tensor& ctx_feat);
 };
 
-struct GPT2Block : public nn::Module<GPT2Block> {
-    nn::LayerNorm& ln1;
-    nn::Linear& c_attn = submodule<nn::Linear>("c_attn");
-    nn::Linear& c_proj = submodule<nn::Linear>("c_proj");
-    nn::LayerNorm& ln2;
-    nn::Linear& fc = submodule<nn::Linear>("fc");
-    nn::Linear& fcp = submodule<nn::Linear>("fcp");
+struct GPT2Block : public nn::Module {
+    nn::LayerNorm ln1;
+    nn::Linear c_attn;
+    nn::Linear c_proj;
+    nn::LayerNorm ln2;
+    nn::Linear fc;
+    nn::Linear fcp;
 
     int n_head = 20;
     int head_dim = 64;
     int dim = 1280;
 
+    NN_MODULE(ln1, c_attn, c_proj, ln2, fc, fcp)
+
+    GPT2Block() = default;
     GPT2Block(int d, int h, float eps)
-        : ln1(submodule<nn::LayerNorm>("ln1", eps)),
-          ln2(submodule<nn::LayerNorm>("ln2", eps)),
+        : ln1(eps),
+          ln2(eps),
           n_head(h), head_dim(d / h), dim(d) {}
 
-    ggml_tensor* forward_full(
-        nn::Context& context,
-        ggml_tensor* x,
-        ggml_tensor* mask,
+    tensor::Tensor forward_full(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& mask,
         nn::KVCache* kv,
-        int layer_idx,
-        ggml_backend_t backend
+        int layer_idx
     );
 
-    ggml_tensor* forward_decode(
-        nn::Context& context,
-        ggml_tensor* x,
+    tensor::Tensor forward_decode(
+        tensor::Context& context,
+        const tensor::Tensor& x,
         nn::KVCache& kv,
         int layer_idx,
-        ggml_tensor* pos_tensor,
-        ggml_tensor* valid_len_tensor,
-        ggml_backend_t backend
+        const tensor::Tensor& pos_tensor,
+        const tensor::Tensor& valid_len_tensor
     );
 };
 
-struct HostEmbHolder : public nn::Module<HostEmbHolder> {
-    nn::Parameter& weight = parameter("weight", nn::Parameter::optional());
+struct HostEmbHolder : public nn::Module {
+    nn::Parameter weight = nn::Parameter::optional();
+
+    NN_MODULE(weight)
 };
 
-class IndexUnifiedVoiceModel final : public nn::Module<IndexUnifiedVoiceModel> {
+class IndexUnifiedVoiceModel final : public nn::Module {
 public:
-    nn::Linear& spk_proj = submodule<nn::Linear>("spk_proj");
+    nn::Linear spk_proj;
 
     // Emo Conformer
-    nn::Conv2d& ec_conv = submodule<nn::Conv2d>("ec_conv");
-    nn::Linear& ec_out = submodule<nn::Linear>("ec_out");
-    nn::Parameter& ec_pe = parameter("ec_pe", nn::Parameter::required());
-    nn::ModuleList<EmoConformerLayer>& ec_layers = submodule<nn::ModuleList<EmoConformerLayer>>("ec");
-    nn::LayerNorm& ec_norm;
+    nn::Conv2d ec_conv;
+    nn::Linear ec_out;
+    nn::Parameter ec_pe = nn::Parameter::required();
+    std::vector<EmoConformerLayer> ec_layers;
+    nn::LayerNorm ec_norm;
 
     // Emo Perceiver
-    nn::Linear& ep_pc = submodule<nn::Linear>("ep_pc");
-    nn::Parameter& ep_lat = parameter("ep_lat", nn::Parameter::required());
-    nn::ModuleList<EmoPerceiverLayer>& ep_layers = submodule<nn::ModuleList<EmoPerceiverLayer>>("ep");
-    nn::Parameter& ep_gamma = parameter("ep_gamma", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::norm_affine));
+    nn::Linear ep_pc;
+    nn::Parameter ep_lat = nn::Parameter::required();
+    std::vector<EmoPerceiverLayer> ep_layers;
+    nn::Parameter ep_gamma = nn::Parameter::required(
+        std::nullopt, nn::Parameter::Usage::norm_affine);
 
-    nn::Linear& emovec_layer = submodule<nn::Linear>("ev_l1");
-    nn::Linear& emo_layer = submodule<nn::Linear>("ev_l2");
+    nn::Linear emovec_layer;
+    nn::Linear emo_layer;
 
     // Host-resident embedding & emotion tables (schema-declared; loaded to Host RAM)
-    HostEmbHolder& txt_emb = submodule<HostEmbHolder>("txt_emb");
-    HostEmbHolder& lang_emb = submodule<HostEmbHolder>("lang_emb");
-    HostEmbHolder& mel_emb = submodule<HostEmbHolder>("mel_emb");
-    HostEmbHolder& txt_pe = submodule<HostEmbHolder>("txt_pe");
-    HostEmbHolder& mel_pe = submodule<HostEmbHolder>("mel_pe");
-    nn::Parameter& emo_spk_mat = parameter("emo_spk_mat", nn::Parameter::optional());
-    nn::Parameter& emo_vec_mat = parameter("emo_vec_mat", nn::Parameter::optional());
+    HostEmbHolder txt_emb;
+    HostEmbHolder lang_emb;
+    HostEmbHolder mel_emb;
+    HostEmbHolder txt_pe;
+    HostEmbHolder mel_pe;
+    nn::Parameter emo_spk_mat = nn::Parameter::optional();
+    nn::Parameter emo_vec_mat = nn::Parameter::optional();
 
     // GPT-2 backbone + head
-    nn::ModuleList<GPT2Block>& blocks = submodule<nn::ModuleList<GPT2Block>>("h");
-    nn::LayerNorm& ln_f;
-    nn::LayerNorm& final_norm;
-    nn::Linear& mel_head = submodule<nn::Linear>("mel_head");
+    std::vector<GPT2Block> blocks;
+    nn::LayerNorm ln_f;
+    nn::LayerNorm final_norm;
+    nn::Linear mel_head;
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("spk_proj", self.spk_proj);
+        fn("ec_conv", self.ec_conv);
+        fn("ec_out", self.ec_out);
+        fn("ec_pe", self.ec_pe);
+        fn("ec", self.ec_layers);
+        fn("ec_norm", self.ec_norm);
+        fn("ep_pc", self.ep_pc);
+        fn("ep_lat", self.ep_lat);
+        fn("ep", self.ep_layers);
+        fn("ep_gamma", self.ep_gamma);
+        fn("ev_l1", self.emovec_layer);
+        fn("ev_l2", self.emo_layer);
+        fn("txt_emb", self.txt_emb);
+        fn("lang_emb", self.lang_emb);
+        fn("mel_emb", self.mel_emb);
+        fn("txt_pe", self.txt_pe);
+        fn("mel_pe", self.mel_pe);
+        fn("emo_spk_mat", self.emo_spk_mat);
+        fn("emo_vec_mat", self.emo_vec_mat);
+        fn("h", self.blocks);
+        fn("ln_f", self.ln_f);
+        fn("fn", self.final_norm);
+        fn("mel_head", self.mel_head);
+    }
 
     explicit IndexUnifiedVoiceModel(const UnifiedVoiceConfig& cfg = {});
     ~IndexUnifiedVoiceModel();
@@ -220,7 +269,7 @@ public:
         const float* w2v_feat_1024,
         int n_frames,
         ggml_backend_t backend,
-        nn::Workspace* workspace = nullptr
+        runtime::Workspace* workspace = nullptr
     ) const;
 
     // Applies emotion vector blending using embedded emo_spk_mat (73x192) and emo_vec_mat (73x1280)
@@ -242,7 +291,7 @@ public:
         const GPTGenerationParams& params,
         ggml_backend_t backend,
         std::mt19937_64& rng,
-        nn::Workspace* workspace = nullptr
+        runtime::Workspace* workspace = nullptr
     );
 
     const UnifiedVoiceConfig& config() const noexcept { return cfg_; }
@@ -252,7 +301,6 @@ private:
 
     UnifiedVoiceConfig cfg_;
     ggml_backend_t backend_ = nullptr;
-    std::shared_ptr<const nn::StateDict> weights_;
     bool loaded_ = false;
 
     nn::HostEmbeddingTable txt_emb_store_;

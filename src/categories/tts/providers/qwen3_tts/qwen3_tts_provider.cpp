@@ -1,8 +1,10 @@
 #include "shared/provider_utils.h"
+#include "io/fs.h"
 #include "provider.h"
 
 #include "domains/audio/transforms/resample.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 #include "frontend/bpe_tokenizer.h"
 #include "models/speech_tokenizer.h"
 #include "models/talker.h"
@@ -129,7 +131,7 @@ struct Qwen3SharedState {
     ggml_backend_t talker_backend = nullptr;
     ggml_backend_t speech_backend = nullptr;
     ggml_backend_t speech_enc_backend = nullptr;
-    nn::WorkspacePool workspaces;
+    runtime::WorkspacePool workspaces;
     std::mutex mutex;
     TTSCapabilities caps;
 
@@ -379,7 +381,7 @@ private:
         std::filesystem::path cache_file;
         if (!cache_dir.empty()) {
             const uint64_t h = tts::shared::fnv1a_hash(ref_audio_24k_.data(), ref_audio_24k_.size(), ref_text_);
-            cache_file = std::filesystem::u8path(cache_dir) / ("qwen3_ref_" + std::to_string(h) + ".bin");
+            cache_file = io::utf8_to_path(cache_dir) / ("qwen3_ref_" + std::to_string(h) + ".bin");
             if (std::filesystem::is_regular_file(cache_file)) {
                 std::ifstream in(cache_file, std::ios::binary);
                 int32_t emb_dim = 0, n_frames = 0, n_groups = 0;
@@ -551,9 +553,9 @@ std::shared_ptr<ITTSModel> load_model(
 ) {
     auto shared = std::make_shared<Qwen3SharedState>();
 
-    const std::string tok_dir = config.resolve_path(config.models.at("tokenizer")).u8string();
-    const std::string talker_path = config.resolve_path(config.models.at("talker")).u8string();
-    const std::string st_path = config.resolve_path(config.models.at("speech_tokenizer")).u8string();
+    const std::string tok_dir = io::path_to_utf8(config.resolve_path(config.models.at("tokenizer")));
+    const std::string talker_path = io::path_to_utf8(config.resolve_path(config.models.at("talker")));
+    const std::string st_path = io::path_to_utf8(config.resolve_path(config.models.at("speech_tokenizer")));
 
     std::string tok_error;
     if (!shared->tokenizer.load_from_dir(tok_dir, tok_error)) {

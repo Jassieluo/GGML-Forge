@@ -1,8 +1,9 @@
-// Numerical tests for nn::KVCache (prefill + decode across every cache type
-// KVCache::allocate accepts) and nn::LayerNorm::forward_residual (the fused
-// residual + norm path). Everything is compared against plain host references.
 #include "nn/nn.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include "harness/backend_fixture.h"
 
@@ -34,9 +35,6 @@ std::vector<float> random_values(size_t count, uint32_t seed) {
     return values;
 }
 
-// Mirror the cache-write storage exactly: what comes back out of the cache is
-// the quantized representation, so the reference must attend over the same
-// values. Scales are stored as F16, matching the kernels.
 std::vector<float> cache_roundtrip(const std::vector<float>& values, ggml_type type) {
     std::vector<float> result(values.size());
     if (type == GGML_TYPE_F32) {
@@ -57,11 +55,10 @@ std::vector<float> cache_roundtrip(const std::vector<float>& values, ggml_type t
             const float d = amax / 127.0f;
             const float d_stored = ggml_fp16_to_fp32(ggml_fp32_to_fp16(d));
             for (size_t i = 0; i < count; ++i) {
-                const int q = d == 0.0f
-                    ? 0 : static_cast<int>(std::lrint(values[start + i] / d));
+                const int q = d == 0.0f ? 0 : static_cast<int>(std::lrint(values[start + i] / d));
                 result[start + i] = static_cast<float>(q) * d_stored;
             }
-        } else { // Q4_0: signed extreme, d = max / -8, codes 0..15 biased by 8.
+        } else {
             float amax = 0.0f;
             float smax = 0.0f;
             for (size_t i = 0; i < count; ++i) {
@@ -83,8 +80,6 @@ std::vector<float> cache_roundtrip(const std::vector<float>& values, ggml_type t
     return result;
 }
 
-// Reference attention over [head_dim, kv_len, heads] caches for queries
-// [head_dim, q_len, heads]; no mask, full attention.
 std::vector<float> reference_attention(
     const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v,
     int64_t head_dim, int64_t q_len, int64_t kv_len, int64_t heads, float scale) {
@@ -131,79 +126,65 @@ bool run_kv_cache(ggml_backend_t backend, ggml_type cache_type, const char* type
     const std::string label = std::string("KVCache[") + type_name + "]";
 
     nn::KVCache cache;
-    if (!cache.allocate(backend, head_dim, max_len, heads, layers,
-                        {cache_type, cache_type})) {
+    if (!cache.allocate(backend, head_dim, max_len, heads, layers, {cache_type, cache_type})) {
         std::cout << label << " allocate FAILED\n";
         return false;
     }
 
-    const auto q_data = random_values(static_cast<size_t>(head_dim * prefill_len * heads), 11);
-    const auto k_data = random_values(static_cast<size_t>(head_dim * prefill_len * heads), 22);
-    const auto v_data = random_values(static_cast<size_t>(head_dim * prefill_len * heads), 33);
+    const std::vector<float> q_data = random_values(static_cast<size_t>(head_dim * prefill_len * heads), 11);
+    const std::vector<float> k_data = random_values(static_cast<size_t>(head_dim * prefill_len * heads), 22);
+    const std::vector<float> v_data = random_values(static_cast<size_t>(head_dim * prefill_len * heads), 33);
 
     bool passed = true;
-    // --- Prefill: write [prefill_len] tokens and attend over them.
     {
-        nn::Context context(16 * 1024 * 1024, backend);
-        nn::Executor executor(backend);
-        ggml_tensor* q = context.input<float>(
-            "q", {head_dim, prefill_len, heads}, nn::data::borrow(q_data));
-        ggml_tensor* new_k = context.input<float>(
-            "k", {head_dim, prefill_len, heads}, nn::data::borrow(k_data));
-        ggml_tensor* new_v = context.input<float>(
-            "v", {head_dim, prefill_len, heads}, nn::data::borrow(v_data));
-        ggml_tensor* out = cache.prefill_attention(
-            context, 0, q, new_k, new_v, scale);
-        ggml_cgraph* graph = context.build(out);
-        executor.prepare(context, graph);
-        executor.compute(context, graph);
+        tensor::Context context(backend);
+        runtime::Executor executor(backend);
+        tensor::Tensor q = context.input<float>("q", {heads, prefill_len, head_dim});
+        tensor::Tensor new_k = context.input<float>("k", {heads, prefill_len, head_dim});
+        tensor::Tensor new_v = context.input<float>("v", {heads, prefill_len, head_dim});
+        tensor::Tensor out = cache.prefill_attention(context, 0, q, new_k, new_v, scale);
+        runtime::Graph graph = executor.build(context, out);
+        graph.set_input(q, q_data);
+        graph.set_input(new_k, k_data);
+        graph.set_input(new_v, v_data);
+        graph.run();
 
-        std::vector<float> actual(q_data.size());
-        ggml_backend_tensor_get(out, actual.data(), 0, actual.size() * sizeof(float));
-        const auto expected = reference_attention(
+        const std::vector<float> actual = graph.read_output<float>(out);
+        const std::vector<float> expected = reference_attention(
             q_data, cache_roundtrip(k_data, cache_type), cache_roundtrip(v_data, cache_type),
             head_dim, prefill_len, prefill_len, heads, scale);
         passed &= check_error(label + " prefill", actual, expected, tolerance);
     }
 
-    // --- Decode: append one token at position prefill_len and attend over all
-    // prefill_len + 1 valid entries. This reads the cache the prefill graph
-    // wrote, so it also verifies the write actually happened (the old API
-    // could silently skip it).
     {
-        const auto q1 = random_values(static_cast<size_t>(head_dim * heads), 44);
-        const auto k1 = random_values(static_cast<size_t>(head_dim * heads), 55);
-        const auto v1 = random_values(static_cast<size_t>(head_dim * heads), 66);
+        const std::vector<float> q1 = random_values(static_cast<size_t>(head_dim * heads), 44);
+        const std::vector<float> k1 = random_values(static_cast<size_t>(head_dim * heads), 55);
+        const std::vector<float> v1 = random_values(static_cast<size_t>(head_dim * heads), 66);
         const int32_t position_value = prefill_len;
         const int32_t valid_value = prefill_len + 1;
 
-        nn::Context context(16 * 1024 * 1024, backend);
-        nn::Executor executor(backend);
-        ggml_tensor* q = context.input<float>(
-            "q1", {head_dim, 1, heads}, nn::data::borrow(q1));
-        ggml_tensor* new_k = context.input<float>(
-            "k1", {head_dim, 1, heads}, nn::data::borrow(k1));
-        ggml_tensor* new_v = context.input<float>(
-            "v1", {head_dim, 1, heads}, nn::data::borrow(v1));
-        ggml_tensor* position = context.input<int32_t>(
-            "position", {1}, nn::data::borrow(&position_value, 1));
-        ggml_tensor* valid_length = context.input<int32_t>(
-            "valid_length", {1}, nn::data::borrow(&valid_value, 1));
-        ggml_tensor* out = cache.decode_attention(
+        tensor::Context context(backend);
+        runtime::Executor executor(backend);
+        tensor::Tensor q = context.input<float>("q1", {heads, 1, head_dim});
+        tensor::Tensor new_k = context.input<float>("k1", {heads, 1, head_dim});
+        tensor::Tensor new_v = context.input<float>("v1", {heads, 1, head_dim});
+        tensor::Tensor position = context.input<int32_t>("position", {1});
+        tensor::Tensor valid_length = context.input<int32_t>("valid_length", {1});
+        tensor::Tensor out = cache.decode_attention(
             context, 0, q, new_k, new_v, position, valid_length, scale);
-        ggml_cgraph* graph = context.build(out);
-        executor.prepare(context, graph);
-        executor.compute(context, graph);
+        runtime::Graph graph = executor.build(context, out);
+        graph.set_input(q, q1);
+        graph.set_input(new_k, k1);
+        graph.set_input(new_v, v1);
+        graph.set_input(position, &position_value, 1);
+        graph.set_input(valid_length, &valid_value, 1);
+        graph.run();
 
-        std::vector<float> actual(q1.size());
-        ggml_backend_tensor_get(out, actual.data(), 0, actual.size() * sizeof(float));
-
-        // Host reference over the concatenated per-head sequences; every cache
-        // entry (prefill block and the new token) went through cache storage.
-        const auto k_stored = cache_roundtrip(k_data, cache_type);
-        const auto v_stored = cache_roundtrip(v_data, cache_type);
-        const auto k1_stored = cache_roundtrip(k1, cache_type);
-        const auto v1_stored = cache_roundtrip(v1, cache_type);
+        const std::vector<float> actual = graph.read_output<float>(out);
+        const std::vector<float> k_stored = cache_roundtrip(k_data, cache_type);
+        const std::vector<float> v_stored = cache_roundtrip(v_data, cache_type);
+        const std::vector<float> k1_stored = cache_roundtrip(k1, cache_type);
+        const std::vector<float> v1_stored = cache_roundtrip(v1, cache_type);
         const int64_t kv_len = valid_value;
         std::vector<float> k_all(static_cast<size_t>(head_dim * kv_len * heads));
         std::vector<float> v_all(k_all.size());
@@ -221,7 +202,7 @@ bool run_kv_cache(ggml_backend_t backend, ggml_type cache_type, const char* type
                 v_all[(head * kv_len + prefill_len) * head_dim + d] = v1_stored[head * head_dim + d];
             }
         }
-        const auto expected = reference_attention(
+        const std::vector<float> expected = reference_attention(
             q1, k_all, v_all, head_dim, 1, kv_len, heads, scale);
         passed &= check_error(label + " decode", actual, expected, tolerance);
     }
@@ -232,49 +213,47 @@ bool run_layer_norm_residual(ggml_backend_t backend, bool with_affine) {
     constexpr int64_t width = 24;
     constexpr int64_t rows = 4;
     constexpr float eps = 1e-5f;
-    const auto x_data = random_values(static_cast<size_t>(width * rows), 77);
-    const auto res_data = random_values(static_cast<size_t>(width * rows), 88);
-    const auto gamma_data = random_values(static_cast<size_t>(width), 99);
-    const auto beta_data = random_values(static_cast<size_t>(width), 111);
+    const std::vector<float> x_data = random_values(static_cast<size_t>(width * rows), 77);
+    const std::vector<float> res_data = random_values(static_cast<size_t>(width * rows), 88);
+    const std::vector<float> gamma_data = random_values(static_cast<size_t>(width), 99);
+    const std::vector<float> beta_data = random_values(static_cast<size_t>(width), 111);
 
-    nn::Context context(4 * 1024 * 1024, backend);
-    nn::Executor executor(backend);
-    ggml_tensor* x = context.input<float>("x", {width, rows}, nn::data::borrow(x_data));
-    ggml_tensor* residual =
-        context.input<float>("residual", {width, rows}, nn::data::borrow(res_data));
-    ggml_tensor* gamma = with_affine
-        ? context.input<float>("gamma", {width}, nn::data::borrow(gamma_data)) : nullptr;
-    ggml_tensor* beta = with_affine
-        ? context.input<float>("beta", {width}, nn::data::borrow(beta_data)) : nullptr;
+    tensor::Context context(backend);
+    runtime::Executor executor(backend);
+    tensor::Tensor x = context.input<float>("x", {rows, width});
+    tensor::Tensor residual = context.input<float>("residual", {rows, width});
+    tensor::Tensor gamma = with_affine ? context.constant<float>("gamma", {width}, gamma_data) : tensor::Tensor{};
+    tensor::Tensor beta = with_affine ? context.constant<float>("beta", {width}, beta_data) : tensor::Tensor{};
 
-    nn::LayerNorm norm(gamma, beta, eps);
-    ggml_tensor* out = norm.forward_residual(context, x, residual);
-    ggml_cgraph* graph = context.build(out);
-    executor.prepare(context, graph);
-    executor.compute(context, graph);
+    nn::LayerNorm norm(gamma.raw(), beta.raw(), eps);
+    tensor::Tensor out = norm.forward_residual(context, x, residual);
+    runtime::Graph graph = executor.build(context, out);
+    graph.set_input(x, x_data);
+    graph.set_input(residual, res_data);
+    graph.run();
 
-    std::vector<float> actual(x_data.size());
-    ggml_backend_tensor_get(out, actual.data(), 0, actual.size() * sizeof(float));
+    const std::vector<float> actual = graph.read_output<float>(out);
 
     std::vector<float> expected(x_data.size());
     for (int64_t row = 0; row < rows; ++row) {
         float mean = 0.0f;
         std::vector<float> summed(static_cast<size_t>(width));
         for (int64_t i = 0; i < width; ++i) {
-            summed[i] = x_data[row * width + i] + res_data[row * width + i];
-            mean += summed[i];
+            summed[static_cast<size_t>(i)] = x_data[static_cast<size_t>(row * width + i)] +
+                                             res_data[static_cast<size_t>(row * width + i)];
+            mean += summed[static_cast<size_t>(i)];
         }
         mean /= static_cast<float>(width);
         float variance = 0.0f;
         for (int64_t i = 0; i < width; ++i) {
-            variance += (summed[i] - mean) * (summed[i] - mean);
+            variance += (summed[static_cast<size_t>(i)] - mean) * (summed[static_cast<size_t>(i)] - mean);
         }
         variance /= static_cast<float>(width);
         const float inv_std = 1.0f / std::sqrt(variance + eps);
         for (int64_t i = 0; i < width; ++i) {
-            float value = (summed[i] - mean) * inv_std;
-            if (with_affine) value = value * gamma_data[i] + beta_data[i];
-            expected[row * width + i] = value;
+            float value = (summed[static_cast<size_t>(i)] - mean) * inv_std;
+            if (with_affine) value = value * gamma_data[static_cast<size_t>(i)] + beta_data[static_cast<size_t>(i)];
+            expected[static_cast<size_t>(row * width + i)] = value;
         }
     }
     return check_error(std::string("LayerNorm.forward_residual") +
@@ -294,8 +273,6 @@ int main() {
     }
 
     bool passed = true;
-    // The reference replays cache storage (quantize + F16 scales), so these
-    // bounds cover only the attention arithmetic, not quantization loss.
     passed &= run_kv_cache(backend, GGML_TYPE_F32, "F32", 2e-4f);
     passed &= run_kv_cache(backend, GGML_TYPE_F16, "F16", 2e-3f);
     passed &= run_kv_cache(backend, GGML_TYPE_Q8_0, "Q8_0", 2e-3f);

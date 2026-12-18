@@ -5,10 +5,12 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 add_library(forge_test_harness INTERFACE)
 target_include_directories(forge_test_harness INTERFACE
     ${CMAKE_SOURCE_DIR}/tests
+    ${CMAKE_SOURCE_DIR}/include
 )
 
 add_subdirectory(domains)
 add_subdirectory(ops)
+add_subdirectory(runtime)
 add_subdirectory(nn)
 add_subdirectory(categories)
 

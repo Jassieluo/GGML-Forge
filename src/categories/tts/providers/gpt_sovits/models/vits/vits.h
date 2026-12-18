@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "providers/gpt_sovits/models/model_profile.h"
 #include "providers/gpt_sovits/models/vits/cfm_modules.h"
@@ -7,10 +7,15 @@
 #include "providers/gpt_sovits/models/vits/encoder.h"
 #include "providers/gpt_sovits/models/vits/conditioning.h"
 #include "providers/gpt_sovits/models/vits/generator.h"
+#include "runtime/workspace.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 #include "gguf.h"
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <random>
+#include <type_traits>
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -55,99 +60,133 @@ struct VITSRunState {
     std::vector<float> prompt_features;
 };
 
-class WN : public nn::Module<WN> {
+class WN : public nn::Module {
 public:
     int hidden_channels = 0;
     int kernel_size = 0;
     int dilation_rate = 0;
     int n_layers = 0;
 
-    nn::ModuleList<nn::Conv1d>& in_layers = submodule<nn::ModuleList<nn::Conv1d>>("in_layers");
-    nn::ModuleList<nn::Conv1d>& res_skip_layers =
-        submodule<nn::ModuleList<nn::Conv1d>>("res_skip_layers");
-    nn::Conv1d& cond_layer = submodule<nn::Conv1d>("cond_layer");
+    std::vector<nn::Conv1d> in_layers;
+    std::vector<nn::Conv1d> res_skip_layers;
+    nn::Conv1d cond_layer;
+
+    NN_MODULE(in_layers, res_skip_layers, cond_layer)
 
     WN() = default;
     WN(int hidden_channels, int kernel_size, int dilation_rate, int n_layers)
         : hidden_channels(hidden_channels), kernel_size(kernel_size), dilation_rate(dilation_rate), n_layers(n_layers) {
+        in_layers.resize(static_cast<size_t>(n_layers));
+        res_skip_layers.resize(static_cast<size_t>(n_layers));
         for (int i = 0; i < n_layers; ++i) {
-            int dilation = (int)std::pow((float)dilation_rate, i);
-            int padding = (int)((kernel_size * dilation - dilation) / 2);
+            int dilation = static_cast<int>(std::pow(static_cast<float>(dilation_rate), i));
+            int padding = static_cast<int>((kernel_size * dilation - dilation) / 2);
 
-            auto& in_conv = in_layers.emplace_back();
+            nn::Conv1d& in_conv = in_layers[static_cast<size_t>(i)];
             in_conv.padding = padding;
             in_conv.dilation = dilation;
-            res_skip_layers.emplace_back();
         }
     }
 
-    struct ggml_tensor* forward(nn::Context& context, struct ggml_tensor* x, struct ggml_tensor* x_mask, struct ggml_tensor* g, ggml_backend_t backend = nullptr);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& x_mask,
+        const tensor::Tensor& g);
 };
 
-class ResidualCouplingLayer : public nn::Module<ResidualCouplingLayer> {
+class ResidualCouplingLayer : public nn::Module {
 public:
-    WN& wn;
-    nn::Conv1d& pre;
-    nn::Conv1d& post;
+    WN wn;
+    nn::Conv1d pre;
+    nn::Conv1d post;
     bool reverse = false;
 
-    ResidualCouplingLayer()
-        : wn(submodule<WN>("enc")), pre(submodule<nn::Conv1d>("pre")),
-          post(submodule<nn::Conv1d>("post")) {}
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("enc", self.wn);
+        fn("pre", self.pre);
+        fn("post", self.post);
+    }
+
+    ResidualCouplingLayer() = default;
 
     ResidualCouplingLayer(int channels, int hidden_channels, int kernel_size, int dilation_rate, int n_layers, bool reverse)
-        : wn(submodule<WN>("enc", hidden_channels, kernel_size, dilation_rate, n_layers)),
-          pre(submodule<nn::Conv1d>("pre")), post(submodule<nn::Conv1d>("post")),
-          reverse(reverse) {}
+        : wn(hidden_channels, kernel_size, dilation_rate, n_layers),
+          reverse(reverse) {
+        (void)channels;
+    }
 
-    struct ggml_tensor* forward(nn::Context& context, struct ggml_tensor* x, struct ggml_tensor* x_mask, struct ggml_tensor* g, ggml_backend_t backend = nullptr);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& x_mask,
+        const tensor::Tensor& g);
 };
 
-class WNEncoder : public nn::Module<WNEncoder> {
+class WNEncoder : public nn::Module {
 public:
-    WN& wn;
-    nn::Conv1d& pre;
-    nn::Conv1d& proj;
+    WN wn;
+    nn::Conv1d pre;
+    nn::Conv1d proj;
 
-    WNEncoder()
-        : wn(submodule<WN>("enc")), pre(submodule<nn::Conv1d>("pre")),
-          proj(submodule<nn::Conv1d>("proj")) {}
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("enc", self.wn);
+        fn("pre", self.pre);
+        fn("proj", self.proj);
+    }
+
+    WNEncoder() = default;
 
     WNEncoder(int in_channels, int out_channels, int hidden_channels, int kernel_size, int dilation_rate, int n_layers)
-        : wn(submodule<WN>("enc", hidden_channels, kernel_size, dilation_rate, n_layers)),
-          pre(submodule<nn::Conv1d>("pre")), proj(submodule<nn::Conv1d>("proj")) {}
+        : wn(hidden_channels, kernel_size, dilation_rate, n_layers) {
+        (void)in_channels;
+        (void)out_channels;
+    }
 
-    struct ggml_tensor* forward(nn::Context& context, struct ggml_tensor* x, struct ggml_tensor* g, ggml_backend_t backend = nullptr);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& g);
 };
 
-struct SemanticStack : public nn::Module<SemanticStack> {
-    nn::Conv1d& ssl_projection = submodule<nn::Conv1d>("ssl_projection");
-    nn::Conv1d& output_projection = submodule<nn::Conv1d>("output_projection");
-    nn::Embedding& text_embedding = submodule<nn::Embedding>("text_embedding");
-    vits::Encoder& ssl_encoder = submodule<vits::Encoder>("ssl_encoder", 3, 2, 96);
-    vits::Encoder& text_encoder = submodule<vits::Encoder>("text_encoder", 6, 2, 96);
-    vits::MRTE& mrte = submodule<vits::MRTE>("mrte");
-    vits::Encoder& output_encoder = submodule<vits::Encoder>("output_encoder", 3, 2, 96);
+struct SemanticStack : public nn::Module {
+    nn::Conv1d ssl_projection;
+    nn::Conv1d output_projection;
+    nn::Embedding text_embedding;
+    vits::Encoder ssl_encoder{3, 2, 96};
+    vits::Encoder text_encoder{6, 2, 96};
+    vits::MRTE mrte;
+    vits::Encoder output_encoder{3, 2, 96};
+
+    NN_MODULE(
+        ssl_projection, output_projection, text_embedding,
+        ssl_encoder, text_encoder, mrte, output_encoder)
 };
 
-struct QuantizerStack : public nn::Module<QuantizerStack> {
-    nn::Embedding& codebook = submodule<nn::Embedding>("codebook");
+struct QuantizerStack : public nn::Module {
+    nn::Embedding codebook;
+
+    NN_MODULE(codebook)
 };
 
-struct SpeakerStack : public nn::Module<SpeakerStack> {
-    nn::Linear& projection = submodule<nn::Linear>("projection");
-    nn::PReLU& activation = submodule<nn::PReLU>("activation");
-    nn::Linear& output_projection = submodule<nn::Linear>("output_projection");
+struct SpeakerStack : public nn::Module {
+    nn::Linear projection;
+    nn::PReLU activation;
+    nn::Linear output_projection;
+
+    NN_MODULE(projection, activation, output_projection)
 };
 
 // SoVITS VITS Generator Graph Builder Base Class
-struct VITSModel : public nn::Module<VITSModel> {
-    SemanticStack& semantic = submodule<SemanticStack>("semantic");
-    QuantizerStack& quantizer = submodule<QuantizerStack>("quantizer");
-    nn::Conv1d& prompt_ssl_projection = submodule<nn::Conv1d>("prompt_ssl_projection");
-    vits::ReferenceEncoder& reference_encoder = submodule<vits::ReferenceEncoder>("reference_encoder");
-    vits::Generator* generator = nullptr;
-    SpeakerStack* speaker = nullptr;
+struct VITSModel : public nn::Module {
+    SemanticStack semantic;
+    QuantizerStack quantizer;
+    nn::Conv1d prompt_ssl_projection;
+    vits::ReferenceEncoder reference_encoder;
+    std::optional<vits::Generator> generator;
+    std::optional<SpeakerStack> speaker;
 
     int cfm_steps = 0;
     float cfm_cfg_rate = -1.0f; // < 0 uses profile.default_cfg_rate
@@ -158,20 +197,22 @@ struct VITSModel : public nn::Module<VITSModel> {
     ModelProfile profile;
     std::string model_fingerprint;
 
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn);
+
     bool read_metadata(const struct gguf_context* ctx_gguf, const std::string& exact_version);
     struct EncodeResult {
-        struct ggml_tensor* y2 = nullptr;
-        struct ggml_tensor* ge = nullptr;
-        struct ggml_tensor* ge_512 = nullptr;
+        tensor::Tensor y2;
+        tensor::Tensor ge;
+        tensor::Tensor ge_512;
         int T_y = 0;
     };
 
     EncodeResult encode_semantic_base(
-        nn::Context& context,
-        struct ggml_tensor* phone_ids,
-        struct ggml_tensor* prompt_semantics,
-        struct ggml_tensor* refer_audio,
-        ggml_backend_t backend
+        tensor::Context& context,
+        const tensor::Tensor& phone_ids,
+        const tensor::Tensor& prompt_semantics,
+        const tensor::Tensor& refer_audio
     );
 
     bool load(const std::string& path, ggml_backend_t backend);
@@ -180,32 +221,29 @@ struct VITSModel : public nn::Module<VITSModel> {
     static std::unique_ptr<VITSModel> create(const std::string& path);
     static std::unique_ptr<VITSModel> create_for_version(const std::string& version);
 
-    virtual struct ggml_tensor* forward_from_latent(
-        nn::Context& context,
-        struct ggml_tensor* latent,
-        struct ggml_tensor* speaker_embedding,
-        VITSRunState& state,
-        ggml_backend_t backend
+    virtual tensor::Tensor forward_from_latent(
+        tensor::Context& context,
+        const tensor::Tensor& latent,
+        const tensor::Tensor& speaker_embedding,
+        VITSRunState& state
     ) = 0;
 
-    virtual struct ggml_tensor* forward(
-        nn::Context& context,
-        struct ggml_tensor* phone_ids,
-        struct ggml_tensor* phone_lengths,
-        struct ggml_tensor* word2ph,
-        struct ggml_tensor* bert_features,
-        struct ggml_tensor* prompt_semantics,
-        struct ggml_tensor* refer_audio,
+    virtual tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& phone_ids,
+        const tensor::Tensor& phone_lengths,
+        const tensor::Tensor& word2ph,
+        const tensor::Tensor& bert_features,
+        const tensor::Tensor& prompt_semantics,
+        const tensor::Tensor& refer_audio,
         VITSRunState& state,
-        float speed,
-        ggml_backend_t backend
+        float speed
     ) = 0;
 
-    struct ggml_tensor* compute_speaker_embedding(
-        nn::Context& context,
-        struct ggml_tensor* mel_spec,
-        struct ggml_tensor* sv_emb,
-        ggml_backend_t backend
+    tensor::Tensor compute_speaker_embedding(
+        tensor::Context& context,
+        const tensor::Tensor& mel_spec,
+        const tensor::Tensor& sv_emb
     );
 
     void refresh_profile();
@@ -214,13 +252,14 @@ struct VITSModel : public nn::Module<VITSModel> {
 };
 
 // VITS Classic Generator (V1 / V2 / V2Pro)
-struct ClassicFlowStack : public nn::Module<ClassicFlowStack> {
-    nn::ModuleDict<ResidualCouplingLayer>& flows =
-        submodule<nn::ModuleDict<ResidualCouplingLayer>>("flows");
+struct ClassicFlowStack : public nn::Module {
+    nn::ModuleDict<ResidualCouplingLayer> flows;
+
+    NN_MODULE(flows)
 };
 
 struct VITSModelClassic : public VITSModel {
-    ClassicFlowStack& flow = submodule<ClassicFlowStack>("flow");
+    ClassicFlowStack flow;
 
     VITSModelClassic() {
         for (int i = 0; i < 4; ++i) {
@@ -229,69 +268,64 @@ struct VITSModelClassic : public VITSModel {
         }
     }
 
-    struct ggml_tensor* forward_from_latent(
-        nn::Context& context,
-        struct ggml_tensor* latent,
-        struct ggml_tensor* speaker_embedding,
-        VITSRunState& state,
-        ggml_backend_t backend
+    tensor::Tensor forward_from_latent(
+        tensor::Context& context,
+        const tensor::Tensor& latent,
+        const tensor::Tensor& speaker_embedding,
+        VITSRunState& state
     ) override;
 
-    struct ggml_tensor* forward(
-        nn::Context& context,
-        struct ggml_tensor* phone_ids,
-        struct ggml_tensor* phone_lengths,
-        struct ggml_tensor* word2ph,
-        struct ggml_tensor* bert_features,
-        struct ggml_tensor* prompt_semantics,
-        struct ggml_tensor* refer_audio,
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& phone_ids,
+        const tensor::Tensor& phone_lengths,
+        const tensor::Tensor& word2ph,
+        const tensor::Tensor& bert_features,
+        const tensor::Tensor& prompt_semantics,
+        const tensor::Tensor& refer_audio,
         VITSRunState& state,
-        float speed,
-        ggml_backend_t backend
+        float speed
     ) override;
 };
 
 struct FlowMatchingInputs {
-    struct ggml_tensor* x = nullptr;
-    struct ggml_tensor* prompt_x = nullptr;
-    struct ggml_tensor* prompt_mask = nullptr;
-    struct ggml_tensor* pos_tensor = nullptr;
+    tensor::Tensor x;
+    tensor::Tensor prompt_x;
+    tensor::Tensor prompt_mask;
+    tensor::Tensor pos_tensor;
 };
 
 // VITS Flow Matching / DiT Generator (V3 / V4 / V5)
 struct VITSModelCFM : public VITSModel {
-    nn::Conv1d& bridge_projection = submodule<nn::Conv1d>("bridge_projection");
-    WNEncoder& wns1 = submodule<WNEncoder>("wns1", 512, 512, 512, 5, 1, 8);
-    vits::FlowMatchingEstimator& estimator;
+    nn::Conv1d bridge_projection;
+    WNEncoder wns1{512, 512, 512, 5, 1, 8};
+    vits::FlowMatchingEstimator estimator;
 
     explicit VITSModelCFM(bool use_step_embedding = true)
-        : estimator(submodule<vits::FlowMatchingEstimator>("estimator", use_step_embedding)) {}
+        : estimator(use_step_embedding) {}
 
-    struct ggml_tensor* forward_from_latent(
-        nn::Context& context,
-        struct ggml_tensor* latent,
-        struct ggml_tensor* speaker_embedding,
-        VITSRunState& state,
-        ggml_backend_t backend
+    tensor::Tensor forward_from_latent(
+        tensor::Context& context,
+        const tensor::Tensor& latent,
+        const tensor::Tensor& speaker_embedding,
+        VITSRunState& state
     ) override;
 
-    struct ggml_tensor* condition_features(
-        nn::Context& context,
-        struct ggml_tensor* semantic_features,
-        struct ggml_tensor* speaker_embedding,
-        ggml_backend_t backend);
+    tensor::Tensor condition_features(
+        tensor::Context& context,
+        const tensor::Tensor& semantic_features,
+        const tensor::Tensor& speaker_embedding);
 
-    struct ggml_tensor* forward(
-        nn::Context& context,
-        struct ggml_tensor* phone_ids,
-        struct ggml_tensor* phone_lengths,
-        struct ggml_tensor* word2ph,
-        struct ggml_tensor* bert_features,
-        struct ggml_tensor* prompt_semantics,
-        struct ggml_tensor* refer_audio,
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& phone_ids,
+        const tensor::Tensor& phone_lengths,
+        const tensor::Tensor& word2ph,
+        const tensor::Tensor& bert_features,
+        const tensor::Tensor& prompt_semantics,
+        const tensor::Tensor& refer_audio,
         VITSRunState& state,
-        float speed,
-        ggml_backend_t backend
+        float speed
     ) override;
 
     bool synthesize_staged(
@@ -301,13 +335,54 @@ struct VITSModelCFM : public VITSModel {
         VITSRunState& state,
         float speed,
         ggml_backend_t backend,
-        nn::Workspace* workspace,
+        runtime::Workspace* workspace,
         std::vector<float>& out_audio
     );
 
 private:
-    FlowMatchingInputs prepare_inputs(nn::Context& context, int T_mel, int cur_len, int prompt_len, struct ggml_tensor* prompt_mel_tensor, std::mt19937& gen);
-    struct ggml_tensor* integrate(nn::Context& context, const FlowMatchingInputs& inputs, struct ggml_tensor* text_embed, ggml_backend_t backend);
+    FlowMatchingInputs prepare_inputs(
+        tensor::Context& context,
+        int T_mel,
+        int cur_len,
+        int prompt_len,
+        const tensor::Tensor& prompt_mel_tensor,
+        std::mt19937& gen);
+    tensor::Tensor integrate(
+        tensor::Context& context,
+        const FlowMatchingInputs& inputs,
+        const tensor::Tensor& text_embed);
 };
+
+template <typename Self, typename Fn>
+void VITSModel::_nn_visit_fields(this Self& self, Fn&& fn) {
+    fn("semantic", self.semantic);
+    fn("quantizer", self.quantizer);
+    fn("prompt_ssl_projection", self.prompt_ssl_projection);
+    fn("reference_encoder", self.reference_encoder);
+    fn("generator", self.generator);
+    fn("speaker", self.speaker);
+
+    using BasePtr = std::conditional_t<
+        std::is_const_v<std::remove_reference_t<Self>>,
+        const VITSModel*,
+        VITSModel*>;
+    using ClassicPtr = std::conditional_t<
+        std::is_const_v<std::remove_reference_t<Self>>,
+        const VITSModelClassic*,
+        VITSModelClassic*>;
+    using CfmPtr = std::conditional_t<
+        std::is_const_v<std::remove_reference_t<Self>>,
+        const VITSModelCFM*,
+        VITSModelCFM*>;
+
+    BasePtr base = &self;
+    if (ClassicPtr classic = dynamic_cast<ClassicPtr>(base)) {
+        fn("flow", classic->flow);
+    } else if (CfmPtr cfm = dynamic_cast<CfmPtr>(base)) {
+        fn("bridge_projection", cfm->bridge_projection);
+        fn("wns1", cfm->wns1);
+        fn("estimator", cfm->estimator);
+    }
+}
 
 } // namespace gpt_sovits

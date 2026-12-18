@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -115,7 +116,7 @@ std::string byte_to_hex_token(unsigned char b) {
 }
 
 bool read_file_bytes(const std::string& path, std::string& out, std::string& error) {
-    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+    std::ifstream in(io::utf8_to_path(path), std::ios::binary);
     if (!in) {
         error = "failed to open tokenizer file: " + path;
         return false;
@@ -441,7 +442,7 @@ bool SpmBpeTokenizer::load_from_path(const std::string& path, std::string& error
     byte_fallback_ = true;
     unk_id_ = kUnkId;
 
-    std::filesystem::path p = std::filesystem::u8path(path);
+    std::filesystem::path p = io::utf8_to_path(path);
     if (std::filesystem::is_directory(p)) {
         p = p / "tokenizer.json";
     }

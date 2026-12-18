@@ -2,6 +2,7 @@
 
 #include "providers/gpt_sovits/models/models.h"
 #include "ops/ops.h"
+#include "runtime/workspace.h"
 #include "provider_types.h"
 #include "providers/gpt_sovits/frontend/text_frontend.h"
 #include "ggml.h"
@@ -99,9 +100,9 @@ public:
     std::vector<float> last_synthesized_audio;
 
     // Shared per-backend-buffer-type workspaces reused across models
-    std::unordered_map<ggml_backend_buffer_type_t, std::unique_ptr<nn::Workspace>> workspaces;
+    std::unordered_map<ggml_backend_buffer_type_t, std::unique_ptr<runtime::Workspace>> workspaces;
 
-    nn::Workspace* workspace_for(ggml_backend_t backend) {
+    runtime::Workspace* workspace_for(ggml_backend_t backend) {
         if (!backend) return nullptr;
         const char* bname = ggml_backend_name(backend);
         if (bname && std::string(bname).find("SYCL") != std::string::npos) {
@@ -109,9 +110,9 @@ public:
         }
         ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
         if (!buft) return nullptr;
-        auto& slot = workspaces[buft];
+        std::unique_ptr<runtime::Workspace>& slot = workspaces[buft];
         if (!slot) {
-            slot = std::make_unique<nn::Workspace>(buft);
+            slot = std::make_unique<runtime::Workspace>(buft);
         }
         return slot.get();
     }

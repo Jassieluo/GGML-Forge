@@ -5,10 +5,13 @@
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
 #include "gguf.h"
-#include "nn/core/executor.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -127,20 +130,23 @@ public:
         if (!preprocess(*request.image, width, height, 111.5684f, 61.9625f, left) ||
             !preprocess(*request.right, width, height, 113.6528f, 62.0313f, right)) return false;
         try {
-            nn::Context context(64 * 1024 * 1024, true);
-            ggml_tensor* left_tensor = context.input<float>(
-                "depth.left", {width, height, 1, 1}, nn::data::borrow(left));
-            ggml_tensor* right_tensor = context.input<float>(
-                "depth.right", {width, height, 1, 1}, nn::data::borrow(right));
-            ggml_tensor* output = network_->forward(context, left_tensor, right_tensor, backend_);
-            if (!output || output->ne[0] != width || output->ne[1] != height || output->ne[2] != 1)
+            tensor::Context context(backend_);
+            tensor::Tensor left_tensor = context.input<float>(
+                "depth.left", {1, 1, static_cast<int64_t>(height), static_cast<int64_t>(width)});
+            tensor::Tensor right_tensor = context.input<float>(
+                "depth.right", {1, 1, static_cast<int64_t>(height), static_cast<int64_t>(width)});
+            tensor::Tensor output = network_->forward(context, left_tensor, right_tensor);
+            if (!output.defined() || output.ndim() != 4 || output.size(1) != 1 ||
+                output.size(2) != static_cast<int64_t>(height) ||
+                output.size(3) != static_cast<int64_t>(width)) {
                 return false;
-            ggml_cgraph* graph = context.build(output, 65536);
-            nn::Executor executor(backend_);
-            executor.prepare(context, graph);
-            executor.compute(context, graph);
-            std::vector<float> values(static_cast<size_t>(width) * height);
-            context.read(output, values.data(), values.size());
+            }
+            runtime::Executor executor(backend_);
+            runtime::Graph graph = executor.build(context, output);
+            graph.set_input(left_tensor, left);
+            graph.set_input(right_tensor, right);
+            graph.run();
+            std::vector<float> values = graph.read_output<float>(output);
             result.width = original_width;
             result.height = original_height;
             result.kind = DEPTH_MAP_DISPARITY;
@@ -169,14 +175,14 @@ public:
         ggml_backend_t backend = runtime::create_backend(runtime.device, runtime.n_threads);
         if (!backend) return nullptr;
         try {
-            nn::io::GGUFSource source(path);
+            io::GGUFSource source(path);
             Config config;
             if (!read_config(source.metadata_context(), config)) {
                 std::cerr << "[StereoNet] invalid metadata\n";
                 ggml_backend_free(backend); return nullptr;
             }
             auto network = std::make_unique<visual_perception::depth::stereonet::Model>();
-            nn::io::LoadResult loaded = nn::io::load_into(*network, source, backend);
+            io::LoadResult loaded = io::load_into(*network, source, backend);
             if (!loaded) {
                 std::cerr << "[StereoNet] " << loaded.error << '\n';
                 ggml_backend_free(backend); return nullptr;

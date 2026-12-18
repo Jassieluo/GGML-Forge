@@ -2,6 +2,7 @@
 #define _USE_MATH_DEFINES
 #endif
 #include "gpt_sovits_internal.h"
+#include "io/fs.h"
 #include "provider.h"
 #include "voice_manager.h"
 #include "../tts_provider.h"
@@ -14,6 +15,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "runtime/executor.h"
 #include "runtime/runtime_internal.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
@@ -918,33 +920,38 @@ static void gpt_sovits_get_or_create_prompt_cache(
             std::vector<float> ref_enc_input = dsp::compute_stft_spectrogram(
                 ref_audio_model.data(), ref_audio_model.size(), n_ref_enc, n_frames);
             if (n_frames > 0) {
-                nn::Context ge_context(16 * 1024 * 1024, impl->vits_target_backend, true);
-                ge_context.set_compute_policy(nn::ComputePolicy::for_backend(impl->vits_target_backend));
-                struct ggml_tensor* mel_spec_tensor = ge_context.input<float>(
-                    "vits.reference_spectrogram", {n_ref_enc, n_frames}, nn::data::borrow(ref_enc_input));
-                struct ggml_tensor* sv_emb_tensor = nullptr;
+                const runtime::ComputePolicy policy =
+                    runtime::ComputePolicy::for_backend(impl->vits_target_backend);
+                tensor::Context ge_context(impl->vits_target_backend, policy);
+                tensor::Tensor mel_spec_tensor = ge_context.input<float>(
+                    "vits.reference_spectrogram", {n_frames, n_ref_enc});
+                tensor::Tensor sv_emb_tensor;
                 if (sv_emb_data && sv_emb_len > 0) {
                     sv_emb_tensor = ge_context.input<float>(
-                        "vits.speaker_vector", {static_cast<int64_t>(sv_emb_len), 1},
-                        nn::data::borrow(sv_emb_data, sv_emb_len));
+                        "vits.speaker_vector", {1, static_cast<int64_t>(sv_emb_len)});
                 }
 
-                struct ggml_tensor* ge_tensor = impl->vits->compute_speaker_embedding(
-                    ge_context, mel_spec_tensor, sv_emb_tensor, impl->vits_target_backend);
+                tensor::Tensor ge_tensor = impl->vits->compute_speaker_embedding(
+                    ge_context, mel_spec_tensor, sv_emb_tensor);
 
-                if (ge_tensor) {
-                    struct ggml_cgraph* ge_graph = ge_context.build(ge_tensor, 8192);
+                if (ge_tensor.defined()) {
                     try {
-                        nn::Executor ge_executor(
+                        runtime::Executor ge_executor(
                             impl->vits_target_backend,
-                            impl->workspace_for(impl->vits_target_backend));
-                        ge_executor.prepare(ge_context, ge_graph);
-                        ge_executor.compute(ge_context, ge_graph);
+                            impl->workspace_for(impl->vits_target_backend),
+                            policy);
+                        runtime::Graph ge_graph = ge_executor.build(ge_context, ge_tensor);
+                        ge_graph.set_input<float>(mel_spec_tensor, ref_enc_input);
+                        if (sv_emb_tensor.defined()) {
+                            ge_graph.set_input<float>(sv_emb_tensor, sv_emb_data, sv_emb_len);
+                        }
+                        ge_graph.run();
 
-                        int64_t ge_nelems = ggml_nelements(ge_tensor);
-                        cache.speaker_embedding.resize(ge_nelems);
-                        ggml_backend_tensor_get(ge_tensor, cache.speaker_embedding.data(), 0, ge_nelems * sizeof(float));
-                        if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 4: Speaker embedding computed! shape=[" << ge_tensor->ne[0] << ", " << ge_tensor->ne[1] << "]" << std::endl;
+                        const int64_t ge_nelems = ge_tensor.numel();
+                        cache.speaker_embedding.resize(static_cast<size_t>(ge_nelems));
+                        ge_graph.read_output<float>(
+                            ge_tensor, cache.speaker_embedding.data(), cache.speaker_embedding.size());
+                        if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 4: Speaker embedding computed! shape=[" << ge_tensor.raw()->ne[0] << ", " << ge_tensor.raw()->ne[1] << "]" << std::endl;
                         float ge_sum = 0.0f;
                         for (float v : cache.speaker_embedding) ge_sum += std::abs(v);
                         if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 4: ge L1 norm=" << ge_sum << std::endl;
@@ -1011,49 +1018,48 @@ static void gpt_sovits_get_or_create_prompt_cache(
                         std::min(cache.speaker_embedding.size(), prompt_ge.size()), prompt_ge.data());
             
             // 5.2 Build graph
-            nn::Context prompt_vits_context(24 * 1024 * 1024, impl->vits_target_backend);
-            prompt_vits_context.set_compute_policy(
-                nn::ComputePolicy::for_backend(impl->vits_target_backend));
-            struct ggml_context* ctx_prompt_vits = prompt_vits_context.native_handle();
-            struct ggml_tensor* prompt_phone_tensor = prompt_vits_context.input<int32_t>(
-                "prompt_phone_ids", {static_cast<int64_t>(prompt_phone_ids.size())}, nn::data::borrow(prompt_phone_ids));
-            struct ggml_tensor* prompt_semantics_tensor = prompt_vits_context.input<int32_t>(
-                "prompt_semantics", {static_cast<int64_t>(cache.hubert_codes.size())}, nn::data::borrow(cache.hubert_codes));
-            struct ggml_tensor* ge_tensor = prompt_vits_context.input<float>(
-                "prompt_speaker_embedding", {current_ge_dim, 1}, nn::data::borrow(prompt_ge));
-            
+            const runtime::ComputePolicy prompt_policy =
+                runtime::ComputePolicy::for_backend(impl->vits_target_backend);
+            tensor::Context prompt_vits_context(impl->vits_target_backend, prompt_policy);
+            tensor::Tensor prompt_phone_tensor = prompt_vits_context.input<int32_t>(
+                "prompt_phone_ids", {static_cast<int64_t>(prompt_phone_ids.size())});
+            tensor::Tensor prompt_semantics_tensor = prompt_vits_context.input<int32_t>(
+                "prompt_semantics", {static_cast<int64_t>(cache.hubert_codes.size())});
+            tensor::Tensor ge_tensor = prompt_vits_context.input<float>(
+                "prompt_speaker_embedding", {1, current_ge_dim});
+
             VITSModel::EncodeResult enc_res = impl->vits->encode_semantic_base(
                 prompt_vits_context,
                 prompt_phone_tensor,
                 prompt_semantics_tensor,
-                ge_tensor,
-                impl->vits_target_backend
-            );
-            
-            if (enc_res.y2) {
+                ge_tensor);
+
+            if (enc_res.y2.defined()) {
                 VITSModelCFM* cfm_model = dynamic_cast<VITSModelCFM*>(impl->vits.get());
                 if (cfm_model) {
-                    struct ggml_tensor* cond_text = cfm_model->condition_features(
-                        prompt_vits_context, enc_res.y2, enc_res.ge,
-                        impl->vits_target_backend);
-                    if (!cond_text) {
-                        ggml_free(ctx_prompt_vits);
+                    tensor::Tensor cond_text = cfm_model->condition_features(
+                        prompt_vits_context, enc_res.y2, enc_res.ge);
+                    if (!cond_text.defined()) {
+                        ggml_free(ctx_graph);
                         return;
                     }
-                    
-                    struct ggml_cgraph* prompt_graph = ggml_new_graph_custom(ctx_prompt_vits, 16384, false);
-                    ggml_build_forward_expand(prompt_graph, cond_text);
 
                     try {
-                        nn::Executor prompt_executor(
+                        runtime::Executor prompt_executor(
                             impl->vits_target_backend,
-                            impl->workspace_for(impl->vits_target_backend));
-                        prompt_executor.prepare(prompt_vits_context, prompt_graph);
-                        prompt_executor.compute(prompt_vits_context, prompt_graph);
+                            impl->workspace_for(impl->vits_target_backend),
+                            prompt_policy);
+                        runtime::Graph prompt_graph = prompt_executor.build(
+                            prompt_vits_context, cond_text);
+                        prompt_graph.set_input<int32_t>(prompt_phone_tensor, prompt_phone_ids);
+                        prompt_graph.set_input<int32_t>(prompt_semantics_tensor, cache.hubert_codes);
+                        prompt_graph.set_input<float>(ge_tensor, prompt_ge);
+                        prompt_graph.run();
 
-                        int64_t prompt_fea_nelems = ggml_nelements(cond_text);
-                        cache.prompt_fea_ref.resize(prompt_fea_nelems);
-                        ggml_backend_tensor_get(cond_text, cache.prompt_fea_ref.data(), 0, prompt_fea_nelems * sizeof(float));
+                        const int64_t prompt_fea_nelems = cond_text.numel();
+                        cache.prompt_fea_ref.resize(static_cast<size_t>(prompt_fea_nelems));
+                        prompt_graph.read_output<float>(
+                            cond_text, cache.prompt_fea_ref.data(), cache.prompt_fea_ref.size());
 
                         if (g_log_enabled) std::cout << "[GPT-SoVITS] Step 5: Prompt encoder features computed! size=" << cache.prompt_fea_ref.size() << std::endl;
                     } catch (const std::exception& error) {
@@ -1098,7 +1104,6 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
         return nullptr;
     }
     phonemizer::PhonemizerResult target_res;
-    struct ggml_tensor* target_bert_out = nullptr;
     std::string cid(cache_id);
     auto it = impl->prompt_caches.find(cid);
     if (it == impl->prompt_caches.end()) {
@@ -1167,9 +1172,12 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
             /* .no_alloc   = */ false
         };
         ctx_graph = ggml_init(init_params);
-        nn::Context graph_context = nn::Context::borrow(ctx_graph);
-        bert_features_tensor = graph_context.empty<float>("bert.features", {1024, text_len});
-        graph_context.write(bert_features_tensor, fused_bert_aligned.data(), fused_bert_aligned.size());
+        bert_features_tensor = ggml_new_tensor_2d(ctx_graph, GGML_TYPE_F32, 1024, text_len);
+        ggml_set_name(bert_features_tensor, "bert.features");
+        std::memcpy(
+            bert_features_tensor->data,
+            fused_bert_aligned.data(),
+            fused_bert_aligned.size() * sizeof(float));
     } else {
         std::string lang_str(language);
         struct ggml_init_params init_params = {
@@ -1236,12 +1244,12 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
             std::memcpy(fused_bert_aligned.data() + 1024 * prompt_len, target_bert_aligned.data(), 1024 * target_len * sizeof(float));
         }
 
-        nn::Context graph_context = nn::Context::borrow(ctx_graph);
-        bert_features_tensor = graph_context.empty<float>("bert.features", {1024, text_len});
-        graph_context.write(bert_features_tensor, fused_bert_aligned.data(), fused_bert_aligned.size());
-        if (lang_str == "zh" || lang_str == "zh_en" || lang_str == "all_zh" || lang_str == "auto" || lang_str.empty()) {
-            target_bert_out = bert_features_tensor; // set to non-null
-        }
+        bert_features_tensor = ggml_new_tensor_2d(ctx_graph, GGML_TYPE_F32, 1024, text_len);
+        ggml_set_name(bert_features_tensor, "bert.features");
+        std::memcpy(
+            bert_features_tensor->data,
+            fused_bert_aligned.data(),
+            fused_bert_aligned.size() * sizeof(float));
     }
 
     // 3. Predict semantic codes using T2S (autoregressive transformer decoder)
@@ -1347,19 +1355,6 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
     const bool uses_cfm = impl->vits && impl->vits->profile.uses_cfm;
     const char* cfm_monolithic_env = std::getenv("GPT_SOVITS_CFM_MONOLITHIC");
     const bool use_staged_cfm = uses_cfm && (!cfm_monolithic_env || std::string(cfm_monolithic_env) != "1");
-    int word2ph_size = is_overridden ? 1 : (int)target_res.word2ph.size();
-    int bert_out_len = is_overridden ? target_len : (int)target_res.phones.size();
-    
-    std::vector<int32_t> dummy_word2ph(1, 1);
-    const int32_t* word2ph_ptr = is_overridden ? dummy_word2ph.data() : target_res.word2ph.data();
-    std::vector<float> zero_bert;
-    const float* bert_data = nullptr;
-    if (is_overridden || target_bert_out) {
-        bert_data = fused_bert_aligned.data() + 1024 * prompt_len;
-    } else {
-        zero_bert.assign(1024 * bert_out_len, 0.0f);
-        bert_data = zero_bert.data();
-    }
 
     int current_ge_dim = impl->vits->profile.ge_dim;
     VITSRunState vits_run;
@@ -1409,34 +1404,28 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
         }
         out_samples = static_cast<int>(impl->last_synthesized_audio.size());
     } else {
-        nn::Context vits_context(uses_cfm ? 256 * 1024 * 1024 : 32 * 1024 * 1024, impl->vits_target_backend);
-        vits_context.set_compute_policy(nn::ComputePolicy::for_backend(impl->vits_target_backend));
-        struct ggml_context* ctx_vits = vits_context.native_handle();
+        const runtime::ComputePolicy vits_policy =
+            runtime::ComputePolicy::for_backend(impl->vits_target_backend);
+        tensor::Context vits_context(impl->vits_target_backend, vits_policy);
 
-        struct ggml_tensor* target_phone_tensor = vits_context.input<int32_t>(
-            "target_phone_ids", {static_cast<int64_t>(target_phone_ids.size())}, nn::data::borrow(target_phone_ids));
-        struct ggml_tensor* target_word2ph_tensor = vits_context.input<int32_t>(
-            "target_word2ph", {word2ph_size}, nn::data::borrow(word2ph_ptr, word2ph_size));
-        struct ggml_tensor* pred_semantics_tensor = vits_context.input<int32_t>(
-            "pred_semantics", {static_cast<int64_t>(pred_semantics.size())}, nn::data::borrow(pred_semantics));
-        struct ggml_tensor* target_bert_out_gpu = vits_context.input<float>(
-            "target_bert", {1024, bert_out_len}, nn::data::borrow(bert_data, 1024 * bert_out_len));
-        struct ggml_tensor* ge_tensor = vits_context.input<float>(
-            "speaker_embedding", {current_ge_dim, 1}, nn::data::borrow(ge_input));
+        tensor::Tensor target_phone_tensor = vits_context.input<int32_t>(
+            "target_phone_ids", {static_cast<int64_t>(target_phone_ids.size())});
+        tensor::Tensor pred_semantics_tensor = vits_context.input<int32_t>(
+            "pred_semantics", {static_cast<int64_t>(pred_semantics.size())});
+        tensor::Tensor ge_tensor = vits_context.input<float>(
+            "speaker_embedding", {1, current_ge_dim});
 
-        struct ggml_tensor* synth_audio = impl->vits->forward(
+        tensor::Tensor synth_audio = impl->vits->forward(
             vits_context,
             target_phone_tensor,
-            nullptr, // phone_lengths
-            target_word2ph_tensor,
-            target_bert_out_gpu,
+            tensor::Tensor{}, // phone_lengths
+            tensor::Tensor{}, // target_word2ph
+            tensor::Tensor{}, // target_bert
             pred_semantics_tensor,
             ge_tensor, // pass speaker embedding (ge) as refer_audio
             vits_run,
-            speed,
-            impl->vits_target_backend
-        );
-        if (!synth_audio) {
+            speed);
+        if (!synth_audio.defined()) {
             std::cerr << "[GPT-SoVITS] Error: VITS failed to build the synthesis graph.\n";
             ggml_free(ctx_graph);
             impl->offload_model(1);
@@ -1444,25 +1433,26 @@ static const float* gpt_sovits_synthesize_single_segment_with_cache(
             impl->offload_model(3);
             return nullptr;
         }
-        // 5. Build and evaluate the graph using backend
-
-        struct ggml_cgraph* gf = ggml_new_graph_custom(ctx_vits, uses_cfm ? 524288 : 65536, false);
-
-        ggml_build_forward_expand(gf, synth_audio);
         try {
-            nn::Executor vits_executor(
+            runtime::Executor vits_executor(
                 impl->vits_target_backend,
-                impl->workspace_for(impl->vits_target_backend));
-            vits_executor.prepare(vits_context, gf);
-            vits_executor.compute(vits_context, gf);
+                impl->workspace_for(impl->vits_target_backend),
+                vits_policy);
+            runtime::Graph vits_graph = vits_executor.build(vits_context, synth_audio);
+            vits_graph.set_input<int32_t>(target_phone_tensor, target_phone_ids);
+            vits_graph.set_input<int32_t>(pred_semantics_tensor, pred_semantics);
+            vits_graph.set_input<float>(ge_tensor, ge_input);
+            vits_graph.run();
+
+            out_samples = static_cast<int>(synth_audio.numel());
+            impl->last_synthesized_audio.resize(static_cast<size_t>(out_samples));
+            vits_graph.read_output<float>(
+                synth_audio,
+                impl->last_synthesized_audio.data(),
+                impl->last_synthesized_audio.size());
         } catch (const std::exception& error) {
             std::cerr << "[GPT-SoVITS] VITS execution failed: " << error.what() << std::endl;
         }
-
-        // Convert synthesized tensor to final PCM float array in the resident memory
-        out_samples = (int)ggml_nelements(synth_audio);
-        impl->last_synthesized_audio.resize(out_samples);
-        ggml_backend_tensor_get(synth_audio, impl->last_synthesized_audio.data(), 0, out_samples * sizeof(float));
     }
     int64_t t_vits_end = ggml_time_us();
     if (g_log_enabled) {
@@ -2218,18 +2208,18 @@ private:
         if (!reference_model_identity_.empty()) return reference_model_identity_;
         uint64_t hash = 1469598103934665603ull;
         for (const auto& path : {hubert_path_, bert_path_, t2s_path_, vits_path_, speaker_encoder_path_}) {
-            const uint64_t value = path.empty() ? 0 : hash_file(std::filesystem::u8path(path));
+            const uint64_t value = path.empty() ? 0 : hash_file(io::utf8_to_path(path));
             if (!path.empty() && value == 0) return {};
             hash = append_hash(hash, &value, sizeof(value));
         }
-        const auto root = std::filesystem::u8path(dict_dir_);
+        const std::filesystem::path root = io::utf8_to_path(dict_dir_);
         std::vector<std::filesystem::path> files;
         for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
             if (entry.is_regular_file()) files.push_back(entry.path());
         }
         std::sort(files.begin(), files.end());
         for (const auto& path : files) {
-            const std::string name = path.lexically_relative(root).generic_u8string();
+            const std::string name = io::generic_path_to_utf8(path.lexically_relative(root));
             const uint64_t length = name.size();
             const uint64_t value = hash_file(path);
             if (value == 0) return {};
@@ -2262,7 +2252,7 @@ private:
                 hash = append_hash(hash, value->data(), value->size());
             }
             const int device = get_backend_device_type(impl.vits_target_backend);
-            path = std::filesystem::u8path(directory) / "gpt-sovits-reference-v1" /
+            path = io::utf8_to_path(directory) / "gpt-sovits-reference-v1" /
                 model_identity / std::to_string(device) / (hex_hash(hash) + ".features.bin");
             if (!session.prompt_cache_ && std::filesystem::is_regular_file(path)) {
                 gpt_sovits::PromptCache cache;
@@ -2333,7 +2323,7 @@ public:
                           << "' does not exist: " << resolved.string() << std::endl;
                 return false;
             }
-            output = resolved.u8string();
+            output = io::path_to_utf8(resolved);
             return true;
         };
 
@@ -2352,7 +2342,7 @@ public:
                           << resolved.string() << std::endl;
                 return false;
             }
-            speaker_encoder = resolved.u8string();
+            speaker_encoder = io::path_to_utf8(resolved);
         }
 
         runtime_ = rt;
@@ -2370,7 +2360,7 @@ public:
                           << resolved.string() << std::endl;
                 return false;
             }
-            g2p_en = resolved.u8string();
+            g2p_en = io::path_to_utf8(resolved);
         }
         speaker_encoder_path_ = std::move(speaker_encoder);
         std::string g2pw;
@@ -2382,12 +2372,12 @@ public:
                           << resolved.string() << std::endl;
                 return false;
             }
-            g2pw = resolved.u8string();
+            g2pw = io::path_to_utf8(resolved);
         }
         g2p_en_path_ = std::move(g2p_en);
         g2pw_path_ = std::move(g2pw);
         speaker_encoder_identity_ = speaker_encoder_path_.empty()
-            ? 0 : hash_file(std::filesystem::u8path(speaker_encoder_path_));
+            ? 0 : hash_file(io::utf8_to_path(speaker_encoder_path_));
         speaker_cache_root_ = config.base_directory.parent_path() /
             "voices" / ".cache" / "speaker_embeddings";
 

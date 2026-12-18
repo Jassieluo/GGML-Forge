@@ -31,3 +31,27 @@ if (MSVC)
 else()
     target_compile_options(ggml_runtime PRIVATE -Wall -Wextra)
 endif()
+
+add_library(ggml_runtime_cxx STATIC
+    graph.cpp
+    executor.cpp
+)
+
+set_target_properties(ggml_runtime_cxx PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_include_directories(ggml_runtime_cxx PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/ggml/include
+)
+
+target_link_libraries(ggml_runtime_cxx PUBLIC
+    ggml_runtime
+    ggml_tensor
+    ggml_io
+)
+
+if (MSVC)
+    target_compile_options(ggml_runtime_cxx PRIVATE /EHsc /utf-8 /W3)
+else()
+    target_compile_options(ggml_runtime_cxx PRIVATE -Wall -Wextra)
+endif()

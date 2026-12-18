@@ -1,8 +1,9 @@
 #include "providers/kokoro/frontend/kokoro_g2p.h"
 #include "providers/kokoro/models/kokoro_model.h"
 #include "categories/tts/tts.h"
-#include "runtime/runtime_internal.h"
 #include "domains/audio/io/audio_io.h"
+#include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -40,15 +42,15 @@ int run_parity(const std::vector<std::string>& args) {
         kokoro::KokoroModel model;
         if (!model.load(args[3], b)) return 1;
 
-        const auto ids = read_bin_file<int32_t>(args[4]);
-        const auto ref_s = read_bin_file<float>(args[5]);
+        const std::vector<int32_t> ids = read_bin_file<int32_t>(args[4]);
+        const std::vector<float> ref_s = read_bin_file<float>(args[5]);
         std::mt19937_64 rng(0);
-        nn::Workspace ws(b);
-        const auto wav = model.synthesize_tokens(ids, ref_s, 1.0f, b, rng, &ws, true, args[7]);
+        runtime::Workspace ws(b);
+        const std::vector<float> wav = model.synthesize_tokens(ids, ref_s, 1.0f, b, rng, &ws, true, args[7]);
         if (wav.empty()) return 1;
         std::string err;
         return domains::audio::save_wav_pcm16_mono(
-            std::filesystem::u8path(args[6]), wav.data(), wav.size(),
+            io::utf8_to_path(args[6]), wav.data(), wav.size(),
             static_cast<uint32_t>(model.config.sample_rate), err) ? 0 : 1;
     }
     return 2;
@@ -73,7 +75,7 @@ void test_schema_and_limits() {
 
 void test_g2p() {
     const std::string res_dir = "models/tts/kokoro/resources";
-    if (!std::filesystem::is_directory(std::filesystem::u8path(res_dir))) {
+    if (!std::filesystem::is_directory(io::utf8_to_path(res_dir))) {
         return;
     }
     kokoro::KokoroG2P g2p;

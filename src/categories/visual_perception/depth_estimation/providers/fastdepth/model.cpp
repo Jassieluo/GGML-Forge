@@ -4,74 +4,91 @@
 #include <stdexcept>
 
 namespace visual_perception::depth::fastdepth {
+namespace {
 
-ConvAct::ConvAct(int kernel, int stride, int padding, int groups, Activation activation)
-    : activation_(activation), conv_(submodule<nn::Conv2d>("conv", stride, padding)) {
-    conv_.groups = groups;
+tensor::Tensor upscale_2x_nearest(tensor::Context& context, const tensor::Tensor& x) {
+    ggml_tensor* up = ggml_upscale(
+        context.native_handle(), x.as_ggml_4d(), 2, GGML_SCALE_MODE_NEAREST);
+    if (!up) {
+        throw std::runtime_error("FastDepth upscale_2x_nearest returned nullptr");
+    }
+    return tensor::Tensor::from_ggml(
+        context, up, {x.size(0), x.size(1), x.size(2) * 2, x.size(3) * 2});
 }
 
-ggml_tensor* ConvAct::forward(nn::Context& context, ggml_tensor* input,
-                              ggml_backend_t backend) {
-    ggml_tensor* value = conv_.forward(context, input);
-    if (!value) throw std::runtime_error("FastDepth convolution layout rejected");
-    if (activation_ == Activation::relu) return ggml_relu(context.native_handle(), value);
-    if (activation_ == Activation::relu6) return ggml_clamp(context.native_handle(), value, 0.0f, 6.0f);
+} // namespace
+
+ConvAct::ConvAct(int kernel, int stride, int padding, int groups, Activation activation)
+    : activation_(activation), conv(stride, padding) {
+    (void)kernel;
+    conv.groups = groups;
+}
+
+tensor::Tensor ConvAct::forward(tensor::Context& context, const tensor::Tensor& input) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    tensor::Tensor value = conv.forward(context, input);
+    if (!value.defined()) {
+        throw std::runtime_error("FastDepth convolution layout rejected");
+    }
+    if (activation_ == Activation::relu) {
+        return value.relu();
+    }
+    if (activation_ == Activation::relu6) {
+        return tensor::Tensor::from_ggml(
+            context,
+            ggml_clamp(context.native_handle(), value.as_ggml_1d(), 0.0f, 6.0f),
+            value.shape());
+    }
     return value;
 }
 
-Separable::Separable(int channels, int kernel, int stride, int padding,
-                     Activation activation)
-    : depthwise_(submodule<ConvAct>("depthwise", kernel, stride, padding, channels, activation)),
-      pointwise_(submodule<ConvAct>("pointwise", 1, 1, 0, 1, activation)) {}
+Separable::Separable(int channels, int kernel, int stride, int padding, Activation activation)
+    : depthwise(kernel, stride, padding, channels, activation),
+      pointwise(1, 1, 0, 1, activation) {}
 
-ggml_tensor* Separable::forward(nn::Context& context, ggml_tensor* input,
-                                ggml_backend_t backend) {
-    return pointwise_.forward(context, depthwise_.forward(context, input, backend), backend);
+tensor::Tensor Separable::forward(tensor::Context& context, const tensor::Tensor& input) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    return pointwise.forward(context, depthwise.forward(context, input));
 }
 
 Model::Model()
-    : stem_(submodule<ConvAct>("stem", 3, 2, 1, 1, Activation::relu6)),
-      encoder_(submodule<nn::ModuleList<Separable>>("encoder")),
-      decoder_(submodule<nn::ModuleList<Separable>>("decoder")),
-      output_(submodule<ConvAct>("output", 1, 1, 0, 1, Activation::none)) {
-    const std::array<int, 13> input = {16,56,88,120,144,256,408,376,272,288,296,328,480};
-    const std::array<int, 13> stride = {1,2,1,2,1,2,1,1,1,1,1,2,1};
-    for (size_t i = 0; i < input.size(); ++i)
-        encoder_.emplace_back(input[i], 3, stride[i], 1, Activation::relu6);
-    decoder_.emplace_back(512, 5, 1, 2, Activation::relu);
-    decoder_.emplace_back(200, 5, 1, 2, Activation::relu);
-    decoder_.emplace_back(256, 5, 1, 2, Activation::relu);
-    decoder_.emplace_back(120, 5, 1, 2, Activation::relu);
-    decoder_.emplace_back(56, 5, 1, 2, Activation::relu);
+    : stem(3, 2, 1, 1, Activation::relu6),
+      output(1, 1, 0, 1, Activation::none) {
+    const std::array<int, 13> input = {16, 56, 88, 120, 144, 256, 408, 376, 272, 288, 296, 328, 480};
+    const std::array<int, 13> stride = {1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 1, 2, 1};
+    encoder.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        encoder.emplace_back(input[i], 3, stride[i], 1, Activation::relu6);
+    }
+    decoder.reserve(5);
+    decoder.emplace_back(512, 5, 1, 2, Activation::relu);
+    decoder.emplace_back(200, 5, 1, 2, Activation::relu);
+    decoder.emplace_back(256, 5, 1, 2, Activation::relu);
+    decoder.emplace_back(120, 5, 1, 2, Activation::relu);
+    decoder.emplace_back(56, 5, 1, 2, Activation::relu);
 }
 
-ggml_tensor* Model::forward(nn::Context& context, ggml_tensor* input,
-                            ggml_backend_t backend) {
-    ggml_context* ctx = context.native_handle();
-    ggml_tensor* value = stem_.forward(context, input, backend);
-    ggml_tensor* skip112 = nullptr;
-    ggml_tensor* skip56 = nullptr;
-    ggml_tensor* skip28 = nullptr;
-    for (size_t i = 0; i < encoder_.size(); ++i) {
-        value = encoder_[i].forward(context, value, backend);
+tensor::Tensor Model::forward(tensor::Context& context, const tensor::Tensor& input) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    tensor::Tensor value = stem.forward(context, input);
+    tensor::Tensor skip112;
+    tensor::Tensor skip56;
+    tensor::Tensor skip28;
+    for (size_t i = 0; i < encoder.size(); ++i) {
+        value = encoder[i].forward(context, value);
         if (i == 0) skip112 = value;
         if (i == 2) skip56 = value;
         if (i == 4) skip28 = value;
     }
-    value = ggml_upscale(ctx, decoder_[0].forward(context, value, backend), 2,
-                         GGML_SCALE_MODE_NEAREST);
-    value = ggml_upscale(ctx, decoder_[1].forward(context, value, backend), 2,
-                         GGML_SCALE_MODE_NEAREST);
-    value = ggml_add(ctx, value, skip28);
-    value = ggml_upscale(ctx, decoder_[2].forward(context, value, backend), 2,
-                         GGML_SCALE_MODE_NEAREST);
-    value = ggml_add(ctx, value, skip56);
-    value = ggml_upscale(ctx, decoder_[3].forward(context, value, backend), 2,
-                         GGML_SCALE_MODE_NEAREST);
-    value = ggml_add(ctx, value, skip112);
-    value = ggml_upscale(ctx, decoder_[4].forward(context, value, backend), 2,
-                         GGML_SCALE_MODE_NEAREST);
-    return output_.forward(context, value, backend);
+    value = upscale_2x_nearest(context, decoder[0].forward(context, value));
+    value = upscale_2x_nearest(context, decoder[1].forward(context, value));
+    value = value + skip28;
+    value = upscale_2x_nearest(context, decoder[2].forward(context, value));
+    value = value + skip56;
+    value = upscale_2x_nearest(context, decoder[3].forward(context, value));
+    value = value + skip112;
+    value = upscale_2x_nearest(context, decoder[4].forward(context, value));
+    return output.forward(context, value);
 }
 
 } // namespace visual_perception::depth::fastdepth

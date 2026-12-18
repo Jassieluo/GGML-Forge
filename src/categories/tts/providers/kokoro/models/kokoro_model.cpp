@@ -1,10 +1,17 @@
 #include "providers/kokoro/models/kokoro_model.h"
 
-#include "ggml-alloc.h"
 #include "gguf.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/fs.h"
+#include "io/gguf.h"
+#include "io/gguf_metadata.h"
+#include "io/load.h"
+#include "nn/functional/attention.h"
+#include "nn/functional/padding.h"
+#include "nn/functional/interpolation.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/policy.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +22,7 @@
 #include <iostream>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 
 namespace kokoro {
 namespace {
@@ -23,15 +31,15 @@ constexpr double kPi = 3.14159265358979323846;
 
 void dump_f32(const std::string& dir, const std::string& name, const float* data, size_t n) {
     if (dir.empty() || !data || n == 0) return;
-    std::filesystem::create_directories(std::filesystem::u8path(dir));
-    std::ofstream f(std::filesystem::u8path(dir) / name, std::ios::binary);
+    std::filesystem::create_directories(io::utf8_to_path(dir));
+    std::ofstream f(io::utf8_to_path(dir) / name, std::ios::binary);
     if (f) f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n * sizeof(float)));
 }
 
 void dump_i32(const std::string& dir, const std::string& name, const int32_t* data, size_t n) {
     if (dir.empty() || !data || n == 0) return;
-    std::filesystem::create_directories(std::filesystem::u8path(dir));
-    std::ofstream f(std::filesystem::u8path(dir) / name, std::ios::binary);
+    std::filesystem::create_directories(io::utf8_to_path(dir));
+    std::ofstream f(io::utf8_to_path(dir) / name, std::ios::binary);
     if (f) f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n * sizeof(int32_t)));
 }
 
@@ -65,11 +73,19 @@ void read_param_f32(const nn::Parameter& p, std::vector<float>& out) {
     } else if (t->type == GGML_TYPE_Q8_0) {
         std::vector<uint8_t> raw(ggml_nbytes(t));
         ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
-        const auto* traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        const ggml_type_traits* traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
         if (traits && traits->to_float) {
             traits->to_float(raw.data(), out.data(), static_cast<int64_t>(n));
         }
     }
+}
+
+tensor::Tensor leaky_relu_t(tensor::Context& context, const tensor::Tensor& x, float slope) {
+    ggml_tensor* out = ggml_leaky_relu(context.native_handle(), x.as_ggml_1d(), slope, false);
+    if (!out) {
+        throw std::runtime_error("kokoro leaky_relu returned nullptr");
+    }
+    return tensor::Tensor::from_ggml(context, out, x.shape());
 }
 
 } // namespace
@@ -88,45 +104,40 @@ void KokoroAlbert::configure(int layers, int hidden, int heads, float eps) {
     eproj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
-ggml_tensor* KokoroAlbert::forward(
-    nn::Context& context, ggml_tensor* input_ids, int64_t seq_len, ggml_backend_t backend
-) {
-    ggml_context* ctx = context.native_handle();
+tensor::Tensor KokoroAlbert::forward(
+    tensor::Context& context, const tensor::Tensor& input_ids) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    const int64_t seq_len = input_ids.size(0);
 
     std::vector<int32_t> pos_vals(static_cast<size_t>(seq_len));
     std::iota(pos_vals.begin(), pos_vals.end(), 0);
-    ggml_tensor* pos_ids = context.constant<int32_t>("albert.pos", {seq_len}, nn::data::copy(pos_vals));
+    tensor::Tensor pos_ids = context.constant<int32_t>("albert.pos", {seq_len}, pos_vals);
     std::vector<int32_t> type_vals(static_cast<size_t>(seq_len), 0);
-    ggml_tensor* type_ids = context.constant<int32_t>("albert.tok_type", {seq_len}, nn::data::copy(type_vals));
+    tensor::Tensor type_ids = context.constant<int32_t>("albert.tok_type", {seq_len}, type_vals);
 
-    ggml_tensor* h = we.forward(context, input_ids);
-    h = ggml_add(ctx, h, pe.forward(context, pos_ids));
-    h = ggml_add(ctx, h, te.forward(context, type_ids));
-    h = eln.forward(context, h);
-    h = eproj.forward(context, h); // [768, T]
+    tensor::Tensor h = we.forward(context, input_ids) +
+        pe.forward(context, pos_ids) +
+        te.forward(context, type_ids);
+    h = eproj.forward(context, eln.forward(context, h)); // [T, 768]
 
     const int head_dim = hidden_size / num_heads; // 64
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const tensor::Tensor empty_mask;
 
     for (int l = 0; l < num_layers; ++l) {
-        ggml_tensor* Q = q.forward(context, h);
-        ggml_tensor* K = k.forward(context, h);
-        ggml_tensor* V = v.forward(context, h);
+        tensor::Tensor Q = q.forward(context, h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
+        tensor::Tensor K = k.forward(context, h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
+        tensor::Tensor V = v.forward(context, h).reshape({seq_len, num_heads, head_dim}).transpose(0, 1);
 
-        Q = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, Q, head_dim, num_heads, seq_len), 0, 2, 1, 3));
-        K = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, K, head_dim, num_heads, seq_len), 0, 2, 1, 3));
-        V = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, V, head_dim, num_heads, seq_len), 0, 2, 1, 3));
-
-        // Bidirectional self-attention (mask == nullptr)
-        ggml_tensor* att = ggml_ops_attention(ctx, Q, K, V, nullptr, nullptr, scale, -1, backend);
-        att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), hidden_size, seq_len);
+        tensor::Tensor att = nn::F::attention(context, Q, K, V, empty_mask, nullptr, scale, -1);
+        att = att.transpose(0, 1).contiguous().reshape({seq_len, hidden_size});
         att = dense.forward(context, att);
-        h = att_ln.forward(context, ggml_add(ctx, att, h));
+        h = att_ln.forward(context, att + h);
 
-        ggml_tensor* ff = ffn_out.forward(context, ggml_gelu(ctx, ffn.forward(context, h)));
-        h = full_ln.forward(context, ggml_add(ctx, ff, h));
+        tensor::Tensor ff = ffn_out.forward(context, ffn.forward(context, h).gelu());
+        h = full_ln.forward(context, ff + h);
     }
-    return h; // [768, T]
+    return h; // [T, 768]
 }
 
 void KokoroTextEncoder::configure(int kernel_size) {
@@ -140,67 +151,62 @@ void KokoroTextEncoder::configure(int kernel_size) {
     n2.eps = 1e-5f;
 }
 
-ggml_tensor* KokoroTextEncoder::forward(
-    nn::Context& context, ggml_tensor* input_ids, ggml_backend_t backend
-) {
-    ggml_context* ctx = context.native_handle();
-    // emb.forward -> [512, T]; switch to LCN [T, 512] for Conv1d
-    ggml_tensor* x = ggml_cont(ctx, ggml_transpose(ctx, emb.forward(context, input_ids)));
+tensor::Tensor KokoroTextEncoder::forward(
+    tensor::Context& context, const tensor::Tensor& input_ids) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    // emb.forward -> [T, 512]; switch to [C, T] = [512, T] for Conv1d
+    tensor::Tensor x = emb.forward(context, input_ids).transpose(0, 1).contiguous();
 
-    auto run_block = [&](nn::Conv1d& conv, nn::LayerNorm& norm, ggml_tensor* in_lcn) {
-        ggml_tensor* h = conv.forward_lcn(context, in_lcn); // [T, 512]
-        // Channel-wise LayerNorm expects normalized axis in ne[0]
-        h = ggml_cont(ctx, ggml_transpose(ctx, h));         // [512, T]
+    auto run_block = [&](nn::Conv1d& conv, nn::LayerNorm& norm, const tensor::Tensor& in_cl) {
+        tensor::Tensor h = conv.forward(context, in_cl).transpose(0, 1).contiguous(); // [T, 512]
         h = norm.forward(context, h);
-        h = ggml_leaky_relu(ctx, h, 0.2f, false);
-        return ggml_cont(ctx, ggml_transpose(ctx, h));      // [T, 512]
+        h = leaky_relu_t(context, h, 0.2f);
+        return h.transpose(0, 1).contiguous(); // [512, T]
     };
 
     x = run_block(c0, n0, x);
     x = run_block(c1, n1, x);
     x = run_block(c2, n2, x);
 
-    // BiLSTM expects [512, T]
-    x = ggml_cont(ctx, ggml_transpose(ctx, x));
-    return lstm.forward(context, x); // [512, T]
+    // BiLSTM expects [T, 512]
+    return lstm.forward(context, x.transpose(0, 1).contiguous()); // [T, 512]
 }
 
-ggml_tensor* KokoroAdaLayerNorm::forward(nn::Context& context, ggml_tensor* x, ggml_tensor* style) {
-    ggml_context* ctx = context.native_handle();
-    const int64_t C = x->ne[0];
-    ggml_tensor* h = fc.forward(context, ggml_reshape_2d(ctx, style, style->ne[0], 1)); // [2*C, 1]
-    const size_t eb = ggml_element_size(h);
-    ggml_tensor* gamma = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, h, C, 1, h->nb[1], 0)), C);
-    ggml_tensor* beta = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, h, C, 1, h->nb[1], static_cast<size_t>(C) * eb)), C);
-
-    ggml_tensor* ones = context.constant<float>(
-        "adain.one", {C}, nn::data::copy(std::vector<float>(static_cast<size_t>(C), 1.0f)));
-    ggml_tensor* scale = ggml_add(ctx, gamma, ones);
-    ggml_tensor* normed = ggml_norm(ctx, x, eps); // along ne[0] == C
-    ggml_tensor* scaled = ggml_mul(ctx, normed, ggml_reshape_2d(ctx, scale, C, 1));
-    return ggml_add(ctx, scaled, ggml_reshape_2d(ctx, beta, C, 1));
+tensor::Tensor KokoroAdaLayerNorm::forward(
+    tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    tensor::Tensor h = fc.forward(context, style.unsqueeze(0)); // [1, 2*C]
+    std::vector<tensor::Tensor> parts = h.chunk(2, -1);
+    tensor::Tensor scale = parts[0] + 1.0f;
+    ggml_tensor* normed_raw = ggml_norm(context.native_handle(), x.as_ggml_2d(), eps);
+    if (!normed_raw) {
+        throw std::runtime_error("KokoroAdaLayerNorm ggml_norm returned nullptr");
+    }
+    tensor::Tensor normed = tensor::Tensor::from_ggml(context, normed_raw, x.shape());
+    return normed * scale + parts[1];
 }
 
-ggml_tensor* KokoroDurationEncoder::forward(
-    nn::Context& context, ggml_tensor* d_en, ggml_tensor* style, ggml_backend_t /*backend*/
-) {
-    ggml_context* ctx = context.native_handle();
-    const int64_t T = d_en->ne[1];
-    const int64_t S = style->ne[0]; // 128
-    ggml_tensor* s_broad = ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, style, S, 1), S, T, 1, 1);
+tensor::Tensor KokoroDurationEncoder::forward(
+    tensor::Context& context, const tensor::Tensor& d_en, const tensor::Tensor& style) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    const int64_t T = d_en.size(0);
+    const int64_t S = style.size(0); // 128
+    ggml_tensor* s_broad_raw = ggml_repeat_4d(
+        context.native_handle(), style.as_ggml_2d(), S, T, 1, 1);
+    tensor::Tensor s_broad = tensor::Tensor::from_ggml(context, s_broad_raw, {T, S});
 
-    ggml_tensor* x = ggml_concat(ctx, d_en, s_broad, 0); // [640, T]
-    x = l0.forward(context, x);                          // [512, T]
-    x = n0.forward(context, x, style);                   // [512, T]
-    x = ggml_concat(ctx, x, s_broad, 0);                 // [640, T]
+    tensor::Tensor x = tensor::Tensor::cat({d_en, s_broad}, 1); // [T, 640]
+    x = l0.forward(context, x);                                 // [T, 512]
+    x = n0.forward(context, x, style);                          // [T, 512]
+    x = tensor::Tensor::cat({x, s_broad}, 1);                   // [T, 640]
 
     x = l1.forward(context, x);
     x = n1.forward(context, x, style);
-    x = ggml_concat(ctx, x, s_broad, 0);
+    x = tensor::Tensor::cat({x, s_broad}, 1);
 
     x = l2.forward(context, x);
     x = n2.forward(context, x, style);
-    return ggml_concat(ctx, x, s_broad, 0);              // [640, T]
+    return tensor::Tensor::cat({x, s_broad}, 1); // [T, 640]
 }
 
 void KokoroAdainResBlk1d::configure(int in_c, int out_c, bool do_upsample) {
@@ -214,52 +220,52 @@ void KokoroAdainResBlk1d::configure(int in_c, int out_c, bool do_upsample) {
     norm2.fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 
     if (in_c != out_c) {
-        conv1x1 = &submodule<nn::Conv1d>("c1x1");
-        conv1x1->stride = 1; conv1x1->padding = 0; conv1x1->dilation = 1; conv1x1->groups = 1;
+        c1x1.emplace();
+        c1x1->stride = 1; c1x1->padding = 0; c1x1->dilation = 1; c1x1->groups = 1;
     } else {
-        conv1x1 = nullptr;
+        c1x1.reset();
     }
     if (upsample) {
-        pool = &submodule<nn::ConvTranspose1d>("pool");
-        pool->stride = 2; pool->padding = 1; pool->output_padding = 1; pool->dilation = 1; pool->groups = in_c;
+        pool.emplace();
+        pool->stride = 2; pool->padding = 1; pool->output_padding = 1;
+        pool->dilation = 1; pool->groups = in_c;
         pool->weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     } else {
-        pool = nullptr;
+        pool.reset();
     }
 }
 
-ggml_tensor* KokoroAdainResBlk1d::forward(
-    nn::Context& context, ggml_tensor* x, ggml_tensor* style, ggml_backend_t backend
-) {
-    ggml_context* ctx = context.native_handle();
-    const int64_t L = x->ne[0];
+tensor::Tensor KokoroAdainResBlk1d::forward(
+    tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    const int64_t L = x.size(1);
 
-    // Residual branch
-    ggml_tensor* r = norm1.forward(context, x, style);
-    r = ggml_leaky_relu(ctx, r, 0.2f, false);
-    if (upsample && pool) {
-        r = pool->forward_lcn(context, r); // [2*L, dim_in]
+    // Residual branch: x is [C, L]
+    tensor::Tensor r = norm1.forward(context, x, style);
+    r = leaky_relu_t(context, r, 0.2f);
+    if (upsample && pool.has_value()) {
+        r = pool->forward(context, r); // [dim_in, 2*L]
     }
-    r = conv1.forward_lcn(context, r);
+    r = conv1.forward(context, r);
     r = norm2.forward(context, r, style);
-    r = ggml_leaky_relu(ctx, r, 0.2f, false);
-    r = conv2.forward_lcn(context, r);
+    r = leaky_relu_t(context, r, 0.2f);
+    r = conv2.forward(context, r);
 
     // Shortcut branch
-    ggml_tensor* sc = x;
+    tensor::Tensor sc = x;
     if (upsample) {
         ggml_ops_ext::ops_resize_nd_config rcfg;
         rcfg.spatial_dims = 1;
         rcfg.input_size[0] = static_cast<int32_t>(L);
         rcfg.output_size[0] = static_cast<int32_t>(2 * L);
         rcfg.mode = ggml_ops_ext::ops_resize_mode::nearest;
-        sc = nn::functional::resize1d(ctx, sc, rcfg, backend);
+        sc = nn::F::resize1d(context, sc, rcfg);
     }
-    if (conv1x1) {
-        sc = conv1x1->forward_lcn(context, sc);
+    if (c1x1.has_value()) {
+        sc = c1x1->forward(context, sc);
     }
 
-    return ggml_scale(ctx, ggml_add(ctx, r, sc), 0.7071067811865475f); // 1 / sqrt(2)
+    return (r + sc) * 0.7071067811865475f; // 1 / sqrt(2)
 }
 
 void KokoroProsodyPredictor::configure(int hidden_dim) {
@@ -281,26 +287,24 @@ void KokoroProsodyPredictor::configure(int hidden_dim) {
 }
 
 void KokoroProsodyPredictor::forward_f0n(
-    nn::Context& context,
-    ggml_tensor* en,
-    ggml_tensor* style,
-    ggml_tensor*& out_f0,
-    ggml_tensor*& out_n,
-    ggml_backend_t backend
-) {
-    ggml_context* ctx = context.native_handle();
-    ggml_tensor* x = shared.forward(context, en); // [512, F]
-    ggml_tensor* x_lcn = ggml_cont(ctx, ggml_transpose(ctx, x)); // [F, 512]
+    tensor::Context& context,
+    const tensor::Tensor& en,
+    const tensor::Tensor& style,
+    tensor::Tensor& out_f0,
+    tensor::Tensor& out_n) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    tensor::Tensor x = shared.forward(context, en);          // [F, 512]
+    tensor::Tensor x_cl = x.transpose(0, 1).contiguous();    // [512, F]
 
-    ggml_tensor* f0 = f0_0.forward(context, x_lcn, style, backend);
-    f0 = f0_1.forward(context, f0, style, backend);
-    f0 = f0_2.forward(context, f0, style, backend);
-    out_f0 = f0_proj.forward_lcn(context, f0); // [2*F, 1]
+    tensor::Tensor f0 = f0_0.forward(context, x_cl, style);
+    f0 = f0_1.forward(context, f0, style);
+    f0 = f0_2.forward(context, f0, style);
+    out_f0 = f0_proj.forward(context, f0); // [1, 2*F]
 
-    ggml_tensor* n = n_0.forward(context, x_lcn, style, backend);
-    n = n_1.forward(context, n, style, backend);
-    n = n_2.forward(context, n, style, backend);
-    out_n = n_proj.forward_lcn(context, n); // [2*F, 1]
+    tensor::Tensor n = n_0.forward(context, x_cl, style);
+    n = n_1.forward(context, n, style);
+    n = n_2.forward(context, n, style);
+    out_n = n_proj.forward(context, n); // [1, 2*F]
 }
 
 void KokoroAdaINResBlock1::configure(int kernel_size, const int dilations[3], bool high_sens_conv) {
@@ -308,50 +312,61 @@ void KokoroAdaINResBlock1::configure(int kernel_size, const int dilations[3], bo
     c2.clear();
     n1.clear();
     n2.clear();
-    a1.append(nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic)).set_sensitivity(nn::Parameter::Sensitivity::high);
-    a1.append(nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic)).set_sensitivity(nn::Parameter::Sensitivity::high);
-    a1.append(nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic)).set_sensitivity(nn::Parameter::Sensitivity::high);
-    a2.append(nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic)).set_sensitivity(nn::Parameter::Sensitivity::high);
-    a2.append(nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic)).set_sensitivity(nn::Parameter::Sensitivity::high);
-    a2.append(nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic)).set_sensitivity(nn::Parameter::Sensitivity::high);
+    a1.clear();
+    a2.clear();
+
+    c1.resize(3);
+    c2.resize(3);
+    n1.resize(3);
+    n2.resize(3);
+    a1.reserve(3);
+    a2.reserve(3);
 
     for (int i = 0; i < 3; ++i) {
-        auto& cv1 = c1.emplace_back();
+        a1.push_back(nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic));
+        a1.back().set_sensitivity(nn::Parameter::Sensitivity::high);
+        a2.push_back(nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic));
+        a2.back().set_sensitivity(nn::Parameter::Sensitivity::high);
+
+        nn::Conv1d& cv1 = c1[static_cast<size_t>(i)];
         cv1.stride = 1;
         cv1.dilation = dilations[i];
         cv1.padding = (kernel_size * dilations[i] - dilations[i]) / 2;
         cv1.groups = 1;
         if (high_sens_conv) cv1.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 
-        auto& cv2 = c2.emplace_back();
+        nn::Conv1d& cv2 = c2[static_cast<size_t>(i)];
         cv2.stride = 1;
         cv2.dilation = 1;
         cv2.padding = (kernel_size - 1) / 2;
         cv2.groups = 1;
         if (high_sens_conv) cv2.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 
-        auto& norm_entry1 = n1.emplace_back();
-        norm_entry1.fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
-        auto& norm_entry2 = n2.emplace_back();
-        norm_entry2.fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        n1[static_cast<size_t>(i)].fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        n2[static_cast<size_t>(i)].fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     }
 }
 
-ggml_tensor* KokoroAdaINResBlock1::forward(
-    nn::Context& context, ggml_tensor* x, ggml_tensor* style, ggml_backend_t backend
-) {
+tensor::Tensor KokoroAdaINResBlock1::forward(
+    tensor::Context& context, const tensor::Tensor& x_in, const tensor::Tensor& style) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_context* ctx = context.native_handle();
+    ggml_backend_t b = resolve_backend(context);
+    tensor::Tensor x = x_in;
     for (int i = 0; i < 3; ++i) {
-        ggml_tensor* xt = n1[i].forward(context, x, style);
-        ggml_tensor* alpha1 = a1[i].tensor();
-        xt = ggml_ops_snake_beta(ctx, xt, alpha1, alpha1, backend);
-        xt = c1[i].forward_lcn(context, xt);
+        const size_t idx = static_cast<size_t>(i);
+        tensor::Tensor xt = n1[idx].forward(context, x, style);
+        ggml_tensor* alpha1 = a1[idx].tensor();
+        ggml_tensor* s1 = ggml_ops_snake_beta(ctx, xt.as_ggml_2d(), alpha1, alpha1, b);
+        if (!s1) throw std::runtime_error("KokoroAdaINResBlock1 snake_beta returned nullptr");
+        xt = c1[idx].forward(context, tensor::Tensor::from_ggml(context, s1, xt.shape()));
 
-        xt = n2[i].forward(context, xt, style);
-        ggml_tensor* alpha2 = a2[i].tensor();
-        xt = ggml_ops_snake_beta(ctx, xt, alpha2, alpha2, backend);
-        xt = c2[i].forward_lcn(context, xt);
-        x = ggml_add(ctx, xt, x);
+        xt = n2[idx].forward(context, xt, style);
+        ggml_tensor* alpha2 = a2[idx].tensor();
+        ggml_tensor* s2 = ggml_ops_snake_beta(ctx, xt.as_ggml_2d(), alpha2, alpha2, b);
+        if (!s2) throw std::runtime_error("KokoroAdaINResBlock1 snake_beta returned nullptr");
+        xt = c2[idx].forward(context, tensor::Tensor::from_ggml(context, s2, xt.shape()));
+        x = xt + x;
     }
     return x;
 }
@@ -365,8 +380,13 @@ void KokoroGenerator::configure(const KokoroConfig& cfg) {
 
     const int num_ups = 2;
     const int dils[3] = {1, 3, 5};
+    ups.resize(static_cast<size_t>(num_ups));
+    nc.resize(static_cast<size_t>(num_ups));
+    nr.resize(static_cast<size_t>(num_ups));
+    rb.resize(static_cast<size_t>(num_ups) * 3);
+
     for (int i = 0; i < num_ups; ++i) {
-        auto& up = ups.emplace_back();
+        nn::ConvTranspose1d& up = ups[static_cast<size_t>(i)];
         up.stride = cfg.upsample_rates[i];
         up.padding = (cfg.upsample_kernels[i] - cfg.upsample_rates[i]) / 2;
         up.dilation = 1;
@@ -374,11 +394,11 @@ void KokoroGenerator::configure(const KokoroConfig& cfg) {
         if (i == 1) up.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 
         for (int j = 0; j < 3; ++j) {
-            auto& block = rb.emplace_back();
-            block.configure(cfg.resblock_kernels[j], cfg.resblock_dilations[j], i == 1);
+            rb[static_cast<size_t>(i * 3 + j)].configure(
+                cfg.resblock_kernels[j], cfg.resblock_dilations[j], i == 1);
         }
 
-        auto& noise_c = nc.emplace_back();
+        nn::Conv1d& noise_c = nc[static_cast<size_t>(i)];
         if (i + 1 < num_ups) {
             const int stride_f0 = cfg.upsample_rates[i + 1]; // 6
             noise_c.stride = stride_f0;
@@ -390,49 +410,48 @@ void KokoroGenerator::configure(const KokoroConfig& cfg) {
         noise_c.dilation = 1;
         noise_c.groups = 1;
 
-        auto& noise_r = nr.emplace_back();
-        noise_r.configure(i == 0 ? 7 : 11, dils, i == 1);
+        nr[static_cast<size_t>(i)].configure(i == 0 ? 7 : 11, dils, i == 1);
     }
 
     cpost.stride = 1; cpost.padding = 3; cpost.dilation = 1; cpost.groups = 1;
     cpost.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 }
 
-ggml_tensor* KokoroGenerator::forward(
-    nn::Context& context,
-    ggml_tensor* x,
-    ggml_tensor* har,
-    ggml_tensor* style,
-    ggml_backend_t backend
-) {
-    ggml_context* ctx = context.native_handle();
+tensor::Tensor KokoroGenerator::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x_in,
+    const tensor::Tensor& har,
+    const tensor::Tensor& style) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    tensor::Tensor x = x_in;
     for (int i = 0; i < 2; ++i) {
-        x = ggml_leaky_relu(ctx, x, 0.1f, false);
-        ggml_tensor* xs_src = nc[i].forward_lcn(context, har);
-        xs_src = nr[i].forward(context, xs_src, style, backend);
+        const size_t idx = static_cast<size_t>(i);
+        x = leaky_relu_t(context, x, 0.1f);
+        tensor::Tensor xs_src = nc[idx].forward(context, har);
+        xs_src = nr[idx].forward(context, xs_src, style);
 
-        x = ups[i].forward_lcn(context, x);
+        x = ups[idx].forward(context, x);
         if (i == 1) {
             // ReflectionPad1d((1, 0)) matches istftnet.py:312
             ggml_ops_ext::ops_pad_nd_config pcfg;
             pcfg.spatial_dims = 1;
-            pcfg.input_size[0] = static_cast<int32_t>(x->ne[0]);
+            pcfg.input_size[0] = static_cast<int32_t>(x.size(1));
             pcfg.padding_before[0] = 1;
             pcfg.padding_after[0] = 0;
             pcfg.mode = ggml_ops_ext::ops_pad_mode::reflect;
-            x = nn::functional::pad1d(ctx, x, pcfg, backend);
+            x = nn::F::pad1d(context, x, pcfg);
         }
-        x = ggml_add(ctx, x, xs_src);
+        x = x + xs_src;
 
-        ggml_tensor* sum = rb[i * 3].forward(context, x, style, backend);
-        sum = ggml_add(ctx, sum, rb[i * 3 + 1].forward(context, x, style, backend));
-        sum = ggml_add(ctx, sum, rb[i * 3 + 2].forward(context, x, style, backend));
-        x = ggml_scale(ctx, sum, 1.0f / 3.0f);
+        tensor::Tensor sum = rb[idx * 3].forward(context, x, style) +
+            rb[idx * 3 + 1].forward(context, x, style) +
+            rb[idx * 3 + 2].forward(context, x, style);
+        x = sum * (1.0f / 3.0f);
     }
 
-    // Note: PyTorch Generator.forward uses F.leaky_relu(x) (default negative_slope = 0.01) before conv_post!
-    x = ggml_leaky_relu(ctx, x, 0.01f, false);
-    return cpost.forward_lcn(context, x); // [120*F + 1, 22]
+    // PyTorch Generator.forward uses F.leaky_relu(x) (default negative_slope = 0.01) before conv_post.
+    x = leaky_relu_t(context, x, 0.01f);
+    return cpost.forward(context, x); // [22, 120*F + 1]
 }
 
 void KokoroDecoder::configure(const KokoroConfig& cfg) {
@@ -450,32 +469,28 @@ void KokoroDecoder::configure(const KokoroConfig& cfg) {
     gen.configure(cfg);
 }
 
-ggml_tensor* KokoroDecoder::forward_features(
-    nn::Context& context,
-    ggml_tensor* asr_lcn,
-    ggml_tensor* f0_2f,
-    ggml_tensor* n_2f,
-    ggml_tensor* style,
-    ggml_backend_t backend
-) {
-    ggml_context* ctx = context.native_handle();
-    ggml_tensor* F0 = f0c.forward_lcn(context, f0_2f); // [F, 1]
-    ggml_tensor* N = nc.forward_lcn(context, n_2f);    // [F, 1]
+tensor::Tensor KokoroDecoder::forward_features(
+    tensor::Context& context,
+    const tensor::Tensor& asr_cl,
+    const tensor::Tensor& f0_2f,
+    const tensor::Tensor& n_2f,
+    const tensor::Tensor& style) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    tensor::Tensor F0 = f0c.forward(context, f0_2f); // [1, F]
+    tensor::Tensor N = nc.forward(context, n_2f);    // [1, F]
 
-    ggml_tensor* x = ggml_concat(ctx, ggml_concat(ctx, asr_lcn, F0, 1), N, 1); // [F, 514]
-    x = enc.forward(context, x, style, backend); // [F, 1024]
+    tensor::Tensor x = tensor::Tensor::cat({asr_cl, F0, N}, 0); // [514, F]
+    x = enc.forward(context, x, style); // [1024, F]
 
-    ggml_tensor* asr_res = asr.forward_lcn(context, asr_lcn); // [F, 64]
-    auto cat_skip = [&](ggml_tensor* cur) {
-        ggml_tensor* t = ggml_concat(ctx, cur, asr_res, 1);
-        t = ggml_concat(ctx, t, F0, 1);
-        return ggml_concat(ctx, t, N, 1); // [F, 1090]
+    tensor::Tensor asr_res = asr.forward(context, asr_cl); // [64, F]
+    auto cat_skip = [&](const tensor::Tensor& cur) -> tensor::Tensor {
+        return tensor::Tensor::cat({cur, asr_res, F0, N}, 0); // [1090, F]
     };
 
-    x = d0.forward(context, cat_skip(x), style, backend);
-    x = d1.forward(context, cat_skip(x), style, backend);
-    x = d2.forward(context, cat_skip(x), style, backend);
-    x = d3.forward(context, cat_skip(x), style, backend); // upsample -> [2*F, 512]
+    x = d0.forward(context, cat_skip(x), style);
+    x = d1.forward(context, cat_skip(x), style);
+    x = d2.forward(context, cat_skip(x), style);
+    x = d3.forward(context, cat_skip(x), style); // upsample -> [512, 2*F]
     return x;
 }
 
@@ -483,13 +498,13 @@ bool KokoroVoiceBank::load(const std::string& voices_gguf_path, std::string& err
     voices_.clear();
     default_voice_.clear();
     try {
-        nn::io::GGUFSource source(voices_gguf_path);
+        io::GGUFSource source(voices_gguf_path);
         const gguf_context* gctx = source.metadata_context();
         if (gctx) {
-            nn::io::read_str(gctx, "kokoro.default_voice", default_voice_);
+            io::read_str(gctx, "kokoro.default_voice", default_voice_);
         }
         for (size_t i = 0; i < source.size(); ++i) {
-            const auto& info = source.info(i);
+            const io::TensorInfo& info = source.info(i);
             size_t n_elems = info.storage_shape.empty() ? 0 : 1;
             for (int64_t dim : info.storage_shape) n_elems *= static_cast<size_t>(dim);
             if (n_elems == 0 || n_elems % 256 != 0) continue;
@@ -526,8 +541,7 @@ std::vector<std::string> KokoroVoiceBank::speaker_names() const {
 }
 
 bool KokoroVoiceBank::resolve_style(
-    const std::string& speaker_spec, int phoneme_count, std::vector<float>& out_256
-) const {
+    const std::string& speaker_spec, int phoneme_count, std::vector<float>& out_256) const {
     if (voices_.empty()) return false;
     out_256.assign(256, 0.0f);
 
@@ -546,8 +560,8 @@ bool KokoroVoiceBank::resolve_style(
 
     const int row = std::clamp(phoneme_count - 1, 0, 509);
     int matched = 0;
-    for (const auto& name : requested) {
-        auto it = voices_.find(name);
+    for (const std::string& name : requested) {
+        std::unordered_map<std::string, std::vector<float>>::const_iterator it = voices_.find(name);
         if (it == voices_.end()) {
             std::cerr << "[Kokoro] Unknown speaker '" << name << "', falling back to '" << default_voice_ << "'\n";
             it = voices_.find(default_voice_);
@@ -556,7 +570,7 @@ bool KokoroVoiceBank::resolve_style(
         const int max_rows = static_cast<int>(it->second.size() / 256);
         const int r = std::min(row, max_rows - 1);
         const float* src = it->second.data() + static_cast<size_t>(r) * 256;
-        for (int k = 0; k < 256; ++k) out_256[k] += src[k];
+        for (int k = 0; k < 256; ++k) out_256[static_cast<size_t>(k)] += src[k];
         ++matched;
     }
     if (matched == 0) return false;
@@ -577,20 +591,10 @@ KokoroModel::KokoroModel(const KokoroConfig& cfg) {
 
 void KokoroModel::configure(const KokoroConfig& cfg) {
     config = cfg;
-    clear_submodules();
-
-    bert = &submodule<KokoroAlbert>("bert");
-    bert->configure(cfg.albert_num_layers, cfg.albert_hidden, cfg.albert_heads, cfg.albert_ln_eps);
-
-    bert_enc = &submodule<nn::Linear>("bert_enc");
-    te = &submodule<KokoroTextEncoder>("te");
-    te->configure(cfg.text_encoder_kernel_size);
-
-    pred = &submodule<KokoroProsodyPredictor>("pred");
-    pred->configure(cfg.hidden_dim);
-
-    dec = &submodule<KokoroDecoder>("dec");
-    dec->configure(cfg);
+    bert.configure(cfg.albert_num_layers, cfg.albert_hidden, cfg.albert_heads, cfg.albert_ln_eps);
+    te.configure(cfg.text_encoder_kernel_size);
+    pred.configure(cfg.hidden_dim);
+    dec.configure(cfg);
 }
 
 bool KokoroModel::load(const std::string& gguf_path, ggml_backend_t target_backend) {
@@ -602,21 +606,21 @@ bool KokoroModel::load(const std::string& gguf_path, ggml_backend_t target_backe
     weights_.reset();
 
     try {
-        nn::io::GGUFSource source(gguf_path);
+        io::GGUFSource source(gguf_path);
         const gguf_context* gctx = source.metadata_context();
         KokoroConfig cfg = config;
         if (gctx) {
-            nn::io::read_u32(gctx, "kokoro.sample_rate", cfg.sample_rate);
-            nn::io::read_u32(gctx, "kokoro.hidden_dim", cfg.hidden_dim);
-            nn::io::read_u32(gctx, "kokoro.style_dim", cfg.style_dim);
-            nn::io::read_u32(gctx, "kokoro.n_layer", cfg.n_layer);
-            nn::io::read_u32(gctx, "kokoro.n_token", cfg.n_token);
-            nn::io::read_u32(gctx, "kokoro.max_dur", cfg.max_dur);
-            nn::io::read_u32(gctx, "kokoro.text_encoder_kernel_size", cfg.text_encoder_kernel_size);
-            nn::io::read_u32(gctx, "kokoro.albert_hidden", cfg.albert_hidden);
-            nn::io::read_u32(gctx, "kokoro.albert_heads", cfg.albert_heads);
-            nn::io::read_u32(gctx, "kokoro.albert_num_layers", cfg.albert_num_layers);
-            nn::io::read_str(gctx, "kokoro.default_speaker", default_speaker_);
+            io::read_u32(gctx, "kokoro.sample_rate", cfg.sample_rate);
+            io::read_u32(gctx, "kokoro.hidden_dim", cfg.hidden_dim);
+            io::read_u32(gctx, "kokoro.style_dim", cfg.style_dim);
+            io::read_u32(gctx, "kokoro.n_layer", cfg.n_layer);
+            io::read_u32(gctx, "kokoro.n_token", cfg.n_token);
+            io::read_u32(gctx, "kokoro.max_dur", cfg.max_dur);
+            io::read_u32(gctx, "kokoro.text_encoder_kernel_size", cfg.text_encoder_kernel_size);
+            io::read_u32(gctx, "kokoro.albert_hidden", cfg.albert_hidden);
+            io::read_u32(gctx, "kokoro.albert_heads", cfg.albert_heads);
+            io::read_u32(gctx, "kokoro.albert_num_layers", cfg.albert_num_layers);
+            io::read_str(gctx, "kokoro.default_speaker", default_speaker_);
 
             const int64_t tok_idx = gguf_find_key(gctx, "kokoro.vocab_tokens");
             const int64_t id_idx = gguf_find_key(gctx, "kokoro.vocab_ids");
@@ -637,7 +641,7 @@ bool KokoroModel::load(const std::string& gguf_path, ggml_backend_t target_backe
         }
         configure(cfg);
 
-        auto loaded = nn::io::load_into(*this, source, target_backend);
+        io::LoadResult loaded = io::load_into(*this, source, target_backend);
         if (!loaded) {
             std::cerr << "[Kokoro] load_into failed: " << loaded.error << "\n";
             return false;
@@ -647,10 +651,10 @@ bool KokoroModel::load(const std::string& gguf_path, ggml_backend_t target_backe
         backend_ = target_backend;
 
         // Cache tiny SourceModuleHnNSF.l_linear [1, 9] + [1] on host
-        read_param_f32(dec->gen.src_lin.weight, src_lin_w_);
+        read_param_f32(dec.gen.src_lin.weight, src_lin_w_);
         std::vector<float> bvec;
-        if (dec->gen.src_lin.bias.is_bound()) {
-            read_param_f32(dec->gen.src_lin.bias, bvec);
+        if (dec.gen.src_lin.bias.is_bound()) {
+            read_param_f32(dec.gen.src_lin.bias, bvec);
         }
         src_lin_b_ = bvec.empty() ? 0.0f : bvec[0];
         src_lin_ready_ = (src_lin_w_.size() == 9);
@@ -667,9 +671,7 @@ void KokoroModel::build_harmonic_stft_input(
     int F,
     std::mt19937_64& rng,
     bool deterministic_zero_noise,
-    std::vector<float>& out_har_lcn
-) const {
-    // 1. SineGen + SourceModuleHnNSF (istftnet.py:123-255, sr=24000, upsample_scale=300, harmonic_num=8, sine_amp=0.1, voiced_thresh=10)
+    std::vector<float>& out_har_lcn) const {
     const int L2 = 2 * F;
     const int upsample_scale = 300;
     const int N = L2 * upsample_scale; // 600 * F samples @ 24 kHz
@@ -684,66 +686,59 @@ void KokoroModel::build_harmonic_stft_input(
     for (int h = 1; h < harmonics; ++h) {
         rand_ini[h] = deterministic_zero_noise ? 0.0f : u01(rng);
     }
+    (void)rand_ini;
 
-    // Nearest-neighbor upsample F0 -> [N]
     std::vector<float> f0_up(static_cast<size_t>(N));
     for (int i = 0; i < L2; ++i) {
         const float v = f0_2f[i];
         std::fill_n(f0_up.data() + static_cast<size_t>(i) * upsample_scale, upsample_scale, v);
     }
 
-    // Coarsened rad_values[L2, 9] matching SineGen._f02sine non-pulse mode:
-    // PyTorch F.interpolate(..., scale_factor=1/300, mode='linear') samples at x_j = 300*j + 149.5
-    // (within constant block j).
     std::vector<double> rad_down(static_cast<size_t>(L2) * harmonics, 0.0);
-
-    // At index n = 0: rad0 has + rand_ini[h], at n >= 1: rad = fmod((f0_up[n] * (h+1)) / sr, 1.0).
-    // With F.interpolate(..., scale_factor=1/300, mode='linear', align_corners=False):
-    // For out index j in 0..L2-1: in_pos = (j + 0.5) * 300.0 - 0.5 = 300*j + 149.5 -> midpoint between index 300*j+149 and 300*j+150 (both >= 1 in block j!).
     for (int j = 0; j < L2; ++j) {
         const float f0 = f0_2f[j];
         for (int h = 0; h < harmonics; ++h) {
             const double val = std::fmod(static_cast<double>(f0) * (h + 1) / sr, 1.0);
-            rad_down[static_cast<size_t>(j) * harmonics + h] = (val < 0.0) ? (val + 1.0) : val;
+            rad_down[static_cast<size_t>(j) * harmonics + static_cast<size_t>(h)] =
+                (val < 0.0) ? (val + 1.0) : val;
         }
     }
 
-    // phase_down = cumsum(rad_down, dim=t) * 2*pi * 300 -> then linear upsample back *300 -> N
     std::vector<double> phase_down(static_cast<size_t>(L2) * harmonics, 0.0);
     for (int h = 0; h < harmonics; ++h) {
         double acc = 0.0;
         for (int j = 0; j < L2; ++j) {
-            acc += rad_down[static_cast<size_t>(j) * harmonics + h];
-            phase_down[static_cast<size_t>(j) * harmonics + h] = acc * (2.0 * kPi) * static_cast<double>(upsample_scale);
+            acc += rad_down[static_cast<size_t>(j) * harmonics + static_cast<size_t>(h)];
+            phase_down[static_cast<size_t>(j) * harmonics + static_cast<size_t>(h)] =
+                acc * (2.0 * kPi) * static_cast<double>(upsample_scale);
         }
     }
 
     std::vector<float> har_source(static_cast<size_t>(N), 0.0f);
     for (int n = 0; n < N; ++n) {
-        // align_corners=False linear upsampling from L2 -> N
         const double src_pos = (static_cast<double>(n) + 0.5) / static_cast<double>(upsample_scale) - 0.5;
         const int idx0 = std::clamp(static_cast<int>(std::floor(src_pos)), 0, L2 - 1);
         const int idx1 = std::min(idx0 + 1, L2 - 1);
         const double w1 = std::max(0.0, src_pos - static_cast<double>(idx0));
         const double w0 = 1.0 - w1;
-        const float uv = (f0_up[n] > 10.0f) ? 1.0f : 0.0f;
+        const float uv = (f0_up[static_cast<size_t>(n)] > 10.0f) ? 1.0f : 0.0f;
         const float noise_amp = uv * noise_std + (1.0f - uv) * (sine_amp / 3.0f);
 
         double lin = src_lin_b_;
         for (int h = 0; h < harmonics; ++h) {
-            const double ph = w0 * phase_down[static_cast<size_t>(idx0) * harmonics + h] +
-                              w1 * phase_down[static_cast<size_t>(idx1) * harmonics + h];
+            const double ph =
+                w0 * phase_down[static_cast<size_t>(idx0) * harmonics + static_cast<size_t>(h)] +
+                w1 * phase_down[static_cast<size_t>(idx1) * harmonics + static_cast<size_t>(h)];
             float sw = static_cast<float>(std::sin(ph)) * sine_amp * uv;
             if (!deterministic_zero_noise) {
                 sw += noise_amp * n01(rng);
             }
-            lin += static_cast<double>(sw) * static_cast<double>(src_lin_w_[h]);
+            lin += static_cast<double>(sw) * static_cast<double>(src_lin_w_[static_cast<size_t>(h)]);
         }
-        har_source[n] = std::tanh(static_cast<float>(lin));
+        har_source[static_cast<size_t>(n)] = std::tanh(static_cast<float>(lin));
     }
 
-    // 2. Exact TorchSTFT.transform(n_fft=20, hop=5, win=20, hann_periodic, center=True, reflect) -> [T_stft, 22] LCN
-    const auto win = hann_periodic_20();
+    const std::vector<float> win = hann_periodic_20();
     const int n_fft = 20;
     const int hop = 5;
     const int pad = n_fft / 2; // 10
@@ -755,7 +750,7 @@ void KokoroModel::build_harmonic_stft_input(
         const int base = t * hop - pad;
         float xw[20];
         for (int n = 0; n < 20; ++n) {
-            xw[n] = har_source[reflect_index(base + n, N)] * win[n];
+            xw[n] = har_source[static_cast<size_t>(reflect_index(base + n, N))] * win[static_cast<size_t>(n)];
         }
         for (int k = 0; k < n_freqs; ++k) {
             double re = 0.0, im = 0.0;
@@ -775,9 +770,8 @@ void KokoroModel::build_harmonic_stft_input(
 
 std::vector<float> KokoroModel::generator_istft_post(
     const float* gen_out_lcn,
-    int T_stft
-) const {
-    const auto win = hann_periodic_20();
+    int T_stft) const {
+    const std::vector<float> win = hann_periodic_20();
     const int n_fft = 20;
     const int hop = 5;
     const int pad = n_fft / 2; // 10
@@ -790,12 +784,13 @@ std::vector<float> KokoroModel::generator_istft_post(
     for (int t = 0; t < T_stft; ++t) {
         double spec[11], ph[11], Xr[20]{}, Xi[20]{};
         for (int k = 0; k < 11; ++k) {
-            spec[k] = std::exp(static_cast<double>(gen_out_lcn[static_cast<size_t>(t) + static_cast<size_t>(k) * T_stft]));
-            ph[k] = std::sin(static_cast<double>(gen_out_lcn[static_cast<size_t>(t) + static_cast<size_t>(11 + k) * T_stft]));
+            spec[k] = std::exp(static_cast<double>(
+                gen_out_lcn[static_cast<size_t>(t) + static_cast<size_t>(k) * T_stft]));
+            ph[k] = std::sin(static_cast<double>(
+                gen_out_lcn[static_cast<size_t>(t) + static_cast<size_t>(11 + k) * T_stft]));
             Xr[k] = spec[k] * std::cos(ph[k]);
             Xi[k] = spec[k] * std::sin(ph[k]);
         }
-        // Hermitian mirror for bins k=11..19 (n_fft = 20 -> X[20-k] = conj(X[k]))
         for (int k = 11; k < 20; ++k) {
             Xr[k] = Xr[20 - k];
             Xi[k] = -Xi[20 - k];
@@ -810,7 +805,7 @@ std::vector<float> KokoroModel::generator_istft_post(
                 val += Xr[k] * std::cos(th) - Xi[k] * std::sin(th);
             }
             val /= 20.0;
-            const double wn = static_cast<double>(win[n]);
+            const double wn = static_cast<double>(win[static_cast<size_t>(n)]);
             audio_buf[static_cast<size_t>(off + n)] += val * wn;
             win_sq_buf[static_cast<size_t>(off + n)] += wn * wn;
         }
@@ -820,7 +815,8 @@ std::vector<float> KokoroModel::generator_istft_post(
     for (int i = 0; i < out_len; ++i) {
         const double denom = win_sq_buf[static_cast<size_t>(i + pad)];
         if (denom > 1e-11) {
-            pcm[static_cast<size_t>(i)] = static_cast<float>(audio_buf[static_cast<size_t>(i + pad)] / denom);
+            pcm[static_cast<size_t>(i)] = static_cast<float>(
+                audio_buf[static_cast<size_t>(i + pad)] / denom);
         }
     }
     return pcm;
@@ -832,10 +828,9 @@ std::vector<float> KokoroModel::synthesize_tokens(
     float speed,
     ggml_backend_t target_backend,
     std::mt19937_64& rng,
-    nn::Workspace* workspace,
+    runtime::Workspace* workspace,
     bool deterministic_zero_noise,
-    const std::string& dump_dir
-) {
+    const std::string& dump_dir) {
     if (!loaded_ || !src_lin_ready_ || input_ids.size() < 2 || ref_s_256.size() < 256) return {};
     ggml_backend_t target = target_backend ? target_backend : backend_;
     const float safe_speed = std::max(0.25f, speed);
@@ -844,50 +839,35 @@ std::vector<float> KokoroModel::synthesize_tokens(
     const int S_dim = config.style_dim;  // 128
 
     try {
-        nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
+        runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(target);
         policy.activation_type = GGML_TYPE_F32;
 
         // =========================================================================
-        // Graph 1: CustomAlbert + bert_encoder + TextEncoder + DurationPredictor -> t_en, d, dur_logits
+        // Graph 1: CustomAlbert + bert_encoder + TextEncoder + DurationPredictor
         // =========================================================================
-        std::vector<float> t_en_host(static_cast<size_t>(D) * T);
-        std::vector<float> d_host(static_cast<size_t>(D + S_dim) * T);
-        std::vector<float> dur_logits_host(static_cast<size_t>(config.max_dur) * T);
-
+        std::vector<float> t_en_host;
+        std::vector<float> d_host;
+        std::vector<float> dur_logits_host;
         {
-            nn::Context ctx(16 * 1024 * 1024, target);
-            ctx.set_compute_policy(policy);
-            ggml_context* gctx = ctx.native_handle();
+            tensor::Context ctx(target, policy);
+            tensor::Tensor ids_t = ctx.constant<int32_t>("k.ids", {T}, input_ids);
+            std::vector<float> s_pros_vec(ref_s_256.begin() + 128, ref_s_256.begin() + 256);
+            tensor::Tensor s_pros_t = ctx.constant<float>("k.s_pros", {S_dim}, s_pros_vec);
 
-            ggml_tensor* ids_t = ctx.constant<int32_t>("k.ids", {T}, nn::data::copy(input_ids));
-            ggml_tensor* s_pros_t = ctx.constant<float>("k.s_pros", {S_dim}, nn::data::copy(ref_s_256.data() + 128, 128));
+            tensor::Tensor bert_dur = bert.forward(ctx, ids_t);        // [T, 768]
+            tensor::Tensor d_en = bert_enc.forward(ctx, bert_dur);     // [T, 512]
+            tensor::Tensor d_t = pred.de.forward(ctx, d_en, s_pros_t); // [T, 640]
+            tensor::Tensor lstm_x = pred.lstm.forward(ctx, d_t);       // [T, 512]
+            tensor::Tensor dur_logits = pred.dproj.forward(ctx, lstm_x); // [T, 50]
+            tensor::Tensor t_en_t = te.forward(ctx, ids_t);            // [T, 512]
 
-            ggml_tensor* bert_dur = bert->forward(ctx, ids_t, T, target); // [768, T]
-            ggml_tensor* d_en = bert_enc->forward(ctx, bert_dur);          // [512, T]
-            ggml_tensor* d_t = pred->de.forward(ctx, d_en, s_pros_t, target); // [640, T]
-            ggml_tensor* lstm_x = pred->lstm.forward(ctx, d_t);               // [512, T]
-            ggml_tensor* dur_logits = pred->dproj.forward(ctx, lstm_x);       // [50, T]
-            ggml_tensor* t_en_t = te->forward(ctx, ids_t, target);         // [512, T]
+            runtime::Executor ex(target, workspace, policy);
+            runtime::Graph graph = ex.build(ctx, {t_en_t, d_t, dur_logits});
+            graph.run();
 
-            // Pack outputs along feature dim 0: [t_en (512), d (640), dur_logits (50)] -> [1202, T]
-            ggml_tensor* packed = ggml_concat(gctx, ggml_concat(gctx, t_en_t, d_t, 0), dur_logits, 0);
-            ggml_cgraph* graph = ctx.build(packed, 8192);
-            nn::Executor ex(target, workspace, policy);
-            ex.prepare(ctx, graph);
-            ctx.materialize();
-            ex.compute(ctx, graph);
-            ex.synchronize();
-
-            const int row_elems = D + (D + S_dim) + config.max_dur; // 512 + 640 + 50 = 1202
-            std::vector<float> buf(static_cast<size_t>(row_elems) * T);
-            ggml_backend_tensor_get(packed, buf.data(), 0, buf.size() * sizeof(float));
-
-            for (int t = 0; t < T; ++t) {
-                const float* col = buf.data() + static_cast<size_t>(t) * row_elems;
-                std::memcpy(t_en_host.data() + static_cast<size_t>(t) * D, col, D * sizeof(float));
-                std::memcpy(d_host.data() + static_cast<size_t>(t) * (D + S_dim), col + D, (D + S_dim) * sizeof(float));
-                std::memcpy(dur_logits_host.data() + static_cast<size_t>(t) * config.max_dur, col + D + D + S_dim, config.max_dur * sizeof(float));
-            }
+            t_en_host = graph.read_output<float>(t_en_t);
+            d_host = graph.read_output<float>(d_t);
+            dur_logits_host = graph.read_output<float>(dur_logits);
         }
 
         // Compute predicted durations and repeat-interleave alignment on host
@@ -908,59 +888,51 @@ std::vector<float> KokoroModel::synthesize_tokens(
             dump_i32(dump_dir, "pred_dur.i32", pred_dur.data(), pred_dur.size());
         }
 
-        // Expand en [640, F] (col-major per frame f) & asr_lcn [F, 512] (time in inner ne[0]!)
-        std::vector<float> en_host(static_cast<size_t>(D + S_dim) * F);
-        std::vector<float> asr_lcn_host(static_cast<size_t>(F) * D);
+        // Expand en [F, 640] & asr_cl [512, F]
+        std::vector<float> en_host(static_cast<size_t>(F) * (D + S_dim));
+        std::vector<float> asr_lcn_host(static_cast<size_t>(D) * F);
         int f_cur = 0;
         for (int t = 0; t < T; ++t) {
             const float* d_col = d_host.data() + static_cast<size_t>(t) * (D + S_dim);
             const float* te_col = t_en_host.data() + static_cast<size_t>(t) * D;
             const int rep = pred_dur[static_cast<size_t>(t)];
             for (int r = 0; r < rep; ++r) {
-                std::memcpy(en_host.data() + static_cast<size_t>(f_cur) * (D + S_dim), d_col, (D + S_dim) * sizeof(float));
+                std::memcpy(
+                    en_host.data() + static_cast<size_t>(f_cur) * (D + S_dim),
+                    d_col,
+                    static_cast<size_t>(D + S_dim) * sizeof(float));
                 for (int c = 0; c < D; ++c) {
-                    asr_lcn_host[static_cast<size_t>(c) * F + f_cur] = te_col[c];
+                    asr_lcn_host[static_cast<size_t>(c) * F + static_cast<size_t>(f_cur)] = te_col[c];
                 }
                 ++f_cur;
             }
         }
 
         // =========================================================================
-        // Graph 2: Prosody F0/N + Decoder Encode/Decode[0..3] -> f0_2f, dec_feat_lcn
+        // Graph 2: Prosody F0/N + Decoder Encode/Decode[0..3]
         // =========================================================================
-        std::vector<float> f0_2f(static_cast<size_t>(2) * F);
-        std::vector<float> dec_feat_lcn(static_cast<size_t>(2) * F * D); // [2*F, 512]
-
+        std::vector<float> f0_2f;
+        std::vector<float> dec_feat_lcn; // [512, 2*F]
         {
-            nn::Context ctx(32 * 1024 * 1024, target);
-            ctx.set_compute_policy(policy);
-            ggml_context* gctx = ctx.native_handle();
+            tensor::Context ctx(target, policy);
+            tensor::Tensor en_t = ctx.constant<float>("k.en", {F, D + S_dim}, en_host);
+            tensor::Tensor asr_t = ctx.constant<float>("k.asr", {D, F}, asr_lcn_host);
+            std::vector<float> s_pros_vec(ref_s_256.begin() + 128, ref_s_256.begin() + 256);
+            std::vector<float> s_dec_vec(ref_s_256.begin(), ref_s_256.begin() + 128);
+            tensor::Tensor s_pros_t = ctx.constant<float>("k.s_pros", {S_dim}, s_pros_vec);
+            tensor::Tensor s_dec_t = ctx.constant<float>("k.s_dec", {S_dim}, s_dec_vec);
 
-            ggml_tensor* en_t = ctx.constant<float>("k.en", {D + S_dim, F}, nn::data::copy(en_host));
-            ggml_tensor* asr_t = ctx.constant<float>("k.asr", {F, D}, nn::data::copy(asr_lcn_host));
-            ggml_tensor* s_pros_t = ctx.constant<float>("k.s_pros", {S_dim}, nn::data::copy(ref_s_256.data() + 128, 128));
-            ggml_tensor* s_dec_t = ctx.constant<float>("k.s_dec", {S_dim}, nn::data::copy(ref_s_256.data(), 128));
+            tensor::Tensor f0_t;
+            tensor::Tensor n_t;
+            pred.forward_f0n(ctx, en_t, s_pros_t, f0_t, n_t); // both [1, 2*F]
+            tensor::Tensor feat_t = dec.forward_features(ctx, asr_t, f0_t, n_t, s_dec_t); // [512, 2*F]
 
-            ggml_tensor* f0_t = nullptr;
-            ggml_tensor* n_t = nullptr;
-            pred->forward_f0n(ctx, en_t, s_pros_t, f0_t, n_t, target); // both [2*F, 1]
+            runtime::Executor ex(target, workspace, policy);
+            runtime::Graph graph = ex.build(ctx, {feat_t, f0_t});
+            graph.run();
 
-            ggml_tensor* feat_t = dec->forward_features(ctx, asr_t, f0_t, n_t, s_dec_t, target); // [2*F, 512]
-            // Concatenate along channel dim 1 -> [2*F, 513] (channels 0..511 = dec_feat, channel 512 = f0_2f)
-            ggml_tensor* packed = ggml_concat(gctx, feat_t, f0_t, 1);
-
-            ggml_cgraph* graph = ctx.build(packed, 16384);
-            nn::Executor ex(target, workspace, policy);
-            ex.prepare(ctx, graph);
-            ctx.materialize();
-            ex.compute(ctx, graph);
-            ex.synchronize();
-
-            std::vector<float> buf(static_cast<size_t>(2) * F * (D + 1));
-            ggml_backend_tensor_get(packed, buf.data(), 0, buf.size() * sizeof(float));
-            const size_t feat_bytes = static_cast<size_t>(2) * F * D;
-            std::memcpy(dec_feat_lcn.data(), buf.data(), feat_bytes * sizeof(float));
-            std::memcpy(f0_2f.data(), buf.data() + feat_bytes, static_cast<size_t>(2) * F * sizeof(float));
+            dec_feat_lcn = graph.read_output<float>(feat_t);
+            f0_2f = graph.read_output<float>(f0_t);
         }
 
         if (!dump_dir.empty()) {
@@ -975,32 +947,28 @@ std::vector<float> KokoroModel::synthesize_tokens(
         const int T_stft = 120 * F + 1;
 
         // =========================================================================
-        // Graph 3: iSTFTNet Generator -> [T_stft, 22] LCN
+        // Graph 3: iSTFTNet Generator -> [22, T_stft]
         // =========================================================================
-        std::vector<float> gen_out_lcn(static_cast<size_t>(T_stft) * 22);
+        std::vector<float> gen_out_lcn;
         {
-            nn::Context ctx(64 * 1024 * 1024, target);
-            ctx.set_compute_policy(policy);
+            tensor::Context ctx(target, policy);
+            tensor::Tensor feat_t = ctx.constant<float>("k.gfeat", {D, 2 * F}, dec_feat_lcn);
+            tensor::Tensor har_t = ctx.constant<float>("k.har", {22, T_stft}, har_lcn);
+            std::vector<float> s_dec_vec(ref_s_256.begin(), ref_s_256.begin() + 128);
+            tensor::Tensor s_dec_t = ctx.constant<float>("k.s_dec", {S_dim}, s_dec_vec);
 
-            ggml_tensor* feat_t = ctx.constant<float>("k.gfeat", {2 * F, D}, nn::data::copy(dec_feat_lcn));
-            ggml_tensor* har_t = ctx.constant<float>("k.har", {T_stft, 22}, nn::data::copy(har_lcn));
-            ggml_tensor* s_dec_t = ctx.constant<float>("k.s_dec", {S_dim}, nn::data::copy(ref_s_256.data(), 128));
+            tensor::Tensor out_t = dec.gen.forward(ctx, feat_t, har_t, s_dec_t); // [22, T_stft]
+            runtime::Executor ex(target, workspace, policy);
+            runtime::Graph graph = ex.build(ctx, out_t);
+            graph.run();
 
-            ggml_tensor* out_t = dec->gen.forward(ctx, feat_t, har_t, s_dec_t, target); // [T_stft, 22]
-            ggml_cgraph* graph = ctx.build(out_t, 16384);
-            nn::Executor ex(target, workspace, policy);
-            ex.prepare(ctx, graph);
-            ctx.materialize();
-            ex.compute(ctx, graph);
-            ex.synchronize();
-
-            ggml_backend_tensor_get(out_t, gen_out_lcn.data(), 0, gen_out_lcn.size() * sizeof(float));
+            gen_out_lcn = graph.read_output<float>(out_t);
         }
 
         // =========================================================================
         // Host Step C: Exact iSTFT post -> 24 kHz mono PCM
         // =========================================================================
-        auto pcm = generator_istft_post(gen_out_lcn.data(), T_stft);
+        std::vector<float> pcm = generator_istft_post(gen_out_lcn.data(), T_stft);
         if (!dump_dir.empty()) {
             dump_f32(dump_dir, "decoder_out.bin", pcm.data(), pcm.size());
         }

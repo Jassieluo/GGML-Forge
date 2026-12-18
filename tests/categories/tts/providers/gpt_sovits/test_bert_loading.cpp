@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "gguf.h"
 #include "ops/ops.h"
+#include "runtime/workspace.h"
 
 #include <chrono>
 #include <cmath>
@@ -108,7 +109,7 @@ int eval_bert_parity(const std::string& model_path,
         require(expected.size() == ids.size() * 1024, "BERT expected tensor size mismatch");
         std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx_out(
             ggml_init({16 * 1024 * 1024, nullptr, false}), ggml_free);
-        nn::Workspace ws(eval_backend);
+        runtime::Workspace ws(eval_backend);
         gpt_sovits::BertRunner runner(model, eval_backend, &ws);
         ggml_tensor* out = runner.forward(ctx_out.get(), ids);
         require(out != nullptr && out->data != nullptr, "BERT forward failed");
@@ -149,7 +150,7 @@ int main(int argc, char** argv) {
         if (argc == 1) {
             TemporaryFile file = write_bert_fixture();
             gpt_sovits::BertModel model;
-            require(model.load(file.path.string(), backend), "BERT failed to load through nn::io");
+            require(model.load(file.path.string(), backend), "BERT failed to load through io::load_into");
             require(model.state_dict() != nullptr, "BERT did not retain StateDict ownership");
             require(model.n_heads == 4, "BERT attention metadata mismatch");
             require(model.word_embeddings.weight.storage_type() == GGML_TYPE_Q4_0,
@@ -162,7 +163,7 @@ int main(int argc, char** argv) {
         } else {
             for (int index = 1; index < argc; ++index) {
                 gpt_sovits::BertModel model;
-                require(model.load(argv[index], backend), "real BERT artifact failed to load through nn::io");
+                require(model.load(argv[index], backend), "real BERT artifact failed to load through io::load_into");
                 require(model.state_dict() != nullptr, "real BERT artifact did not retain StateDict ownership");
                 require(model.n_heads > 0 && !model.encoder.layers.empty(), "real BERT topology is invalid");
                 std::cout << "BERT artifact passed: " << argv[index]

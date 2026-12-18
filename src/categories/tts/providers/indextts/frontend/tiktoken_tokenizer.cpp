@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <limits>
 #include <regex>
@@ -443,7 +444,7 @@ bool TiktokenTokenizer::load_from_path(const std::string& path, std::string& err
     special_list_sorted_.clear();
     id_to_bytes_.clear();
 
-    std::ifstream in(std::filesystem::u8path(path));
+    std::ifstream in(io::utf8_to_path(path));
     if (!in) {
         error = "failed to open tiktoken file: " + path;
         return false;

@@ -1,80 +1,108 @@
-#pragma once
+﻿#pragma once
 
 #include "nn/nn.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
+
+#include <optional>
+#include <vector>
 
 namespace visual_perception::segmentation::lraspp {
 
 enum class Activation { none, relu, hardswish };
 
-class ConvAct final : public nn::Module<ConvAct> {
+class ConvAct final : public nn::Module {
 public:
     ConvAct(int kernel, int stride, int padding, int dilation, int groups,
             Activation activation);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input,
-                         ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(conv)
+
 private:
     Activation activation_;
-    nn::Conv2d& conv_;
+    nn::Conv2d conv;
 };
 
-class SqueezeExcitation final : public nn::Module<SqueezeExcitation> {
+class SqueezeExcitation final : public nn::Module {
 public:
     SqueezeExcitation();
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input,
-                         ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(fc1, fc2)
+
 private:
-    nn::Conv2d& fc1_;
-    nn::Conv2d& fc2_;
+    nn::Conv2d fc1;
+    nn::Conv2d fc2;
 };
 
-class InvertedResidual final : public nn::Module<InvertedResidual> {
+class InvertedResidual final : public nn::Module {
 public:
     InvertedResidual(int input_channels, int expanded_channels, int output_channels,
                      int kernel, int stride, int dilation, bool squeeze_excitation,
                      Activation activation);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input,
-                         ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(expand, depthwise, se, project)
+
 private:
     bool residual_ = false;
-    ConvAct* expand_ = nullptr;
-    ConvAct& depthwise_;
-    SqueezeExcitation* squeeze_excitation_ = nullptr;
-    ConvAct& project_;
+    std::optional<ConvAct> expand;
+    ConvAct depthwise;
+    std::optional<SqueezeExcitation> se;
+    ConvAct project;
 };
 
-class Backbone final : public nn::Module<Backbone> {
+class Backbone final : public nn::Module {
 public:
     Backbone();
-    struct Output { ggml_tensor* low; ggml_tensor* high; };
-    Output forward(nn::Context& context, ggml_tensor* input,
-                   ggml_backend_t backend);
+    struct Output {
+        tensor::Tensor low;
+        tensor::Tensor high;
+    };
+    Output forward(tensor::Context& context, const tensor::Tensor& input);
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("stem", self.stem);
+        fn("blocks", self.blocks);
+        fn("final", self.final_conv);
+    }
+
 private:
-    ConvAct& stem_;
-    nn::ModuleList<InvertedResidual>& blocks_;
-    ConvAct& final_;
+    ConvAct stem;
+    std::vector<InvertedResidual> blocks;
+    ConvAct final_conv;
 };
 
-class Head final : public nn::Module<Head> {
+class Head final : public nn::Module {
 public:
     Head();
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* low,
-                         ggml_tensor* high, ggml_backend_t backend);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& low,
+        const tensor::Tensor& high);
+
+    NN_MODULE(cbr, scale, low_classifier, high_classifier)
+
 private:
-    ConvAct& cbr_;
-    nn::Conv2d& scale_;
-    nn::Conv2d& low_classifier_;
-    nn::Conv2d& high_classifier_;
+    ConvAct cbr;
+    nn::Conv2d scale;
+    nn::Conv2d low_classifier;
+    nn::Conv2d high_classifier;
 };
 
-class Model final : public nn::Module<Model> {
+class Model final : public nn::Module {
 public:
     explicit Model(int class_count = 21);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input,
-                         ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(backbone, classifier)
+
 private:
     int class_count_;
-    Backbone& backbone_;
-    Head& classifier_;
+    Backbone backbone;
+    Head classifier;
 };
 
 } // namespace visual_perception::segmentation::lraspp

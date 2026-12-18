@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eui/signal.h"
+#include "io/fs.h"
 
 #include <atomic>
 #include <cstddef>
@@ -241,13 +242,13 @@ inline const std::filesystem::path& projectRoot() {
 }
 
 // All path strings in the app are UTF-8 (sources are /utf-8, and every file
-// open goes through u8path). path::string() would re-encode through the
+// open goes through io::utf8_to_path). path::string() would re-encode through the
 // active code page and corrupt non-ASCII names on Windows — u8string() keeps
 // the round trip lossless.
 inline std::string resolveProjectPath(const std::string& relative) {
-    const std::filesystem::path input = std::filesystem::u8path(relative);
-    if (input.is_absolute()) return input.u8string();
-    return (projectRoot() / input).u8string();
+    const std::filesystem::path input = io::utf8_to_path(relative);
+    if (input.is_absolute()) return io::path_to_utf8(input);
+    return io::path_to_utf8(projectRoot() / input);
 }
 
 inline std::string outputPath(const std::string& filename) {
@@ -255,11 +256,11 @@ inline std::string outputPath(const std::string& filename) {
     const fs::path directory = projectRoot() / "outputs" / "ui-demo";
     std::error_code ec;
     fs::create_directories(directory, ec);
-    return (directory / std::filesystem::u8path(filename)).u8string();
+    return io::path_to_utf8(directory / io::utf8_to_path(filename));
 }
 
 inline std::string filenameOnly(const std::string& path) {
-    return path.empty() ? std::string{} : std::filesystem::u8path(path).filename().u8string();
+    return path.empty() ? std::string{} : io::path_to_utf8(io::utf8_to_path(path).filename());
 }
 
 } // namespace app

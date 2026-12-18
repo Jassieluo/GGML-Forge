@@ -1,6 +1,6 @@
 #include "providers/gpt_sovits/models/vits/vits.h"
-#include "nn/io/gguf.h"
-#include "nn/core/state_dict.h"
+#include "io/gguf.h"
+#include "io/state_dict.h"
 
 #include "ggml-backend.h"
 
@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const nn::Parameter* conv_pre = model->find_parameter("generator.pre.weight");
-    nn::io::GGUFSource source(argv[1]);
+    io::GGUFSource source(argv[1]);
     if (!model->state_dict() || model->state_dict()->size() != source.size() ||
         !conv_pre || !conv_pre->is_bound()) {
         std::cerr << "VITS parameter ownership validation failed\n";

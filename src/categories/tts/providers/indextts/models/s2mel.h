@@ -1,8 +1,10 @@
-#pragma once
+﻿#pragma once
 
 #include "nn/nn.h"
 #include "providers/indextts/models/common.h"
+#include "runtime/workspace.h"
 
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -27,95 +29,128 @@ struct S2MelConfig {
     float norm_eps = 1e-5f;
 };
 
-struct S2MelLRBlock : public nn::Module<S2MelLRBlock> {
-    nn::Conv1d& c = submodule<nn::Conv1d>("c");
-    nn::Parameter& nw = parameter("nw", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::norm_affine));
-    nn::Parameter& nb = parameter("nb", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::norm_affine));
+struct S2MelLRBlock : public nn::Module {
+    nn::Conv1d c;
+    nn::Parameter nw = nn::Parameter::required(
+        std::nullopt, nn::Parameter::Usage::norm_affine);
+    nn::Parameter nb = nn::Parameter::required(
+        std::nullopt, nn::Parameter::Usage::norm_affine);
+
+    NN_MODULE(c, nw, nb)
 
     S2MelLRBlock() {
         c.stride = 1;
         c.padding = 1;
     }
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x_lc, ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x_cl);
 };
 
-struct LengthRegulator : public nn::Module<LengthRegulator> {
-    nn::Linear& in_proj = submodule<nn::Linear>("in_proj");
-    nn::ModuleList<S2MelLRBlock>& b = submodule<nn::ModuleList<S2MelLRBlock>>("b");
-    nn::Conv1d& out = submodule<nn::Conv1d>("out");
+struct LengthRegulator : public nn::Module {
+    nn::Linear in_proj;
+    std::vector<S2MelLRBlock> b;
+    nn::Conv1d out;
+
+    NN_MODULE(in_proj, b, out)
 
     explicit LengthRegulator(int n_blocks = 4) {
-        for (int i = 0; i < n_blocks; ++i) {
-            b.emplace_back();
-        }
+        b.resize(static_cast<size_t>(std::max(0, n_blocks)));
         out.stride = 1;
         out.padding = 0;
     }
 
-    // Input: feat [1024, T_in], returns cond [512, target_len].
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* feat_cl, int target_len, ggml_backend_t backend);
+    // Input: feat [T_in, 1024], returns cond [target_len, 512].
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& feat_td,
+        int target_len);
 };
 
-struct DiTAdaNorm : public nn::Module<DiTAdaNorm> {
-    nn::Linear& proj = submodule<nn::Linear>("proj");
-    nn::Parameter& nw = parameter("nw", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::norm_affine));
+struct DiTAdaNorm : public nn::Module {
+    nn::Linear proj;
+    nn::Parameter nw = nn::Parameter::required(
+        std::nullopt, nn::Parameter::Usage::norm_affine);
     int dim = 512;
     float eps = 1e-5f;
 
+    NN_MODULE(proj, nw)
+
+    DiTAdaNorm() = default;
     DiTAdaNorm(int d, float e) : dim(d), eps(e) {}
 
     // weight * RMSNorm(x, eps) + bias, where [weight, bias] = proj(emb).
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* emb);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& emb);
 };
 
-struct DiTBlock : public nn::Module<DiTBlock> {
-    DiTAdaNorm& an;
-    nn::Linear& wqkv = submodule<nn::Linear>("wqkv");
-    nn::Linear& wo = submodule<nn::Linear>("wo");
-    DiTAdaNorm& fn;
-    nn::Linear& w1 = submodule<nn::Linear>("w1");
-    nn::Linear& w3 = submodule<nn::Linear>("w3");
-    nn::Linear& w2 = submodule<nn::Linear>("w2");
-    nn::Linear* skip_in = nullptr;
+struct DiTBlock : public nn::Module {
+    DiTAdaNorm an;
+    nn::Linear wqkv;
+    nn::Linear wo;
+    DiTAdaNorm fn;
+    nn::Linear w1;
+    nn::Linear w3;
+    nn::Linear w2;
+    std::optional<nn::Linear> skip_in;
 
     int dim = 512;
     int n_head = 8;
     int head_dim = 64;
     float rope_base = 10000.0f;
 
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("an", self.an);
+        fn("wqkv", self.wqkv);
+        fn("wo", self.wo);
+        fn("fn", self.fn);
+        fn("w1", self.w1);
+        fn("w3", self.w3);
+        fn("w2", self.w2);
+        fn("si", self.skip_in);
+    }
+
+    DiTBlock() = default;
     DiTBlock(int d, int h, float rb, float eps, bool has_skip_in)
-        : an(submodule<DiTAdaNorm>("an", d, eps)),
-          fn(submodule<DiTAdaNorm>("fn", d, eps)),
+        : an(d, eps),
+          fn(d, eps),
           dim(d), n_head(h), head_dim(d / h), rope_base(rb) {
         if (has_skip_in) {
-            skip_in = &submodule<nn::Linear>("si");
+            skip_in.emplace();
         }
     }
 
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* x,
-        ggml_tensor* t_emb,
-        ggml_tensor* pos_t,
-        ggml_tensor* skip_x,
-        ggml_backend_t backend
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& t_emb,
+        const tensor::Tensor& pos_t,
+        const tensor::Tensor& skip_x
     );
 };
 
-struct S2MelTimestep : public nn::Module<S2MelTimestep> {
-    nn::Linear& l0 = submodule<nn::Linear>("l0");
-    nn::Linear& l2 = submodule<nn::Linear>("l2");
+struct S2MelTimestep : public nn::Module {
+    nn::Linear l0;
+    nn::Linear l2;
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* t_scalar_b);
+    NN_MODULE(l0, l2)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& t_freq) {
+        return l2.forward(context, l0.forward(context, t_freq).silu());
+    }
 };
 
-struct S2MelWaveNetLayer : public nn::Module<S2MelWaveNetLayer> {
-    nn::Conv1d& in_c = submodule<nn::Conv1d>("in");
-    nn::Conv1d& rs_c = submodule<nn::Conv1d>("rs");
+struct S2MelWaveNetLayer : public nn::Module {
+    nn::Conv1d in_c;
+    nn::Conv1d rs_c;
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("in", self.in_c);
+        fn("rs", self.rs_c);
+    }
 
     S2MelWaveNetLayer() {
         in_c.stride = 1; in_c.padding = 0; // explicit reflect pad=(2,2) before in_c
@@ -123,40 +158,62 @@ struct S2MelWaveNetLayer : public nn::Module<S2MelWaveNetLayer> {
     }
 };
 
-struct S2MelWaveNet : public nn::Module<S2MelWaveNet> {
-    nn::Conv1d& cond = submodule<nn::Conv1d>("cond");
-    nn::ModuleList<S2MelWaveNetLayer>& L = submodule<nn::ModuleList<S2MelWaveNetLayer>>("L");
+struct S2MelWaveNet : public nn::Module {
+    nn::Conv1d cond;
+    std::vector<S2MelWaveNetLayer> L;
     int hidden = 512;
 
-    S2MelWaveNet(int n_layers = 8, int hid = 512) : hidden(hid) {
+    NN_MODULE(cond, L)
+
+    S2MelWaveNet() = default;
+    S2MelWaveNet(int n_layers, int hid) : hidden(hid) {
         cond.stride = 1; cond.padding = 0;
-        for (int i = 0; i < n_layers; ++i) {
-            L.emplace_back();
-        }
+        L.resize(static_cast<size_t>(std::max(0, n_layers)));
     }
 
-    // x_lc: [T, 512, B], g_lc: [1, 512, B] -> returns [T, 512, B]
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x_lc, ggml_tensor* g_lc, ggml_backend_t backend);
+    // x_bcl: [B, 512, T], g_bcl: [B, 512, 1] -> returns [B, 512, T]
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x_bcl,
+        const tensor::Tensor& g_bcl);
 };
 
-class IndexS2MelModel final : public nn::Module<IndexS2MelModel> {
+class IndexS2MelModel final : public nn::Module {
 public:
-    LengthRegulator& lr = submodule<LengthRegulator>("lr", 4);
+    LengthRegulator lr{4};
 
     // DiT / CFM estimator
-    S2MelTimestep& t1 = submodule<S2MelTimestep>("t1");
-    S2MelTimestep& t2 = submodule<S2MelTimestep>("t2");
-    nn::Linear& cond_proj = submodule<nn::Linear>("cp");
-    nn::Linear& merge = submodule<nn::Linear>("merge");
-    nn::ModuleList<DiTBlock>& tr = submodule<nn::ModuleList<DiTBlock>>("tr");
-    DiTAdaNorm& tr_norm;
-    nn::Linear& skip_lin = submodule<nn::Linear>("sl");
-    nn::Linear& conv1 = submodule<nn::Linear>("c1");
-    S2MelWaveNet& wn;
-    nn::Linear& res_proj = submodule<nn::Linear>("rp");
-    nn::Linear& fl_mod = submodule<nn::Linear>("fl_m");
-    nn::Linear& fl_lin = submodule<nn::Linear>("fl_l");
-    nn::Conv1d& conv2 = submodule<nn::Conv1d>("c2");
+    S2MelTimestep t1;
+    S2MelTimestep t2;
+    nn::Linear cond_proj;
+    nn::Linear merge;
+    std::vector<DiTBlock> tr;
+    DiTAdaNorm tr_norm;
+    nn::Linear skip_lin;
+    nn::Linear conv1;
+    S2MelWaveNet wn;
+    nn::Linear res_proj;
+    nn::Linear fl_mod;
+    nn::Linear fl_lin;
+    nn::Conv1d conv2;
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("lr", self.lr);
+        fn("t1", self.t1);
+        fn("t2", self.t2);
+        fn("cp", self.cond_proj);
+        fn("merge", self.merge);
+        fn("tr", self.tr);
+        fn("tr_n", self.tr_norm);
+        fn("sl", self.skip_lin);
+        fn("c1", self.conv1);
+        fn("wn", self.wn);
+        fn("rp", self.res_proj);
+        fn("fl_m", self.fl_mod);
+        fn("fl_l", self.fl_lin);
+        fn("c2", self.conv2);
+    }
 
     explicit IndexS2MelModel(const S2MelConfig& cfg = {});
 
@@ -169,7 +226,7 @@ public:
         int n_in,
         int target_len,
         ggml_backend_t backend,
-        nn::Workspace* workspace = nullptr
+        runtime::Workspace* workspace = nullptr
     ) const;
 
     // Runs 25-step CFM ODE with CFG.
@@ -188,7 +245,7 @@ public:
         float cfg_rate,
         std::mt19937_64& rng,
         ggml_backend_t backend,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         const std::string& dump_dir = {}
     ) const;
 
@@ -197,7 +254,6 @@ public:
 private:
     S2MelConfig cfg_;
     ggml_backend_t backend_ = nullptr;
-    std::shared_ptr<const nn::StateDict> weights_;
     bool loaded_ = false;
 };
 

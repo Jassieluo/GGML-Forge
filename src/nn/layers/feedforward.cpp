@@ -1,45 +1,64 @@
 #include "nn/layers/feedforward.h"
 
-#include "nn/core/context.h"
 #include "ops/ops.h"
+
+#include <stdexcept>
 
 namespace nn {
 
-struct ggml_tensor* FeedForward::forward(Context& context, struct ggml_tensor* x) {
-    ggml_context* ctx = context.native_handle();
-    ggml_backend_t b = resolve_backend(context);
-    struct ggml_tensor* h = w1.forward(context, x);
-    switch (act_type) {
-        case ActivationType::GELU:
-            h = ggml_gelu(ctx, h);
-            break;
-        case ActivationType::GELU_ERF:
-            h = ggml_gelu_erf(ctx, h);
-            break;
-        case ActivationType::RELU:
-            h = ggml_relu(ctx, h);
-            break;
-        case ActivationType::LEAKY_RELU:
-            h = ggml_leaky_relu(ctx, h, 0.1f, false);
-            break;
-        case ActivationType::MISH:
-            h = ggml_ops_mish(ctx, h, b);
-            break;
-        case ActivationType::DOUBLE_SWISH:
-            h = ggml_ops_double_swish(ctx, h, b);
-            break;
-        case ActivationType::SILU:
-            h = ggml_silu(ctx, h);
-            break;
+tensor::Tensor FeedForward::forward(tensor::Context& context, const tensor::Tensor& input) {
+    if (!input.defined()) {
+        throw std::invalid_argument("nn::FeedForward::forward: input tensor is empty");
     }
-    return w2.forward(context, h);
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    ggml_backend_t target = resolve_backend(context);
+    tensor::Tensor h = w1.forward(context, input);
+    if (act_type == ActivationType::GELU) {
+        h = h.gelu();
+    } else if (act_type == ActivationType::RELU) {
+        h = h.relu();
+    } else if (act_type == ActivationType::SILU) {
+        h = h.silu();
+    } else {
+        ggml_context* ctx = context.native_handle();
+        ggml_tensor* raw = h.as_ggml_1d();
+        ggml_tensor* act_out = nullptr;
+        switch (act_type) {
+            case ActivationType::GELU_ERF:
+                act_out = ggml_gelu_erf(ctx, raw);
+                break;
+            case ActivationType::LEAKY_RELU:
+                act_out = ggml_leaky_relu(ctx, raw, 0.1f, false);
+                break;
+            case ActivationType::MISH:
+                act_out = ggml_ops_mish(ctx, raw, target);
+                break;
+            case ActivationType::DOUBLE_SWISH:
+                act_out = ggml_ops_double_swish(ctx, raw, target);
+                break;
+            default:
+                break;
+        }
+        if (!act_out) {
+            throw std::runtime_error("nn::FeedForward::forward activation returned nullptr");
+        }
+        h = tensor::Tensor::from_ggml(context, act_out, h.shape());
+    }
+    tensor::Tensor out = w2.forward(context, h);
+    if (backend()) out = out.pin(backend());
+    return out;
 }
 
-ggml_tensor* SwiGLU::forward(Context& context, ggml_tensor* input) {
-    ggml_context* ctx = context.native_handle();
-    ggml_tensor* gate = ggml_silu(ctx, gate_proj.forward(context, input));
-    ggml_tensor* up = up_proj.forward(context, input);
-    return down_proj.forward(context, ggml_mul(ctx, gate, up));
+tensor::Tensor SwiGLU::forward(tensor::Context& context, const tensor::Tensor& input) {
+    if (!input.defined()) {
+        throw std::invalid_argument("nn::SwiGLU::forward: input tensor is empty");
+    }
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    tensor::Tensor gate = gate_proj.forward(context, input).silu();
+    tensor::Tensor up = up_proj.forward(context, input);
+    tensor::Tensor out = down_proj.forward(context, gate * up);
+    if (backend()) out = out.pin(backend());
+    return out;
 }
 
 } // namespace nn

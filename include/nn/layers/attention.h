@@ -1,26 +1,28 @@
 #pragma once
 
-#include "nn/core/context.h"
+#include "nn/cache/kv_cache.h"
+#include "nn/core/module.h"
 #include "nn/layers/linear.h"
 #include "nn/layers/normalization.h"
+#include "tensor/tensor.h"
+
+#include <optional>
 
 namespace nn {
 
-class KVCache;
-
-class MultiHeadAttention : public Module<MultiHeadAttention> {
+class MultiHeadAttention : public Module {
 public:
     enum class RoPEMode {
         AllHeads,
         FirstHeadOnly,
     };
 
-    Linear& q_proj = submodule<Linear>("q_proj");
-    Linear& k_proj = submodule<Linear>("k_proj");
-    Linear& v_proj = submodule<Linear>("v_proj");
-    Linear& out_proj = submodule<Linear>("out_proj");
-    RMSNorm* q_norm = nullptr;
-    RMSNorm* k_norm = nullptr;
+    Linear q_proj;
+    Linear k_proj;
+    Linear v_proj;
+    Linear out_proj;
+    std::optional<RMSNorm> q_norm;
+    std::optional<RMSNorm> k_norm;
 
     int n_heads = 1;
     int n_kv_heads = 0; // 0 => equal to n_heads (standard MHA); >0 enables GQA when n_heads % n_kv_heads == 0
@@ -38,51 +40,59 @@ public:
 
     void enable_qk_norm(float eps = 1e-6f);
 
-    ggml_tensor* forward(
-        Context& context,
-        ggml_tensor* input,
-        ggml_tensor* mask = nullptr,
-        ggml_tensor* position = nullptr);
+    NN_MODULE(q_proj, k_proj, v_proj, out_proj, q_norm, k_norm)
 
-    ggml_tensor* forward_cross(
-        Context& context,
-        ggml_tensor* query_input,
-        ggml_tensor* kv_input,
-        ggml_tensor* mask = nullptr,
-        ggml_tensor* q_position = nullptr,
-        ggml_tensor* k_position = nullptr);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& input,
+        const tensor::Tensor& mask = {},
+        const tensor::Tensor& position = {});
+
+    tensor::Tensor forward_cross(
+        tensor::Context& context,
+        const tensor::Tensor& query_input,
+        const tensor::Tensor& kv_input,
+        const tensor::Tensor& mask = {},
+        const tensor::Tensor& q_position = {},
+        const tensor::Tensor& k_position = {});
 };
 
-class KVHeadAttention : public Module<KVHeadAttention> {
+class KVHeadAttention : public Module {
 public:
     enum class PackedMode { None, QK, QKV };
 
-    Linear& q_proj = submodule<Linear>("q_proj");
-    Linear& k_proj = submodule<Linear>("k_proj");
-    Linear& v_proj = submodule<Linear>("v_proj");
-    Linear& out_proj = submodule<Linear>("out_proj");
+    Linear q_proj;
+    Linear k_proj;
+    Linear v_proj;
+    Linear out_proj;
     int n_heads = 1;
     int head_dim = 64;
     int layer_idx = 0;
 
     KVHeadAttention() = default;
     ~KVHeadAttention();
+    KVHeadAttention(const KVHeadAttention&) = delete;
+    KVHeadAttention& operator=(const KVHeadAttention&) = delete;
+    KVHeadAttention(KVHeadAttention&& other) noexcept;
+    KVHeadAttention& operator=(KVHeadAttention&& other) noexcept;
+
+    NN_MODULE(q_proj, k_proj, v_proj, out_proj)
 
     bool pack_projections(ggml_backend_t backend);
     void reset_packed_projections();
 
-    ggml_tensor* prefill(
-        Context& context,
-        ggml_tensor* input,
+    tensor::Tensor prefill(
+        tensor::Context& context,
+        const tensor::Tensor& input,
         KVCache& cache,
-        ggml_tensor* mask = nullptr);
+        const tensor::Tensor& mask = {});
 
-    ggml_tensor* decode(
-        Context& context,
-        ggml_tensor* input,
+    tensor::Tensor decode(
+        tensor::Context& context,
+        const tensor::Tensor& input,
         KVCache& cache,
-        ggml_tensor* position,
-        ggml_tensor* valid_length);
+        const tensor::Tensor& position,
+        const tensor::Tensor& valid_length);
 
 private:
     PackedMode packed_mode_ = PackedMode::None;

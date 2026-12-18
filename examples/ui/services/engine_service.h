@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -138,7 +139,7 @@ public:
             owned.role = message.role;
             owned.text = message.text;
             if (!message.image_path.empty()) {
-                std::ifstream file(std::filesystem::u8path(message.image_path), std::ios::binary);
+                std::ifstream file(io::utf8_to_path(message.image_path), std::ios::binary);
                 owned.image.assign(std::istreambuf_iterator<char>(file), {});
                 if (owned.image.empty()) {
                     return core::async::failure<LlmResult>(
@@ -238,7 +239,7 @@ public:
         result.seconds = sample_rate > 0 ? static_cast<double>(sample_count) / sample_rate : 0.0;
         const bool written = samples && sample_count > 0 &&
             domains::audio::save_wav_pcm16_mono(
-                std::filesystem::u8path(result.path), samples,
+                io::utf8_to_path(result.path), samples,
                 static_cast<size_t>(sample_count), static_cast<uint32_t>(sample_rate), error);
         setProgress(progress, 1.0f);
         if (!written) return core::async::failure<SpeechResult>("Speech synthesis or WAV output failed");
@@ -256,7 +257,7 @@ public:
         std::vector<float> audio;
         uint32_t sample_rate = 0;
         if (!domains::audio::load_wav_mono(
-                std::filesystem::u8path(audio_path), audio, sample_rate, error)) {
+                io::utf8_to_path(audio_path), audio, sample_rate, error)) {
             return core::async::failure<AsrResult>(
                 error.empty() ? "Failed to read the input WAV" : error);
         }
@@ -332,7 +333,7 @@ public:
         }
         std::string write_error;
         const bool written = generated && image_count > 0 && domains::vision::save_png(
-            std::filesystem::u8path(result.path), images[0].width, images[0].height,
+            io::utf8_to_path(result.path), images[0].width, images[0].height,
             images[0].channels, images[0].data, write_error);
         visual_free_images(images, image_count);
         setProgress(progress, 1.0f);
@@ -368,7 +369,7 @@ public:
         // PlaySound(SND_ASYNC) may read the name after returning; keep the
         // wide string alive. UI-thread only, so a static is sufficient.
         static std::wstring keep_alive;
-        keep_alive = std::filesystem::u8path(path).wstring();
+        keep_alive = io::utf8_to_path(path).wstring();
         PlaySoundW(keep_alive.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
 #else
         (void)path;
@@ -466,7 +467,7 @@ private:
             llmEngine().mmproj_path == mmproj_path) return true;
         freeLlm();
 
-        if (model_path.empty() || !std::filesystem::exists(std::filesystem::u8path(model_path))) {
+        if (model_path.empty() || !std::filesystem::exists(io::utf8_to_path(model_path))) {
             error = "LLM model not found: " + model_path;
             return false;
         }
@@ -522,7 +523,7 @@ private:
         }
         freeTts();
 
-        if (config_path.empty() || !std::filesystem::exists(std::filesystem::u8path(config_path))) {
+        if (config_path.empty() || !std::filesystem::exists(io::utf8_to_path(config_path))) {
             error = "TTS config not found: " + config_path;
             return false;
         }
@@ -566,7 +567,7 @@ private:
         uint32_t voice_rate = 0;
         std::vector<float> voice;
         if (!domains::audio::load_wav_mono(
-                std::filesystem::u8path(voice_path), voice, voice_rate, error) ||
+                io::utf8_to_path(voice_path), voice, voice_rate, error) ||
             !tts_session_set_reference(ttsEngine().session, voice.data(), voice.size(),
                                        static_cast<int32_t>(voice_rate), voice_text.c_str(),
                                        voice_language.c_str())) {
@@ -586,7 +587,7 @@ private:
             asrEngine().model_path == model_path) return true;
         freeAsr();
 
-        if (model_path.empty() || !std::filesystem::exists(std::filesystem::u8path(model_path))) {
+        if (model_path.empty() || !std::filesystem::exists(io::utf8_to_path(model_path))) {
             error = "Whisper model not found: " + model_path;
             return false;
         }
@@ -617,7 +618,7 @@ private:
             visualEngine().model_path == model_path) return true;
         freeVisual();
 
-        if (model_path.empty() || !std::filesystem::exists(std::filesystem::u8path(model_path))) {
+        if (model_path.empty() || !std::filesystem::exists(io::utf8_to_path(model_path))) {
             error = "Image model not found: " + model_path;
             return false;
         }
@@ -668,7 +669,7 @@ private:
 
     static bool writeBmp(const std::string& path, const visual_image& image) {
         if (!image.data || image.width == 0 || image.height == 0 || image.channels < 3) return false;
-        std::ofstream file(std::filesystem::u8path(path), std::ios::binary);
+        std::ofstream file(io::utf8_to_path(path), std::ios::binary);
         if (!file) return false;
         const uint32_t row_size = (image.width * 3u + 3u) & ~3u;
         const uint32_t pixel_size = row_size * image.height;

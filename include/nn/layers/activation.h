@@ -1,41 +1,72 @@
 #pragma once
 
 #include "nn/core/module.h"
+#include "tensor/tensor.h"
 
 namespace nn {
 
-class Snake : public Module<Snake> {
+class SiLU : public Module {
+public:
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+};
+
+class GELU : public Module {
+public:
+    bool approximate = true;
+
+    GELU() = default;
+    explicit GELU(bool approx) : approximate(approx) {}
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+};
+
+class ReLU : public Module {
+public:
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+};
+
+class Mish : public Module {
+public:
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+};
+
+class Snake : public Module {
 public:
     float alpha = 1.0f;
+
     Snake() = default;
     explicit Snake(float value) : alpha(value) {}
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class SnakeBeta : public Module<SnakeBeta> {
+class SnakeBeta : public Module {
 public:
-    Parameter& alpha = parameter("alpha", Parameter::required(
-        std::nullopt, Parameter::Usage::norm_affine));
-    Parameter& beta = parameter("beta", Parameter::required(
-        std::nullopt, Parameter::Usage::norm_affine));
+    Parameter alpha = Parameter::required(std::nullopt, Parameter::Usage::norm_affine);
+    Parameter beta = Parameter::required(std::nullopt, Parameter::Usage::norm_affine);
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    NN_MODULE(alpha, beta)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class PReLU : public Module<PReLU> {
+class PReLU : public Module {
 public:
-    Parameter& weight = parameter("weight", Parameter::optional(
-        std::nullopt, Parameter::Usage::scalar));
+    Parameter weight = Parameter::optional(std::nullopt, Parameter::Usage::scalar);
+
     PReLU() = default;
-    explicit PReLU(ggml_tensor* value) : PReLU() {
+    explicit PReLU(ggml_tensor* value) {
         if (value) weight.bind(value);
     }
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+
+    NN_MODULE(weight)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class GLU : public Module<GLU> {
+class GLU : public Module {
 public:
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
 enum class ActivationType {

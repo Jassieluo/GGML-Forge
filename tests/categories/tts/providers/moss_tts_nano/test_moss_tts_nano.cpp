@@ -2,9 +2,10 @@
 #include "providers/moss_tts_nano/models/audio_tokenizer.h"
 #include "providers/moss_tts_nano/models/moss_lm.h"
 #include "categories/tts/tts.h"
-#include "runtime/runtime_internal.h"
 #include "domains/audio/io/audio_io.h"
 #include "domains/audio/transforms/resample.h"
+#include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -37,7 +39,7 @@ int run_parity(const std::vector<std::string>& args) {
         moss_tts_nano::SpmTokenizer tok;
         std::string err;
         if (!tok.load_from_path(args[3], err)) { std::cerr << err << "\n"; return 1; }
-        std::ifstream in(std::filesystem::u8path(args[4]), std::ios::binary);
+        std::ifstream in(io::utf8_to_path(args[4]), std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         const auto ids = tok.encode(text);
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -59,13 +61,13 @@ int run_parity(const std::vector<std::string>& args) {
         std::vector<float> wav;
         uint32_t sr = 0;
         std::string err;
-        if (!domains::audio::load_wav_mono(std::filesystem::u8path(args[4]), wav, sr, err)) return 1;
+        if (!domains::audio::load_wav_mono(io::utf8_to_path(args[4]), wav, sr, err)) return 1;
         if (static_cast<int>(sr) != codec.config.sample_rate) {
             wav = domains::audio::resample_mono(wav.data(), wav.size(), static_cast<int>(sr), codec.config.sample_rate);
         }
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         int frames = 0;
-        const auto codes = codec.encode_pcm(
+        const std::vector<int32_t> codes = codec.encode_pcm(
             wav.data(), wav.size(), 1, frames, codec.config.n_vq, b, &ws, dump_dir);
         std::cout << "frames=" << frames << "\n";
         return write_bin_file(args[5], codes) ? 0 : 1;
@@ -81,12 +83,12 @@ int run_parity(const std::vector<std::string>& args) {
         if (!codec.load(args[3], b)) return 1;
         const auto codes = read_bin_file<int32_t>(args[4]);
         const int n_frames = std::stoi(args[5]);
-        nn::Workspace ws(b);
-        const auto wav = codec.decode_codes(
+        runtime::Workspace ws(b);
+        const std::vector<float> wav = codec.decode_codes(
             codes.data(), n_frames, codec.config.n_vq, codec.config.n_vq, true, b, &ws, dump_dir);
         std::string err;
         return domains::audio::save_wav_pcm16_mono(
-            std::filesystem::u8path(args[6]), wav.data(), wav.size(),
+            io::utf8_to_path(args[6]), wav.data(), wav.size(),
             static_cast<uint32_t>(codec.config.sample_rate), err) ? 0 : 1;
     }
 
@@ -104,8 +106,8 @@ int run_parity(const std::vector<std::string>& args) {
         gp.do_sample = false;
         gp.dump_dir = args[6];
         std::mt19937_64 rng(0);
-        nn::Workspace ws(b);
-        const auto res = lm.generate(prompt, prompt_len, gp, b, rng, &ws, nullptr);
+        runtime::Workspace ws(b);
+        const moss_tts_nano::MossLMGenerateResult res = lm.generate(prompt, prompt_len, gp, b, rng, &ws, nullptr);
         std::cout << "generated_frames=" << res.generated_frames << " hit_eos=" << res.hit_eos << "\n";
         for (size_t i = 0; i < res.audio_tokens.size(); ++i) {
             if (i > 0) std::cout << ',';
@@ -147,7 +149,7 @@ void test_schemas_and_limits() {
 
 void test_real_tokenizer() {
     const std::string tok_path = "D:/Weights/TTS/MOSS-TTS-Nano-100M/tokenizer.model";
-    if (!std::filesystem::is_regular_file(std::filesystem::u8path(tok_path))) {
+    if (!std::filesystem::is_regular_file(io::utf8_to_path(tok_path))) {
         return;
     }
     moss_tts_nano::SpmTokenizer tok;

@@ -1,11 +1,12 @@
 #include "providers/gpt_sovits/frontend/phonemizer.h"
+#include "io/fs.h"
 #include "providers/gpt_sovits/frontend/cantonese_g2p.h"
 #include "providers/gpt_sovits/frontend/japanese_g2p.h"
 #include "providers/gpt_sovits/frontend/korean_g2p.h"
 #include "providers/gpt_sovits/models/g2p_en/g2p_en.h"
 #include "providers/gpt_sovits/models/g2pw/g2pw.h"
 #include "runtime/runtime_internal.h"
-#include "nn/core/workspace.h"
+#include "runtime/workspace.h"
 #include "cppjieba/Jieba.hpp"
 #include "ggml-backend.h"
 #include "ops/ops.h"
@@ -250,7 +251,7 @@ void Phonemizer::load_pinyin_dicts(const std::string& dict_dir) {
 void Phonemizer::load_chinese_g2pw(const std::string& dict_dir, const std::string& g2pw_model_path) {
     std::string resolved_model = g2pw_model_path;
     if (resolved_model.empty()) {
-        const std::filesystem::path base = std::filesystem::u8path(dict_dir);
+        const std::filesystem::path base = io::utf8_to_path(dict_dir);
         const std::filesystem::path candidates[] = {
             base / ".." / ".." / "weights" / "g2pw" / "g2pw_q4_0.gguf",
             base / ".." / ".." / "weights" / "g2pw" / "g2pw_q8_0.gguf",
@@ -260,12 +261,12 @@ void Phonemizer::load_chinese_g2pw(const std::string& dict_dir, const std::strin
         for (const auto& cand : candidates) {
             std::error_code ec;
             if (std::filesystem::exists(cand, ec)) {
-                resolved_model = cand.lexically_normal().u8string();
+                resolved_model = io::path_to_utf8(cand.lexically_normal());
                 break;
             }
         }
     }
-    if (resolved_model.empty() || !std::filesystem::exists(std::filesystem::u8path(resolved_model))) {
+    if (resolved_model.empty() || !std::filesystem::exists(io::utf8_to_path(resolved_model))) {
         return;
     }
 
@@ -340,7 +341,7 @@ void Phonemizer::load_chinese_g2pw(const std::string& dict_dir, const std::strin
     }
     if (!frontend_cpu_backend_) return;
     if (!frontend_cpu_workspace_) {
-        frontend_cpu_workspace_ = std::make_unique<nn::Workspace>(frontend_cpu_backend_);
+        frontend_cpu_workspace_ = std::make_unique<runtime::Workspace>(frontend_cpu_backend_);
     }
 
     auto model = std::make_unique<gpt_sovits::G2pWModel>();
@@ -559,7 +560,7 @@ void Phonemizer::load_english_models(const std::string& dict_dir, const std::str
     // 3. GGML g2p_en Seq2Seq GRU model
     std::string resolved_model = g2p_en_model_path;
     if (resolved_model.empty()) {
-        const std::filesystem::path base = std::filesystem::u8path(dict_dir);
+        const std::filesystem::path base = io::utf8_to_path(dict_dir);
         const std::filesystem::path candidates[] = {
             base / ".." / ".." / "weights" / "g2p_en" / "g2p_en_f16.gguf",
             base / ".." / ".." / "weights" / "g2p_en" / "g2p_en_f32.gguf",
@@ -568,13 +569,13 @@ void Phonemizer::load_english_models(const std::string& dict_dir, const std::str
         for (const auto& cand : candidates) {
             std::error_code ec;
             if (std::filesystem::exists(cand, ec)) {
-                resolved_model = cand.lexically_normal().u8string();
+                resolved_model = io::path_to_utf8(cand.lexically_normal());
                 break;
             }
         }
     }
 
-    if (!resolved_model.empty() && std::filesystem::exists(std::filesystem::u8path(resolved_model))) {
+    if (!resolved_model.empty() && std::filesystem::exists(io::utf8_to_path(resolved_model))) {
         ensure_cpu_backend_registered();
         if (!owns_ops_hook_) {
             ggml_ops_ext::acquire_ops_hook();
@@ -585,7 +586,7 @@ void Phonemizer::load_english_models(const std::string& dict_dir, const std::str
         }
         if (frontend_cpu_backend_) {
             if (!frontend_cpu_workspace_) {
-                frontend_cpu_workspace_ = std::make_unique<nn::Workspace>(frontend_cpu_backend_);
+                frontend_cpu_workspace_ = std::make_unique<runtime::Workspace>(frontend_cpu_backend_);
             }
             auto model = std::make_unique<gpt_sovits::G2pEnModel>();
             if (model->load(resolved_model, frontend_cpu_backend_)) {

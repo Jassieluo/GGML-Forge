@@ -1,14 +1,17 @@
 #include "shared/sampling.h"
 #include "models/talker.h"
 
-#include "ggml-alloc.h"
 #include "gguf.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/fs.h"
+#include "io/gguf.h"
+#include "io/gguf_metadata.h"
+#include "io/load.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/policy.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -17,14 +20,15 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <unordered_map>
 
 namespace qwen3_tts {
 namespace {
 
-class FilteredSource final : public nn::io::Source {
+class FilteredSource final : public io::Source {
 public:
-    FilteredSource(nn::io::Source& inner, size_t excluded_index)
+    FilteredSource(io::Source& inner, size_t excluded_index)
         : inner_(inner), excluded_(excluded_index) {
         const size_t n = inner_.size();
         map_.reserve(n > 0 ? n - 1 : 0);
@@ -37,7 +41,7 @@ public:
     }
 
     size_t size() const override { return map_.size(); }
-    const nn::io::TensorInfo& info(size_t index) const override {
+    const io::TensorInfo& info(size_t index) const override {
         return inner_.info(map_.at(index));
     }
     std::optional<size_t> find(std::string_view name) const override {
@@ -50,77 +54,11 @@ public:
     }
 
 private:
-    nn::io::Source& inner_;
+    io::Source& inner_;
     size_t excluded_ = 0;
     std::vector<size_t> map_;
     std::unordered_map<std::string, size_t> by_name_;
 };
-
-bool read_gguf_u32(const gguf_context* ctx, const char* key, int& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0) return false;
-    const gguf_type t = gguf_get_kv_type(ctx, idx);
-    if (t == GGUF_TYPE_UINT32) {
-        out = static_cast<int>(gguf_get_val_u32(ctx, idx));
-        return true;
-    }
-    if (t == GGUF_TYPE_INT32) {
-        out = gguf_get_val_i32(ctx, idx);
-        return true;
-    }
-    return false;
-}
-
-bool read_gguf_f32(const gguf_context* ctx, const char* key, float& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_FLOAT32) return false;
-    out = gguf_get_val_f32(ctx, idx);
-    return true;
-}
-
-bool read_gguf_str(const gguf_context* ctx, const char* key, std::string& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_STRING) return false;
-    out = gguf_get_val_str(ctx, idx);
-    return true;
-}
-
-bool read_gguf_bool(const gguf_context* ctx, const char* key, bool& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_BOOL) return false;
-    out = gguf_get_val_bool(ctx, idx);
-    return true;
-}
-
-void read_gguf_str_array(const gguf_context* ctx, const char* key, std::vector<std::string>& out) {
-    out.clear();
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_ARRAY) return;
-    if (gguf_get_arr_type(ctx, idx) != GGUF_TYPE_STRING) return;
-    const size_t n = gguf_get_arr_n(ctx, idx);
-    out.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        out.emplace_back(gguf_get_arr_str(ctx, idx, i));
-    }
-}
-
-void read_gguf_i32_array(const gguf_context* ctx, const char* key, std::vector<int32_t>& out) {
-    out.clear();
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_ARRAY) return;
-    const gguf_type at = gguf_get_arr_type(ctx, idx);
-    const size_t n = gguf_get_arr_n(ctx, idx);
-    const void* data = gguf_get_arr_data(ctx, idx);
-    out.resize(n);
-    if (at == GGUF_TYPE_INT32) {
-        std::memcpy(out.data(), data, n * sizeof(int32_t));
-    } else if (at == GGUF_TYPE_UINT32) {
-        const auto* u = static_cast<const uint32_t*>(data);
-        for (size_t i = 0; i < n; ++i) out[i] = static_cast<int32_t>(u[i]);
-    } else {
-        out.clear();
-    }
-}
 
 std::string to_lower_ascii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
@@ -131,16 +69,25 @@ std::string to_lower_ascii(std::string s) {
 
 void dump_float_bin(const std::string& dir, const std::string& name, const float* data, size_t count) {
     if (dir.empty() || !data || count == 0) return;
-    std::filesystem::create_directories(std::filesystem::u8path(dir));
-    std::ofstream out(std::filesystem::u8path(dir) / name, std::ios::binary);
+    std::filesystem::create_directories(io::utf8_to_path(dir));
+    std::ofstream out(io::utf8_to_path(dir) / name, std::ios::binary);
     if (out) out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(count * sizeof(float)));
 }
 
 void dump_i32_bin(const std::string& dir, const std::string& name, const int32_t* data, size_t count) {
     if (dir.empty() || !data || count == 0) return;
-    std::filesystem::create_directories(std::filesystem::u8path(dir));
-    std::ofstream out(std::filesystem::u8path(dir) / name, std::ios::binary);
+    std::filesystem::create_directories(io::utf8_to_path(dir));
+    std::ofstream out(io::utf8_to_path(dir) / name, std::ios::binary);
     if (out) out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(count * sizeof(int32_t)));
+}
+
+tensor::Tensor repeat_rows(tensor::Context& context, const tensor::Tensor& row, int64_t count) {
+    if (count == 1) return row;
+    ggml_context* ctx = context.native_handle();
+    const int64_t cols = row.size(1);
+    ggml_tensor* shape = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, count);
+    ggml_tensor* repeated = ggml_repeat(ctx, row.as_ggml_2d(), shape);
+    return tensor::Tensor::from_ggml(context, repeated, {count, cols});
 }
 
 int32_t sample_logits_vec(
@@ -218,13 +165,10 @@ int32_t sample_logits_vec(
 } // namespace
 
 void Qwen3TTSCodePredictorInner::configure(const Qwen3TTSTalkerConfig& cfg) {
-    codec_embedding.clear();
-    for (int i = 0; i < cfg.num_code_groups - 1; ++i) {
-        codec_embedding.emplace_back();
-    }
-    layers.clear();
-    for (int i = 0; i < cfg.cp_num_layers; ++i) {
-        auto& layer = layers.emplace_back();
+    codec_embedding.resize(static_cast<size_t>(std::max(0, cfg.num_code_groups - 1)));
+    layers.resize(static_cast<size_t>(std::max(0, cfg.cp_num_layers)));
+    for (size_t i = 0; i < layers.size(); ++i) {
+        Qwen3DecoderLayer& layer = layers[i];
         layer.input_layernorm.eps = cfg.cp_rms_norm_eps;
         layer.post_attention_layernorm.eps = cfg.cp_rms_norm_eps;
         layer.self_attn.n_heads = cfg.cp_num_heads;
@@ -240,19 +184,20 @@ void Qwen3TTSCodePredictorInner::configure(const Qwen3TTSTalkerConfig& cfg) {
 
 void Qwen3TTSCodePredictor::configure(const Qwen3TTSTalkerConfig& cfg) {
     model.configure(cfg);
-    lm_head.clear();
-    for (int i = 0; i < cfg.num_code_groups - 1; ++i) {
-        lm_head.emplace_back();
-    }
-    if (cfg.talker_hidden_size != cfg.cp_hidden_size && !small_to_mtp_projection) {
-        small_to_mtp_projection = &submodule<nn::Linear>("mtp_proj");
+    lm_head.resize(static_cast<size_t>(std::max(0, cfg.num_code_groups - 1)));
+    if (cfg.talker_hidden_size != cfg.cp_hidden_size) {
+        if (!small_to_mtp_projection) {
+            small_to_mtp_projection.emplace();
+        }
+    } else {
+        small_to_mtp_projection.reset();
     }
 }
 
 void Qwen3TTSTalkerInner::configure(const Qwen3TTSTalkerConfig& cfg) {
-    layers.clear();
-    for (int i = 0; i < cfg.talker_num_layers; ++i) {
-        auto& layer = layers.emplace_back();
+    layers.resize(static_cast<size_t>(std::max(0, cfg.talker_num_layers)));
+    for (size_t i = 0; i < layers.size(); ++i) {
+        Qwen3DecoderLayer& layer = layers[i];
         layer.input_layernorm.eps = cfg.talker_rms_norm_eps;
         layer.post_attention_layernorm.eps = cfg.talker_rms_norm_eps;
         layer.self_attn.n_heads = cfg.talker_num_heads;
@@ -273,7 +218,6 @@ void Qwen3TTSTalkerSubmodule::configure(const Qwen3TTSTalkerConfig& cfg) {
 
 struct Qwen3TTSTalkerModel::DecodeScratch {
     ggml_backend_t backend = nullptr;
-    bool is_cpu = true;
     int talker_capacity = 0;
     int talker_hidden = 0;
     int talker_vocab = 0;
@@ -285,55 +229,32 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
     std::unique_ptr<nn::KVCache> talker_kv;
     std::unique_ptr<nn::KVCache> cp_kv;
 
-    // Persistent device buffers for Talker decode and static 15-step CodePredictor graphs
+    // Persistent device buffer for trailing text embedding table indexed dynamically per step
     ggml_context* dev_ctx = nullptr;
     ggml_backend_buffer_t dev_buffer = nullptr;
-    ggml_tensor* talker_ctrl = nullptr;      // I32 [20]: c0..c15, pos, valid_len, trailing_idx
-    ggml_tensor* dev_trailing = nullptr;     // F32 [talker_hidden, max_trailing]
-    ggml_tensor* cp_past_hidden = nullptr;   // F32 [talker_hidden, 1]
-    ggml_tensor* cp_ctrl = nullptr;          // I32 [4]: token_id, pos, valid_len, c0_for_prefill
-    ggml_tensor* cp_prefill_pos = nullptr;   // I32 [2]: {0, 1}
-    ggml_tensor* cp_prefill_zero = nullptr;  // I32 [1]: {0}
-    ggml_tensor* cp_prefill_two = nullptr;   // I32 [1]: {2}
-    ggml_tensor* cp_prefill_mask = nullptr;  // F32 [cp_kv_cap, 2, cp_num_heads]
-
-    // Host-pinned mirrors
-    ggml_context* host_ctx = nullptr;
-    ggml_backend_buffer_t host_buffer = nullptr;
-    int32_t* talker_ctrl_host = nullptr;
-    int32_t* cp_ctrl_host = nullptr;
-    float* talker_out_host = nullptr;
-    float* cp_past_hidden_host = nullptr;
-    float* cp_logits_host = nullptr;
-
-    std::vector<float> fallback_talker_out;
-    std::vector<float> fallback_cp_logits;
+    ggml_tensor* dev_trailing = nullptr; // GGML [talker_hidden, max_trailing]
 
     // Persistent Talker single-token decode graph (CUDA Graph across requests)
     struct TalkerDecodeGraph {
-        std::unique_ptr<nn::Context> ctx;
-        ggml_cgraph* graph = nullptr;
-        ggml_tensor* out_pack = nullptr;
-        std::unique_ptr<nn::Executor> executor;
+        runtime::Graph graph;
+        tensor::Tensor ctrl;     // I32 [20]: c0..c15, pos, valid_len, trailing_idx
+        tensor::Tensor out_pack; // F32 [1, talker_vocab + talker_hidden]
     } talker_decode;
 
     // Persistent CodePredictor step graphs (0: prefill 2 tokens -> lm_head[0], 1..14: decode 1 token -> lm_head[i])
     struct CPGraph {
-        std::unique_ptr<nn::Context> ctx;
-        ggml_cgraph* graph = nullptr;
-        ggml_tensor* logits = nullptr;
-        std::unique_ptr<nn::Executor> executor;
+        runtime::Graph graph;
+        tensor::Tensor past_hidden; // F32 [1, talker_hidden] (used by step 0)
+        tensor::Tensor ctrl;        // I32 [4]: token_id, pos, valid_len, reserved
+        tensor::Tensor logits;      // F32 [1, cp_vocab]
     };
     std::vector<CPGraph> cp_graphs;
 
     ~DecodeScratch() {
-        talker_decode.executor.reset();
-        talker_decode.ctx.reset();
+        talker_decode.graph.reset();
         cp_graphs.clear();
         talker_kv.reset();
         cp_kv.reset();
-        if (host_buffer) ggml_backend_buffer_free(host_buffer);
-        if (host_ctx) ggml_free(host_ctx);
         if (dev_buffer) ggml_backend_buffer_free(dev_buffer);
         if (dev_ctx) ggml_free(dev_ctx);
     }
@@ -341,13 +262,10 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
     bool init(
         Qwen3TTSTalkerModel& owner,
         ggml_backend_t b,
-        nn::Workspace* workspace,
         int needed_talker_cap,
         int needed_trailing
     ) {
         backend = b;
-        const char* bname = ggml_backend_name(b);
-        is_cpu = (!bname || std::strcmp(bname, "CPU") == 0);
         talker_capacity = std::max(512, needed_talker_cap);
         max_trailing = std::max(512, needed_trailing);
         talker_hidden = owner.config.talker_hidden_size;
@@ -377,168 +295,136 @@ struct Qwen3TTSTalkerModel::DecodeScratch {
             return false;
         }
 
-        ggml_init_params d_init{ggml_tensor_overhead() * 32, nullptr, true};
+        ggml_init_params d_init{ggml_tensor_overhead() * 8, nullptr, true};
         dev_ctx = ggml_init(d_init);
         if (!dev_ctx) return false;
-        talker_ctrl = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 20);
         dev_trailing = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, talker_hidden, max_trailing);
-        cp_past_hidden = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, talker_hidden, 1);
-        cp_ctrl = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 4);
-        cp_prefill_pos = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 2);
-        cp_prefill_zero = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 1);
-        cp_prefill_two = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, 1);
-        cp_prefill_mask = ggml_new_tensor_3d(dev_ctx, GGML_TYPE_F32, cp_kv_cap, 2, owner.config.cp_num_heads);
         dev_buffer = ggml_backend_alloc_ctx_tensors(dev_ctx, b);
         if (!dev_buffer) return false;
 
-        // Upload static CodePredictor prefill constants into persistent dev_buffer
-        {
-            const int32_t pos_vals[2] = {0, 1};
-            const int32_t zero_val = 0;
-            const int32_t two_val = 2;
-            ggml_backend_tensor_set(cp_prefill_pos, pos_vals, 0, sizeof(pos_vals));
-            ggml_backend_tensor_set(cp_prefill_zero, &zero_val, 0, sizeof(zero_val));
-            ggml_backend_tensor_set(cp_prefill_two, &two_val, 0, sizeof(two_val));
-            std::vector<float> mask_vals(static_cast<size_t>(cp_kv_cap) * 2 * owner.config.cp_num_heads, 0.0f);
-            for (int r = 0; r < 2; ++r) {
-                for (int c = r + 1; c < cp_kv_cap; ++c) {
-                    mask_vals[static_cast<size_t>(r) * cp_kv_cap + c] = -1e9f;
-                }
-            }
-            const size_t plane = static_cast<size_t>(cp_kv_cap) * 2;
-            for (int h = 1; h < owner.config.cp_num_heads; ++h) {
-                std::memcpy(mask_vals.data() + static_cast<size_t>(h) * plane, mask_vals.data(), plane * sizeof(float));
-            }
-            ggml_backend_tensor_set(cp_prefill_mask, mask_vals.data(), 0, mask_vals.size() * sizeof(float));
-        }
-
-        ggml_backend_dev_t dev = ggml_backend_get_device(b);
-        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-        if (host_buft) {
-            ggml_init_params h_init{ggml_tensor_overhead() * 16, nullptr, true};
-            host_ctx = ggml_init(h_init);
-            if (host_ctx) {
-                ggml_tensor* h_tctrl = ggml_new_tensor_1d(host_ctx, GGML_TYPE_I32, 20);
-                ggml_tensor* h_cctrl = ggml_new_tensor_1d(host_ctx, GGML_TYPE_I32, 4);
-                ggml_tensor* h_tout = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, talker_vocab + talker_hidden);
-                ggml_tensor* h_cphid = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, talker_hidden);
-                ggml_tensor* h_cplog = ggml_new_tensor_1d(host_ctx, GGML_TYPE_F32, cp_vocab);
-                host_buffer = ggml_backend_alloc_ctx_tensors_from_buft(host_ctx, host_buft);
-                if (host_buffer) {
-                    talker_ctrl_host = static_cast<int32_t*>(h_tctrl->data);
-                    cp_ctrl_host = static_cast<int32_t*>(h_cctrl->data);
-                    talker_out_host = static_cast<float*>(h_tout->data);
-                    cp_past_hidden_host = static_cast<float*>(h_cphid->data);
-                    cp_logits_host = static_cast<float*>(h_cplog->data);
-                } else {
-                    ggml_free(host_ctx);
-                    host_ctx = nullptr;
-                }
-            }
-        }
-        fallback_talker_out.resize(static_cast<size_t>(talker_vocab + talker_hidden));
-        fallback_cp_logits.resize(static_cast<size_t>(cp_vocab));
-
-        return build_talker_decode_graph(owner) && build_cp_graphs(owner, workspace);
+        return build_talker_decode_graph(owner) && build_cp_graphs(owner, cp_kv_cap);
     }
 
     bool build_talker_decode_graph(Qwen3TTSTalkerModel& owner) {
-        const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        talker_decode.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024, backend);
-        talker_decode.ctx->set_compute_policy(policy);
-        ggml_context* dctx = talker_decode.ctx->native_handle();
-        ggml_tensor* t_ctrl = talker_ctrl;
+        const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(backend);
+        tensor::Context ctx(backend, policy);
 
-        ggml_tensor* c0_view = ggml_view_1d(dctx, t_ctrl, 1, 0);
-        ggml_tensor* pos_view = ggml_view_1d(dctx, t_ctrl, 1, 16 * sizeof(int32_t));
-        ggml_tensor* len_view = ggml_view_1d(dctx, t_ctrl, 1, 17 * sizeof(int32_t));
-        ggml_tensor* tr_view = ggml_view_1d(dctx, t_ctrl, 1, 18 * sizeof(int32_t));
+        talker_decode.ctrl = ctx.input<int32_t>("talker.ctrl", {20});
+        const tensor::Tensor c0_view = talker_decode.ctrl.slice(0, 0, 1);
+        const tensor::Tensor pos_view = talker_decode.ctrl.slice(0, 16, 17);
+        const tensor::Tensor len_view = talker_decode.ctrl.slice(0, 17, 18);
+        const tensor::Tensor tr_view = talker_decode.ctrl.slice(0, 18, 19);
 
-        ggml_tensor* step_emb = owner.talker->model.codec_embedding.forward(*talker_decode.ctx, c0_view);
+        tensor::Tensor step_emb = owner.talker.model.codec_embedding.forward(ctx, c0_view);
         for (int g = 1; g < num_code_groups; ++g) {
-            ggml_tensor* cg_view = ggml_view_1d(dctx, t_ctrl, 1, static_cast<size_t>(g) * sizeof(int32_t));
-            ggml_tensor* g_emb = owner.talker->code_predictor.model.codec_embedding[static_cast<size_t>(g - 1)]
-                .forward(*talker_decode.ctx, cg_view);
-            step_emb = ggml_add(dctx, step_emb, g_emb);
+            const tensor::Tensor cg_view = talker_decode.ctrl.slice(0, g, g + 1);
+            const tensor::Tensor g_emb = owner.talker.code_predictor.model
+                .codec_embedding[static_cast<size_t>(g - 1)]
+                .forward(ctx, cg_view);
+            step_emb = step_emb + g_emb;
         }
-        ggml_tensor* trail_emb = ggml_get_rows(dctx, dev_trailing, tr_view);
-        step_emb = ggml_add(dctx, step_emb, trail_emb);
 
-        ggml_tensor* dh = step_emb;
+        ggml_tensor* trail_raw = ggml_get_rows(
+            ctx.native_handle(), dev_trailing, tr_view.as_ggml_1d());
+        const tensor::Tensor trail_emb = tensor::Tensor::from_ggml(
+            ctx, trail_raw, {1, talker_hidden});
+        step_emb = step_emb + trail_emb;
+
+        tensor::Tensor dh = step_emb;
         for (int l = 0; l < owner.config.talker_num_layers; ++l) {
-            dh = owner.talker->model.layers[static_cast<size_t>(l)].forward_decode(
-                *talker_decode.ctx, dh, *talker_kv, l, pos_view, len_view, backend);
+            dh = owner.talker.model.layers[static_cast<size_t>(l)].forward_decode(
+                ctx, dh, *talker_kv, l, pos_view, len_view);
         }
-        dh = owner.talker->model.norm.forward(*talker_decode.ctx, dh);
-        ggml_tensor* decode_logits = owner.talker->codec_head.forward(*talker_decode.ctx, dh);
-        talker_decode.out_pack = ggml_concat(dctx, decode_logits, dh, 0);
+        dh = owner.talker.model.norm.forward(ctx, dh);
+        const tensor::Tensor decode_logits = owner.talker.codec_head.forward(ctx, dh);
+        talker_decode.out_pack = tensor::Tensor::cat({decode_logits, dh}, 1);
 
-        talker_decode.graph = talker_decode.ctx->build(talker_decode.out_pack);
-        ggml_ops_ext::assign_graph_uid(talker_decode.graph);
-        talker_decode.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
-        talker_decode.executor->prepare(*talker_decode.ctx, talker_decode.graph);
-        talker_decode.ctx->materialize();
-        return true;
+        runtime::Executor executor(backend, nullptr, policy);
+        talker_decode.graph = executor.build(ctx, talker_decode.out_pack, {.persistent = true});
+        return talker_decode.graph.is_valid();
     }
 
-    bool build_cp_graphs(Qwen3TTSTalkerModel& owner, nn::Workspace* workspace) {
-        const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        auto& cp = owner.talker->code_predictor;
+    bool build_cp_graphs(Qwen3TTSTalkerModel& owner, int cp_kv_cap) {
+        const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(backend);
+        Qwen3TTSCodePredictor& cp = owner.talker.code_predictor;
         const int n_steps = num_code_groups - 1; // 15
         cp_graphs.resize(static_cast<size_t>(n_steps));
 
+        std::vector<float> mask_vals(static_cast<size_t>(cp_kv_cap) * 2 * owner.config.cp_num_heads, 0.0f);
+        for (int r = 0; r < 2; ++r) {
+            for (int c = r + 1; c < cp_kv_cap; ++c) {
+                mask_vals[static_cast<size_t>(r) * cp_kv_cap + c] = -1e9f;
+            }
+        }
+        const size_t plane = static_cast<size_t>(cp_kv_cap) * 2;
+        for (int h = 1; h < owner.config.cp_num_heads; ++h) {
+            std::memcpy(mask_vals.data() + static_cast<size_t>(h) * plane, mask_vals.data(), plane * sizeof(float));
+        }
+
         // Step 0: prefill 2 tokens [past_hidden, talker.codec_embedding(c0)]
         {
-            auto& step = cp_graphs[0];
-            step.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024, backend);
-            step.ctx->set_compute_policy(policy);
-            ggml_context* ctx = step.ctx->native_handle();
+            CPGraph& step = cp_graphs[0];
+            tensor::Context ctx(backend, policy);
 
-            ggml_tensor* c0_id = ggml_view_1d(ctx, cp_ctrl, 1, 0);
-            ggml_tensor* c0_emb = owner.talker->model.codec_embedding.forward(*step.ctx, c0_id);
-            ggml_tensor* seq = ggml_concat(ctx, cp_past_hidden, c0_emb, 1); // [talker_hidden, 2]
-            ggml_tensor* h = cp.project_input(*step.ctx, seq);
+            step.past_hidden = ctx.input<float>("cp.past_hidden", {1, talker_hidden});
+            step.ctrl = ctx.input<int32_t>("cp.ctrl", {4});
+            const tensor::Tensor c0_id = step.ctrl.slice(0, 0, 1);
+
+            const int32_t pos_vals[2] = {0, 1};
+            const int32_t zero_val = 0;
+            const int32_t two_val = 2;
+            const tensor::Tensor cp_prefill_pos = ctx.constant<int32_t>(
+                "cp.prefill.pos", {2}, std::span<const int32_t>(pos_vals, 2));
+            const tensor::Tensor cp_prefill_zero = ctx.constant<int32_t>(
+                "cp.prefill.zero", {1}, std::span<const int32_t>(&zero_val, 1));
+            const tensor::Tensor cp_prefill_two = ctx.constant<int32_t>(
+                "cp.prefill.two", {1}, std::span<const int32_t>(&two_val, 1));
+            const tensor::Tensor cp_prefill_mask = ctx.constant<float>(
+                "cp.prefill.mask", {owner.config.cp_num_heads, 2, cp_kv_cap},
+                std::span<const float>(mask_vals));
+
+            const tensor::Tensor c0_emb = owner.talker.model.codec_embedding.forward(ctx, c0_id);
+            const tensor::Tensor seq = tensor::Tensor::cat({step.past_hidden, c0_emb}, 0); // [2, talker_hidden]
+            tensor::Tensor h = cp.project_input(ctx, seq);
 
             for (int l = 0; l < owner.config.cp_num_layers; ++l) {
                 h = cp.model.layers[static_cast<size_t>(l)].forward_decode(
-                    *step.ctx, h, *cp_kv, l, cp_prefill_pos, cp_prefill_two,
-                    backend, cp_prefill_mask, cp_prefill_zero);
+                    ctx, h, *cp_kv, l, cp_prefill_pos, cp_prefill_two,
+                    cp_prefill_mask, cp_prefill_zero);
             }
-            h = cp.model.norm.forward(*step.ctx, h);
-            ggml_tensor* last = ggml_cont(ctx, ggml_view_2d(ctx, h, cp_hidden, 1, h->nb[1], h->nb[1]));
-            step.logits = cp.lm_head[0].forward(*step.ctx, last);
-            step.graph = step.ctx->build(step.logits);
-            ggml_ops_ext::assign_graph_uid(step.graph);
-            step.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
-            step.executor->prepare(*step.ctx, step.graph);
-            step.ctx->materialize();
+            h = cp.model.norm.forward(ctx, h);
+            const tensor::Tensor last = h.slice(0, 1, 2).contiguous(); // [1, cp_hidden]
+            step.logits = cp.lm_head[0].forward(ctx, last);
+
+            runtime::Executor executor(backend, nullptr, policy);
+            step.graph = executor.build(ctx, step.logits, {.persistent = true});
+            if (!step.graph.is_valid()) return false;
         }
 
         // Steps 1..14: single-token decode predicting codebook i+1 from codebook i
         for (int i = 1; i < n_steps; ++i) {
-            auto& step = cp_graphs[static_cast<size_t>(i)];
-            step.ctx = std::make_unique<nn::Context>(4 * 1024 * 1024, backend);
-            step.ctx->set_compute_policy(policy);
-            ggml_context* ctx = step.ctx->native_handle();
+            CPGraph& step = cp_graphs[static_cast<size_t>(i)];
+            tensor::Context ctx(backend, policy);
 
-            ggml_tensor* tok_id = ggml_view_1d(ctx, cp_ctrl, 1, 0);
-            ggml_tensor* pos_t = ggml_view_1d(ctx, cp_ctrl, 1, sizeof(int32_t));
-            ggml_tensor* valid_len_t = ggml_view_1d(ctx, cp_ctrl, 1, 2 * sizeof(int32_t));
+            step.ctrl = ctx.input<int32_t>("cp.ctrl", {4});
+            const tensor::Tensor tok_id = step.ctrl.slice(0, 0, 1);
+            const tensor::Tensor pos_t = step.ctrl.slice(0, 1, 2);
+            const tensor::Tensor valid_len_t = step.ctrl.slice(0, 2, 3);
 
-            ggml_tensor* emb = cp.model.codec_embedding[static_cast<size_t>(i - 1)].forward(*step.ctx, tok_id);
-            ggml_tensor* h = cp.project_input(*step.ctx, emb);
+            const tensor::Tensor emb = cp.model.codec_embedding[static_cast<size_t>(i - 1)]
+                .forward(ctx, tok_id);
+            tensor::Tensor h = cp.project_input(ctx, emb);
 
             for (int l = 0; l < owner.config.cp_num_layers; ++l) {
                 h = cp.model.layers[static_cast<size_t>(l)].forward_decode(
-                    *step.ctx, h, *cp_kv, l, pos_t, valid_len_t, backend);
+                    ctx, h, *cp_kv, l, pos_t, valid_len_t);
             }
-            h = cp.model.norm.forward(*step.ctx, h);
-            step.logits = cp.lm_head[static_cast<size_t>(i)].forward(*step.ctx, h);
-            step.graph = step.ctx->build(step.logits);
-            ggml_ops_ext::assign_graph_uid(step.graph);
-            step.executor = std::make_unique<nn::Executor>(backend, nullptr, policy);
-            step.executor->prepare(*step.ctx, step.graph);
-            step.ctx->materialize();
+            h = cp.model.norm.forward(ctx, h);
+            step.logits = cp.lm_head[static_cast<size_t>(i)].forward(ctx, h);
+
+            runtime::Executor executor(backend, nullptr, policy);
+            step.graph = executor.build(ctx, step.logits, {.persistent = true});
+            if (!step.graph.is_valid()) return false;
         }
 
         return true;
@@ -557,14 +443,15 @@ Qwen3TTSTalkerModel::~Qwen3TTSTalkerModel() = default;
 
 void Qwen3TTSTalkerModel::configure(const Qwen3TTSTalkerConfig& cfg) {
     config = cfg;
-    clear_submodules();
-    speaker_encoder = nullptr;
-    talker = &submodule<Qwen3TTSTalkerSubmodule>("talker");
     if (config.has_speaker_encoder) {
-        speaker_encoder = &submodule<Qwen3TTSSpeakerEncoder>("speaker_encoder", config.speaker_enc_dim);
+        if (!speaker_encoder) {
+            speaker_encoder.emplace(config.speaker_enc_dim);
+        }
         speaker_encoder->enc_dim = config.speaker_enc_dim;
+    } else {
+        speaker_encoder.reset();
     }
-    talker->configure(config);
+    talker.configure(config);
 }
 
 bool Qwen3TTSTalkerModel::load(const std::string& path, ggml_backend_t target_backend) {
@@ -572,9 +459,9 @@ bool Qwen3TTSTalkerModel::load(const std::string& path, ggml_backend_t target_ba
     scratch_.reset();
     host_text_emb_.clear();
 
-    std::unique_ptr<nn::io::GGUFSource> source;
+    std::unique_ptr<io::GGUFSource> source;
     try {
-        source = std::make_unique<nn::io::GGUFSource>(path);
+        source = std::make_unique<io::GGUFSource>(path);
     } catch (const std::exception& error) {
         std::cerr << "[Qwen3TTS Talker] " << error.what() << "\n";
         return false;
@@ -582,64 +469,67 @@ bool Qwen3TTSTalkerModel::load(const std::string& path, ggml_backend_t target_ba
 
     const gguf_context* meta = source->metadata_context();
     std::string arch;
-    if (!read_gguf_str(meta, "general.architecture", arch) || arch != "qwen3_tts_talker") {
+    if (!io::read_str(meta, "general.architecture", arch) || arch != "qwen3_tts_talker") {
         std::cerr << "[Qwen3TTS Talker] Invalid GGUF architecture: '" << arch << "'\n";
         return false;
     }
 
     Qwen3TTSTalkerConfig cfg;
-    read_gguf_str(meta, "qwen3_tts.model_type", cfg.tts_model_type);
-    read_gguf_str(meta, "qwen3_tts.model_size", cfg.tts_model_size);
-    read_gguf_bool(meta, "qwen3_tts.has_speaker_encoder", cfg.has_speaker_encoder);
-    read_gguf_u32(meta, "qwen3_tts.speaker_enc_dim", cfg.speaker_enc_dim);
+    io::read_str(meta, "qwen3_tts.model_type", cfg.tts_model_type);
+    io::read_str(meta, "qwen3_tts.model_size", cfg.tts_model_size);
+    io::read_bool(meta, "qwen3_tts.has_speaker_encoder", cfg.has_speaker_encoder);
+    io::read_u32(meta, "qwen3_tts.speaker_enc_dim", cfg.speaker_enc_dim);
 
-    read_gguf_u32(meta, "qwen3_tts.talker.hidden_size", cfg.talker_hidden_size);
-    read_gguf_u32(meta, "qwen3_tts.talker.intermediate_size", cfg.talker_intermediate_size);
-    read_gguf_u32(meta, "qwen3_tts.talker.num_hidden_layers", cfg.talker_num_layers);
-    read_gguf_u32(meta, "qwen3_tts.talker.num_attention_heads", cfg.talker_num_heads);
-    read_gguf_u32(meta, "qwen3_tts.talker.num_key_value_heads", cfg.talker_num_kv_heads);
-    read_gguf_u32(meta, "qwen3_tts.talker.head_dim", cfg.talker_head_dim);
-    read_gguf_u32(meta, "qwen3_tts.talker.vocab_size", cfg.talker_vocab_size);
-    read_gguf_u32(meta, "qwen3_tts.talker.max_position_embeddings", cfg.talker_max_pos);
-    read_gguf_f32(meta, "qwen3_tts.talker.rms_norm_eps", cfg.talker_rms_norm_eps);
-    read_gguf_f32(meta, "qwen3_tts.talker.rope_theta", cfg.talker_rope_theta);
-    read_gguf_u32(meta, "qwen3_tts.talker.text_hidden_size", cfg.text_hidden_size);
-    read_gguf_u32(meta, "qwen3_tts.talker.text_vocab_size", cfg.text_vocab_size);
-    read_gguf_u32(meta, "qwen3_tts.talker.num_code_groups", cfg.num_code_groups);
+    io::read_u32(meta, "qwen3_tts.talker.hidden_size", cfg.talker_hidden_size);
+    io::read_u32(meta, "qwen3_tts.talker.intermediate_size", cfg.talker_intermediate_size);
+    io::read_u32(meta, "qwen3_tts.talker.num_hidden_layers", cfg.talker_num_layers);
+    io::read_u32(meta, "qwen3_tts.talker.num_attention_heads", cfg.talker_num_heads);
+    io::read_u32(meta, "qwen3_tts.talker.num_key_value_heads", cfg.talker_num_kv_heads);
+    io::read_u32(meta, "qwen3_tts.talker.head_dim", cfg.talker_head_dim);
+    io::read_u32(meta, "qwen3_tts.talker.vocab_size", cfg.talker_vocab_size);
+    io::read_u32(meta, "qwen3_tts.talker.max_position_embeddings", cfg.talker_max_pos);
+    io::read_f32(meta, "qwen3_tts.talker.rms_norm_eps", cfg.talker_rms_norm_eps);
+    io::read_f32(meta, "qwen3_tts.talker.rope_theta", cfg.talker_rope_theta);
+    io::read_u32(meta, "qwen3_tts.talker.text_hidden_size", cfg.text_hidden_size);
+    io::read_u32(meta, "qwen3_tts.talker.text_vocab_size", cfg.text_vocab_size);
+    io::read_u32(meta, "qwen3_tts.talker.num_code_groups", cfg.num_code_groups);
 
-    read_gguf_u32(meta, "qwen3_tts.cp.hidden_size", cfg.cp_hidden_size);
-    read_gguf_u32(meta, "qwen3_tts.cp.intermediate_size", cfg.cp_intermediate_size);
-    read_gguf_u32(meta, "qwen3_tts.cp.num_hidden_layers", cfg.cp_num_layers);
-    read_gguf_u32(meta, "qwen3_tts.cp.num_attention_heads", cfg.cp_num_heads);
-    read_gguf_u32(meta, "qwen3_tts.cp.num_key_value_heads", cfg.cp_num_kv_heads);
-    read_gguf_u32(meta, "qwen3_tts.cp.head_dim", cfg.cp_head_dim);
-    read_gguf_u32(meta, "qwen3_tts.cp.vocab_size", cfg.cp_vocab_size);
-    read_gguf_u32(meta, "qwen3_tts.cp.max_position_embeddings", cfg.cp_max_pos);
-    read_gguf_f32(meta, "qwen3_tts.cp.rms_norm_eps", cfg.cp_rms_norm_eps);
-    read_gguf_f32(meta, "qwen3_tts.cp.rope_theta", cfg.cp_rope_theta);
+    io::read_u32(meta, "qwen3_tts.cp.hidden_size", cfg.cp_hidden_size);
+    io::read_u32(meta, "qwen3_tts.cp.intermediate_size", cfg.cp_intermediate_size);
+    io::read_u32(meta, "qwen3_tts.cp.num_hidden_layers", cfg.cp_num_layers);
+    io::read_u32(meta, "qwen3_tts.cp.num_attention_heads", cfg.cp_num_heads);
+    io::read_u32(meta, "qwen3_tts.cp.num_key_value_heads", cfg.cp_num_kv_heads);
+    io::read_u32(meta, "qwen3_tts.cp.head_dim", cfg.cp_head_dim);
+    io::read_u32(meta, "qwen3_tts.cp.vocab_size", cfg.cp_vocab_size);
+    io::read_u32(meta, "qwen3_tts.cp.max_position_embeddings", cfg.cp_max_pos);
+    io::read_f32(meta, "qwen3_tts.cp.rms_norm_eps", cfg.cp_rms_norm_eps);
+    io::read_f32(meta, "qwen3_tts.cp.rope_theta", cfg.cp_rope_theta);
 
     int tmp = 0;
-    if (read_gguf_u32(meta, "qwen3_tts.tts_pad_token_id", tmp)) cfg.tts_pad_token_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.tts_bos_token_id", tmp)) cfg.tts_bos_token_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.tts_eos_token_id", tmp)) cfg.tts_eos_token_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.codec_pad_id", tmp)) cfg.codec_pad_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.codec_bos_id", tmp)) cfg.codec_bos_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.codec_eos_token_id", tmp)) cfg.codec_eos_token_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.codec_think_id", tmp)) cfg.codec_think_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.codec_nothink_id", tmp)) cfg.codec_nothink_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.codec_think_bos_id", tmp)) cfg.codec_think_bos_id = tmp;
-    if (read_gguf_u32(meta, "qwen3_tts.codec_think_eos_id", tmp)) cfg.codec_think_eos_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.tts_pad_token_id", tmp)) cfg.tts_pad_token_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.tts_bos_token_id", tmp)) cfg.tts_bos_token_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.tts_eos_token_id", tmp)) cfg.tts_eos_token_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.codec_pad_id", tmp)) cfg.codec_pad_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.codec_bos_id", tmp)) cfg.codec_bos_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.codec_eos_token_id", tmp)) cfg.codec_eos_token_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.codec_think_id", tmp)) cfg.codec_think_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.codec_nothink_id", tmp)) cfg.codec_nothink_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.codec_think_bos_id", tmp)) cfg.codec_think_bos_id = tmp;
+    if (io::read_u32(meta, "qwen3_tts.codec_think_eos_id", tmp)) cfg.codec_think_eos_id = tmp;
 
-    std::vector<std::string> lang_names, spk_names, spk_dialects;
-    std::vector<int32_t> lang_ids, spk_ids;
-    read_gguf_str_array(meta, "qwen3_tts.language_names", lang_names);
-    read_gguf_i32_array(meta, "qwen3_tts.language_ids", lang_ids);
+    std::vector<std::string> lang_names;
+    std::vector<std::string> spk_names;
+    std::vector<std::string> spk_dialects;
+    std::vector<int32_t> lang_ids;
+    std::vector<int32_t> spk_ids;
+    io::read_str_array(meta, "qwen3_tts.language_names", lang_names);
+    io::read_i32_array(meta, "qwen3_tts.language_ids", lang_ids);
     for (size_t i = 0; i < std::min(lang_names.size(), lang_ids.size()); ++i) {
         cfg.language_ids[to_lower_ascii(lang_names[i])] = lang_ids[i];
     }
-    read_gguf_str_array(meta, "qwen3_tts.speaker_names", spk_names);
-    read_gguf_i32_array(meta, "qwen3_tts.speaker_ids", spk_ids);
-    read_gguf_str_array(meta, "qwen3_tts.speaker_dialects", spk_dialects);
+    io::read_str_array(meta, "qwen3_tts.speaker_names", spk_names);
+    io::read_i32_array(meta, "qwen3_tts.speaker_ids", spk_ids);
+    io::read_str_array(meta, "qwen3_tts.speaker_dialects", spk_dialects);
     for (size_t i = 0; i < std::min(spk_names.size(), spk_ids.size()); ++i) {
         const std::string key = to_lower_ascii(spk_names[i]);
         cfg.speaker_ids[key] = spk_ids[i];
@@ -654,19 +544,19 @@ bool Qwen3TTSTalkerModel::load(const std::string& path, ggml_backend_t target_ba
     const bool used_offload = host_text_emb_.load(*source, "talker.model.text_embedding.weight", &te_idx);
     if (used_offload && te_idx) {
         FilteredSource filtered(*source, *te_idx);
-        nn::io::LoadResult loaded = nn::io::load_into(*this, filtered, target_backend);
+        const io::LoadResult loaded = io::load_into(*this, filtered, target_backend);
         if (!loaded) {
             std::cerr << "[Qwen3TTS Talker] Load failed: " << loaded.error << "\n";
             return false;
         }
     } else {
-        nn::io::LoadResult loaded = nn::io::load_into(*this, *source, target_backend);
+        const io::LoadResult loaded = io::load_into(*this, *source, target_backend);
         if (!loaded) {
             std::cerr << "[Qwen3TTS Talker] Load failed: " << loaded.error << "\n";
             return false;
         }
     }
-    this->to(target_backend);
+    this->set_backend(target_backend);
     return true;
 }
 
@@ -681,7 +571,7 @@ bool Qwen3TTSTalkerModel::extract_speaker_embedding(
     const float* audio_24k,
     size_t sample_count,
     ggml_backend_t target_backend,
-    nn::Workspace* workspace,
+    runtime::Workspace* workspace,
     std::vector<float>& out_embedding
 ) {
     if (!speaker_encoder) {
@@ -690,7 +580,7 @@ bool Qwen3TTSTalkerModel::extract_speaker_embedding(
         return false;
     }
     return speaker_encoder->extract_embedding(
-        audio_24k, sample_count, target_backend ? target_backend : backend, workspace, out_embedding);
+        audio_24k, sample_count, target_backend ? target_backend : backend(), workspace, out_embedding);
 }
 
 std::vector<int32_t> Qwen3TTSTalkerModel::generate(
@@ -698,15 +588,15 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     const Qwen3TTSSamplingParams& sampling,
     ggml_backend_t target_backend,
     std::mt19937_64& rng,
-    nn::Workspace* workspace,
+    runtime::Workspace* workspace,
     const std::function<void(const int32_t*, int)>& on_frame
 ) {
-    ggml_backend_t b = target_backend ? target_backend : backend;
+    ggml_backend_t b = target_backend ? target_backend : backend();
     if (!b || prompt.target_text_body.empty()) return {};
 
     const int D = config.talker_hidden_size;
     const int G = config.num_code_groups;
-    const nn::ComputePolicy compute_policy = nn::ComputePolicy::for_backend(b);
+    const runtime::ComputePolicy compute_policy = runtime::ComputePolicy::for_backend(b);
 
     std::string dump_dir = sampling.dump_dir;
     if (dump_dir.empty()) {
@@ -718,7 +608,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     }
 
     // Resolve language_id and optional speaker preset id
-    std::string lang_lower = to_lower_ascii(prompt.language.empty() ? "auto" : prompt.language);
+    const std::string lang_lower = to_lower_ascii(prompt.language.empty() ? "auto" : prompt.language);
     int32_t language_id = -1;
     if (lang_lower != "auto") {
         const auto it = config.language_ids.find(lang_lower);
@@ -730,7 +620,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     }
 
     int32_t preset_spk_id = -1;
-    bool use_speaker_vec = !prompt.speaker_embedding.empty();
+    const bool use_speaker_vec = !prompt.speaker_embedding.empty();
     if (!use_speaker_vec && !prompt.speaker.empty()) {
         const std::string spk_lower = to_lower_ascii(prompt.speaker);
         const auto it = config.speaker_ids.find(spk_lower);
@@ -790,7 +680,7 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     if (!scratch_ || scratch_->backend != b || scratch_->talker_capacity < needed_cap ||
         scratch_->max_trailing < needed_trailing) {
         scratch_ = std::make_unique<DecodeScratch>();
-        if (!scratch_->init(*this, b, workspace, needed_cap, needed_trailing)) {
+        if (!scratch_->init(*this, b, needed_cap, needed_trailing)) {
             std::cerr << "[Qwen3TTS Talker] Failed to initialize decode scratch/KV cache.\n";
             scratch_.reset();
             return {};
@@ -800,260 +690,219 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
     // ------------------------------------------------------------------------
     // Stage 1: Build prompt embeddings + trailing table + prefill graph on GPU
     // ------------------------------------------------------------------------
-    nn::Context prefill_ctx(16 * 1024 * 1024, backend);
-    prefill_ctx.set_compute_policy(compute_policy);
-    ggml_context* pctx = prefill_ctx.native_handle();
+    tensor::Context prefill_ctx(b, compute_policy);
 
-    auto embed_text_proj = [&](const std::string& name, const std::vector<int32_t>& ids) -> ggml_tensor* {
-        ggml_tensor* e = nullptr;
+    auto embed_text_proj = [&](const std::string& name, const std::vector<int32_t>& ids) -> tensor::Tensor {
+        tensor::Tensor e;
         if (!host_text_emb_.empty()) {
             std::vector<float> emb_f32;
             if (lookup_text_embeddings_f32(ids, emb_f32)) {
                 e = prefill_ctx.constant<float>(
                     name + ".emb",
-                    {host_text_emb_.dim(), static_cast<int64_t>(ids.size())},
-                    nn::data::copy(emb_f32.data(), emb_f32.size()));
+                    {static_cast<int64_t>(ids.size()), host_text_emb_.dim()},
+                    std::span<const float>(emb_f32));
             }
         }
-        if (!e && talker->model.text_embedding.weight.is_bound()) {
-            ggml_tensor* t_ids = prefill_ctx.constant<int32_t>(
-                name + ".ids", {static_cast<int64_t>(ids.size())}, nn::data::copy(ids.data(), ids.size()));
-            e = ggml_get_rows(pctx, talker->model.text_embedding.weight.tensor(), t_ids);
+        if (!e.defined() && talker.model.text_embedding.weight.is_bound()) {
+            const tensor::Tensor t_ids = prefill_ctx.constant<int32_t>(
+                name + ".ids", {static_cast<int64_t>(ids.size())},
+                std::span<const int32_t>(ids));
+            ggml_tensor* rows = ggml_get_rows(
+                prefill_ctx.native_handle(),
+                talker.model.text_embedding.weight.tensor(),
+                t_ids.as_ggml_1d());
+            e = tensor::Tensor::from_ggml(
+                prefill_ctx, rows,
+                {static_cast<int64_t>(ids.size()), talker.model.text_embedding.weight.tensor()->ne[0]});
         }
-        return talker->text_projection.forward(prefill_ctx, e);
+        return talker.text_projection.forward(prefill_ctx, e);
     };
 
-    const int32_t special_ids[3] = {config.tts_bos_token_id, config.tts_eos_token_id, config.tts_pad_token_id};
-    ggml_tensor* special_embs = embed_text_proj(
-        "tts_special", std::vector<int32_t>(special_ids, special_ids + 3));
-    ggml_tensor* tts_bos_emb = ggml_view_2d(pctx, special_embs, D, 1, special_embs->nb[1], 0);
-    ggml_tensor* tts_eos_emb = ggml_view_2d(pctx, special_embs, D, 1, special_embs->nb[1], special_embs->nb[1]);
-    ggml_tensor* tts_pad_emb = ggml_view_2d(pctx, special_embs, D, 1, special_embs->nb[1], 2 * special_embs->nb[1]);
+    const std::vector<int32_t> special_ids = {
+        config.tts_bos_token_id, config.tts_eos_token_id, config.tts_pad_token_id};
+    const tensor::Tensor special_embs = embed_text_proj("tts_special", special_ids);
+    const tensor::Tensor tts_bos_emb = special_embs.slice(0, 0, 1).contiguous();
+    const tensor::Tensor tts_eos_emb = special_embs.slice(0, 1, 2).contiguous();
+    const tensor::Tensor tts_pad_emb = special_embs.slice(0, 2, 3).contiguous();
 
-    ggml_tensor* role_emb = embed_text_proj("role_prefix", prompt.role_prefix_ids);
+    const tensor::Tensor role_emb = embed_text_proj("role_prefix", prompt.role_prefix_ids);
 
     // Codec prefill: [think/nothink, think_bos, (lang), think_eos] + [speaker?] + [codec_pad, codec_bos]
-    ggml_tensor* c_pref_ids = prefill_ctx.constant<int32_t>(
+    const tensor::Tensor c_pref_ids = prefill_ctx.constant<int32_t>(
         "codec_prefill_0", {static_cast<int64_t>(codec_prefill_ids.size())},
-        nn::data::copy(codec_prefill_ids.data(), codec_prefill_ids.size()));
-    ggml_tensor* codec_in_emb = talker->model.codec_embedding.forward(prefill_ctx, c_pref_ids);
+        std::span<const int32_t>(codec_prefill_ids));
+    tensor::Tensor codec_in_emb = talker.model.codec_embedding.forward(prefill_ctx, c_pref_ids);
 
     if (use_speaker_vec) {
-        ggml_tensor* spk_t = prefill_ctx.constant<float>(
-            "speaker_emb", {D, 1}, nn::data::copy(prompt.speaker_embedding.data(), static_cast<size_t>(D)));
-        codec_in_emb = ggml_concat(pctx, codec_in_emb, spk_t, 1);
+        const tensor::Tensor spk_t = prefill_ctx.constant<float>(
+            "speaker_emb", {1, D}, std::span<const float>(prompt.speaker_embedding.data(), static_cast<size_t>(D)));
+        codec_in_emb = tensor::Tensor::cat({codec_in_emb, spk_t}, 0);
     } else if (preset_spk_id >= 0) {
-        ggml_tensor* spk_id_t = prefill_ctx.constant<int32_t>(
-            "speaker_id", {1}, nn::data::copy(&preset_spk_id, 1));
-        ggml_tensor* spk_t = talker->model.codec_embedding.forward(prefill_ctx, spk_id_t);
-        codec_in_emb = ggml_concat(pctx, codec_in_emb, spk_t, 1);
+        const tensor::Tensor spk_id_t = prefill_ctx.constant<int32_t>(
+            "speaker_id", {1}, std::span<const int32_t>(&preset_spk_id, 1));
+        const tensor::Tensor spk_t = talker.model.codec_embedding.forward(prefill_ctx, spk_id_t);
+        codec_in_emb = tensor::Tensor::cat({codec_in_emb, spk_t}, 0);
     }
 
     const int32_t pad_bos[2] = {config.codec_pad_id, config.codec_bos_id};
-    ggml_tensor* pad_bos_ids = prefill_ctx.constant<int32_t>("codec_pad_bos", {2}, nn::data::copy(pad_bos, 2));
-    ggml_tensor* pad_bos_emb = talker->model.codec_embedding.forward(prefill_ctx, pad_bos_ids);
-    codec_in_emb = ggml_concat(pctx, codec_in_emb, pad_bos_emb, 1); // [D, L_c]
+    const tensor::Tensor pad_bos_ids = prefill_ctx.constant<int32_t>(
+        "codec_pad_bos", {2}, std::span<const int32_t>(pad_bos, 2));
+    const tensor::Tensor pad_bos_emb = talker.model.codec_embedding.forward(prefill_ctx, pad_bos_ids);
+    codec_in_emb = tensor::Tensor::cat({codec_in_emb, pad_bos_emb}, 0); // [L_c, D]
 
-    // Combine (tts_pad*(L_c-2) + tts_bos) with codec_in_emb[:, :-1]
-    ggml_tensor* pad_shape = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, D, L_c - 2);
-    ggml_tensor* tts_pads = ggml_repeat(pctx, tts_pad_emb, pad_shape);
-    ggml_tensor* tts_prefill = ggml_concat(pctx, tts_pads, tts_bos_emb, 1);
-    ggml_tensor* codec_prefix_slice = ggml_cont(
-        pctx, ggml_view_2d(pctx, codec_in_emb, D, L_c - 1, codec_in_emb->nb[1], 0));
-    ggml_tensor* combined_prefix = ggml_add(pctx, tts_prefill, codec_prefix_slice);
+    // Combine (tts_pad*(L_c-2) + tts_bos) with codec_in_emb[:-1, :]
+    const tensor::Tensor tts_pads = repeat_rows(prefill_ctx, tts_pad_emb, L_c - 2);
+    const tensor::Tensor tts_prefill = tensor::Tensor::cat({tts_pads, tts_bos_emb}, 0);
+    const tensor::Tensor codec_prefix_slice = codec_in_emb.slice(0, 0, L_c - 1).contiguous();
+    const tensor::Tensor combined_prefix = tts_prefill + codec_prefix_slice;
 
-    ggml_tensor* prompt_embed = ggml_concat(pctx, role_emb, combined_prefix, 1);
+    tensor::Tensor prompt_embed = tensor::Tensor::cat({role_emb, combined_prefix}, 0);
     if (L_instruct > 0) {
-        ggml_tensor* inst_emb = embed_text_proj("instruct", prompt.instruct_ids);
-        prompt_embed = ggml_concat(pctx, inst_emb, prompt_embed, 1);
+        const tensor::Tensor inst_emb = embed_text_proj("instruct", prompt.instruct_ids);
+        prompt_embed = tensor::Tensor::cat({inst_emb, prompt_embed}, 0);
     }
 
-    ggml_tensor* trailing_table = nullptr;
-    ggml_tensor* codec_pad_emb = ggml_cont(
-        pctx, ggml_view_2d(pctx, codec_in_emb, D, 1, codec_in_emb->nb[1], static_cast<size_t>(L_c - 2) * codec_in_emb->nb[1]));
-    ggml_tensor* codec_bos_emb = ggml_cont(
-        pctx, ggml_view_2d(pctx, codec_in_emb, D, 1, codec_in_emb->nb[1], static_cast<size_t>(L_c - 1) * codec_in_emb->nb[1]));
+    tensor::Tensor trailing_table;
+    const tensor::Tensor codec_pad_emb = codec_in_emb.slice(0, L_c - 2, L_c - 1).contiguous();
+    const tensor::Tensor codec_bos_emb = codec_in_emb.slice(0, L_c - 1, L_c).contiguous();
 
     if (icl_mode) {
         std::vector<int32_t> combined_txt = prompt.ref_text_body;
         combined_txt.insert(combined_txt.end(), prompt.target_text_body.begin(), prompt.target_text_body.end());
-        ggml_tensor* txt_emb = embed_text_proj("icl_text", combined_txt);
-        ggml_tensor* text_part = ggml_concat(pctx, txt_emb, tts_eos_emb, 1); // [D, L_t]
+        const tensor::Tensor txt_emb = embed_text_proj("icl_text", combined_txt);
+        const tensor::Tensor text_part = tensor::Tensor::cat({txt_emb, tts_eos_emb}, 0); // [L_t, D]
         const int L_t = static_cast<int>(combined_txt.size()) + 1;
         const int T_ref = prompt.ref_code_frames;
         const int L_codec = T_ref + 1;
 
         std::vector<int32_t> col_ids(static_cast<size_t>(T_ref));
-        for (int t = 0; t < T_ref; ++t) col_ids[t] = prompt.ref_codes[t * G + 0];
-        ggml_tensor* c0_t = prefill_ctx.constant<int32_t>(
-            "icl_ref_c0", {T_ref}, nn::data::copy(col_ids.data(), T_ref));
-        ggml_tensor* ref_sum = talker->model.codec_embedding.forward(prefill_ctx, c0_t);
+        for (int t = 0; t < T_ref; ++t) col_ids[static_cast<size_t>(t)] = prompt.ref_codes[static_cast<size_t>(t) * G + 0];
+        const tensor::Tensor c0_t = prefill_ctx.constant<int32_t>(
+            "icl_ref_c0", {T_ref}, std::span<const int32_t>(col_ids));
+        tensor::Tensor ref_sum = talker.model.codec_embedding.forward(prefill_ctx, c0_t);
         for (int g = 1; g < G; ++g) {
-            for (int t = 0; t < T_ref; ++t) col_ids[t] = prompt.ref_codes[t * G + g];
-            ggml_tensor* cg_t = prefill_ctx.constant<int32_t>(
-                "icl_ref_c" + std::to_string(g), {T_ref}, nn::data::copy(col_ids.data(), T_ref));
-            ggml_tensor* g_emb = talker->code_predictor.model.codec_embedding[static_cast<size_t>(g - 1)]
+            for (int t = 0; t < T_ref; ++t) {
+                col_ids[static_cast<size_t>(t)] = prompt.ref_codes[static_cast<size_t>(t) * G + g];
+            }
+            const tensor::Tensor cg_t = prefill_ctx.constant<int32_t>(
+                "icl_ref_c" + std::to_string(g), {T_ref}, std::span<const int32_t>(col_ids));
+            const tensor::Tensor g_emb = talker.code_predictor.model
+                .codec_embedding[static_cast<size_t>(g - 1)]
                 .forward(prefill_ctx, cg_t);
-            ref_sum = ggml_add(pctx, ref_sum, g_emb);
+            ref_sum = ref_sum + g_emb;
         }
-        ggml_tensor* codec_part = ggml_concat(pctx, codec_bos_emb, ref_sum, 1); // [D, L_codec]
+        const tensor::Tensor codec_part = tensor::Tensor::cat({codec_bos_emb, ref_sum}, 0); // [L_codec, D]
 
         if (prompt.non_streaming_mode) {
-            ggml_tensor* cpad_rep = ggml_repeat(pctx, codec_pad_emb, ggml_new_tensor_2d(pctx, GGML_TYPE_F32, D, L_t));
-            ggml_tensor* txt_with_cpad = ggml_add(pctx, text_part, cpad_rep);
-            ggml_tensor* tpad_rep = ggml_repeat(pctx, tts_pad_emb, ggml_new_tensor_2d(pctx, GGML_TYPE_F32, D, L_codec));
-            ggml_tensor* codec_with_tpad = ggml_add(pctx, codec_part, tpad_rep);
-            ggml_tensor* icl_block = ggml_concat(pctx, txt_with_cpad, codec_with_tpad, 1);
-            prompt_embed = ggml_concat(pctx, prompt_embed, icl_block, 1);
-            trailing_table = ggml_cont(pctx, tts_pad_emb);
+            const tensor::Tensor cpad_rep = repeat_rows(prefill_ctx, codec_pad_emb, L_t);
+            const tensor::Tensor txt_with_cpad = text_part + cpad_rep;
+            const tensor::Tensor tpad_rep = repeat_rows(prefill_ctx, tts_pad_emb, L_codec);
+            const tensor::Tensor codec_with_tpad = codec_part + tpad_rep;
+            const tensor::Tensor icl_block = tensor::Tensor::cat({txt_with_cpad, codec_with_tpad}, 0);
+            prompt_embed = tensor::Tensor::cat({prompt_embed, icl_block}, 0);
+            trailing_table = tts_pad_emb;
         } else if (L_t > L_codec) {
-            ggml_tensor* text_head = ggml_cont(
-                pctx, ggml_view_2d(pctx, text_part, D, L_codec, text_part->nb[1], 0));
-            ggml_tensor* icl_block = ggml_add(pctx, text_head, codec_part);
-            prompt_embed = ggml_concat(pctx, prompt_embed, icl_block, 1);
-            ggml_tensor* text_tail = ggml_cont(
-                pctx, ggml_view_2d(
-                    pctx, text_part, D, L_t - L_codec, text_part->nb[1],
-                    static_cast<size_t>(L_codec) * text_part->nb[1]));
-            trailing_table = ggml_concat(pctx, text_tail, tts_pad_emb, 1);
+            const tensor::Tensor text_head = text_part.slice(0, 0, L_codec).contiguous();
+            const tensor::Tensor icl_block = text_head + codec_part;
+            prompt_embed = tensor::Tensor::cat({prompt_embed, icl_block}, 0);
+            const tensor::Tensor text_tail = text_part.slice(0, L_codec, L_t).contiguous();
+            trailing_table = tensor::Tensor::cat({text_tail, tts_pad_emb}, 0);
         } else {
-            ggml_tensor* text_padded = text_part;
+            tensor::Tensor text_padded = text_part;
             if (L_codec > L_t) {
-                ggml_tensor* rep_shape = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, D, L_codec - L_t);
-                ggml_tensor* rep_pad = ggml_repeat(pctx, tts_pad_emb, rep_shape);
-                text_padded = ggml_concat(pctx, text_part, rep_pad, 1);
+                const tensor::Tensor rep_pad = repeat_rows(prefill_ctx, tts_pad_emb, L_codec - L_t);
+                text_padded = tensor::Tensor::cat({text_part, rep_pad}, 0);
             }
-            ggml_tensor* icl_block = ggml_add(pctx, text_padded, codec_part);
-            prompt_embed = ggml_concat(pctx, prompt_embed, icl_block, 1);
-            trailing_table = ggml_cont(pctx, tts_pad_emb);
+            const tensor::Tensor icl_block = text_padded + codec_part;
+            prompt_embed = tensor::Tensor::cat({prompt_embed, icl_block}, 0);
+            trailing_table = tts_pad_emb;
         }
     } else {
-        ggml_tensor* tgt_emb = embed_text_proj("target_text", prompt.target_text_body);
+        const tensor::Tensor tgt_emb = embed_text_proj("target_text", prompt.target_text_body);
         if (prompt.non_streaming_mode) {
             const int L_t = static_cast<int>(prompt.target_text_body.size()) + 1;
-            ggml_tensor* text_with_eos = ggml_concat(pctx, tgt_emb, tts_eos_emb, 1);
-            ggml_tensor* cpad_rep = ggml_repeat(pctx, codec_pad_emb, ggml_new_tensor_2d(pctx, GGML_TYPE_F32, D, L_t));
-            ggml_tensor* txt_block = ggml_add(pctx, text_with_eos, cpad_rep);
-            ggml_tensor* bos_block = ggml_add(pctx, tts_pad_emb, codec_bos_emb);
-            prompt_embed = ggml_concat(pctx, prompt_embed, txt_block, 1);
-            prompt_embed = ggml_concat(pctx, prompt_embed, bos_block, 1);
-            trailing_table = ggml_cont(pctx, tts_pad_emb);
+            const tensor::Tensor text_with_eos = tensor::Tensor::cat({tgt_emb, tts_eos_emb}, 0);
+            const tensor::Tensor cpad_rep = repeat_rows(prefill_ctx, codec_pad_emb, L_t);
+            const tensor::Tensor txt_block = text_with_eos + cpad_rep;
+            const tensor::Tensor bos_block = tts_pad_emb + codec_bos_emb;
+            prompt_embed = tensor::Tensor::cat({prompt_embed, txt_block, bos_block}, 0);
+            trailing_table = tts_pad_emb;
         } else {
-            ggml_tensor* first_tok = ggml_cont(pctx, ggml_view_2d(pctx, tgt_emb, D, 1, tgt_emb->nb[1], 0));
-            ggml_tensor* first_combined = ggml_add(pctx, first_tok, codec_bos_emb);
-            prompt_embed = ggml_concat(pctx, prompt_embed, first_combined, 1);
+            const tensor::Tensor first_tok = tgt_emb.slice(0, 0, 1).contiguous();
+            const tensor::Tensor first_combined = first_tok + codec_bos_emb;
+            prompt_embed = tensor::Tensor::cat({prompt_embed, first_combined}, 0);
 
             if (prompt.target_text_body.size() > 1) {
-                const int rest = static_cast<int>(prompt.target_text_body.size()) - 1;
-                ggml_tensor* rest_toks = ggml_cont(
-                    pctx, ggml_view_2d(pctx, tgt_emb, D, rest, tgt_emb->nb[1], tgt_emb->nb[1]));
-                trailing_table = ggml_concat(pctx, rest_toks, tts_eos_emb, 1);
-                trailing_table = ggml_concat(pctx, trailing_table, tts_pad_emb, 1);
+                const int64_t total_toks = static_cast<int64_t>(prompt.target_text_body.size());
+                const tensor::Tensor rest_toks = tgt_emb.slice(0, 1, total_toks).contiguous();
+                trailing_table = tensor::Tensor::cat({rest_toks, tts_eos_emb, tts_pad_emb}, 0);
             } else {
-                trailing_table = ggml_concat(pctx, tts_eos_emb, tts_pad_emb, 1);
+                trailing_table = tensor::Tensor::cat({tts_eos_emb, tts_pad_emb}, 0);
             }
         }
     }
-
-    // Upload trailing_table into persistent scratch_->dev_trailing before decode loop
-    ggml_tensor* dev_trailing = scratch_->dev_trailing;
 
     // Talker prefill over prompt_embed
     std::vector<int32_t> prefill_pos(static_cast<size_t>(prefill_len));
     std::iota(prefill_pos.begin(), prefill_pos.end(), 0);
-    ggml_tensor* pos_t = prefill_ctx.constant<int32_t>(
-        "prefill.pos", {prefill_len}, nn::data::copy(prefill_pos.data(), prefill_len));
-    const auto causal_mask = nn::functional::causal_mask(prefill_len, config.talker_num_heads, -1);
-    ggml_tensor* mask_t = prefill_ctx.constant<float>(
-        "prefill.mask", {prefill_len, prefill_len, config.talker_num_heads},
-        nn::data::copy(causal_mask.data(), causal_mask.size()));
+    const tensor::Tensor pos_t = prefill_ctx.constant<int32_t>(
+        "prefill.pos", {prefill_len}, std::span<const int32_t>(prefill_pos));
+    const std::vector<float> causal_mask = nn::functional::causal_mask(
+        prefill_len, config.talker_num_heads, -1);
+    const tensor::Tensor mask_t = prefill_ctx.constant<float>(
+        "prefill.mask", {config.talker_num_heads, prefill_len, prefill_len},
+        std::span<const float>(causal_mask));
 
-    ggml_tensor* h = prompt_embed;
+    tensor::Tensor h = prompt_embed;
     for (int l = 0; l < config.talker_num_layers; ++l) {
-        h = talker->model.layers[static_cast<size_t>(l)].forward_prefill(
-            prefill_ctx, h, *scratch_->talker_kv, l, pos_t, mask_t, b);
+        h = talker.model.layers[static_cast<size_t>(l)].forward_prefill(
+            prefill_ctx, h, *scratch_->talker_kv, l, pos_t, mask_t);
     }
-    h = talker->model.norm.forward(prefill_ctx, h);
-    ggml_tensor* prefill_last_hidden = ggml_cont(
-        pctx, ggml_view_2d(pctx, h, D, 1, h->nb[1], static_cast<size_t>(prefill_len - 1) * h->nb[1]));
-    ggml_tensor* prefill_logits = talker->codec_head.forward(prefill_ctx, prefill_last_hidden);
-    ggml_tensor* prefill_out_pack = ggml_concat(pctx, prefill_logits, prefill_last_hidden, 0);
+    h = talker.model.norm.forward(prefill_ctx, h);
+    const tensor::Tensor prefill_last_hidden = h.slice(0, prefill_len - 1, prefill_len).contiguous();
+    const tensor::Tensor prefill_logits = talker.codec_head.forward(prefill_ctx, prefill_last_hidden);
+    const tensor::Tensor prefill_out_pack = tensor::Tensor::cat({prefill_logits, prefill_last_hidden}, 1);
 
-    ggml_cgraph* prefill_graph = prefill_ctx.build({prompt_embed, trailing_table, prefill_out_pack});
+    runtime::Executor prefill_exec(b, workspace, compute_policy);
+    runtime::Graph prefill_graph = prefill_exec.build(
+        prefill_ctx, {prompt_embed, trailing_table, prefill_out_pack});
+    prefill_graph.run();
 
-    {
-        nn::Executor prefill_exec(b, workspace, compute_policy);
-        prefill_exec.prepare(prefill_ctx, prefill_graph);
-        prefill_ctx.materialize();
-        prefill_exec.compute(prefill_ctx, prefill_graph);
-        prefill_exec.synchronize();
-    }
-
-    // Copy computed trailing_table & optional debug prompt_embeds to host/device
-    std::vector<float> tmp_trail(static_cast<size_t>(D) * (trailing_len + 1));
-    ggml_backend_tensor_get(trailing_table, tmp_trail.data(), 0, tmp_trail.size() * sizeof(float));
-    ggml_backend_tensor_set(dev_trailing, tmp_trail.data(), 0, tmp_trail.size() * sizeof(float));
+    // Copy computed trailing_table to persistent scratch_->dev_trailing
+    const std::vector<float> tmp_trail = prefill_graph.read_output<float>(trailing_table);
+    ggml_backend_tensor_set(
+        scratch_->dev_trailing, tmp_trail.data(), 0, tmp_trail.size() * sizeof(float));
 
     if (!dump_dir.empty()) {
-        std::vector<float> p_host(static_cast<size_t>(D) * prefill_len);
-        ggml_backend_tensor_get(prompt_embed, p_host.data(), 0, p_host.size() * sizeof(float));
+        const std::vector<float> p_host = prefill_graph.read_output<float>(prompt_embed);
         dump_float_bin(dump_dir, "prompt_embeds.bin", p_host.data(), p_host.size());
     }
 
-    const size_t talker_out_floats = static_cast<size_t>(config.talker_vocab_size + D);
-    float* talker_out_ptr = scratch_->talker_out_host
-        ? scratch_->talker_out_host
-        : scratch_->fallback_talker_out.data();
-
-    auto read_talker_out = [&](ggml_tensor* t_pack) {
-        if (scratch_->is_cpu) {
-            ggml_backend_tensor_get(t_pack, talker_out_ptr, 0, talker_out_floats * sizeof(float));
-        } else {
-            ggml_backend_tensor_get_async(b, t_pack, talker_out_ptr, 0, talker_out_floats * sizeof(float));
-            ggml_backend_synchronize(b);
-        }
-    };
-    read_talker_out(prefill_out_pack);
-
+    std::vector<float> talker_out_buf = prefill_graph.read_output<float>(prefill_out_pack);
     if (!dump_dir.empty()) {
-        dump_float_bin(dump_dir, "prefill_logits.bin", talker_out_ptr, static_cast<size_t>(config.talker_vocab_size));
+        dump_float_bin(
+            dump_dir, "prefill_logits.bin",
+            talker_out_buf.data(), static_cast<size_t>(config.talker_vocab_size));
     }
 
     // ------------------------------------------------------------------------
     // Stage 2: Reuse persistent single-token Talker decode graph (CUDA Graph!)
     // ------------------------------------------------------------------------
-    ggml_tensor* t_ctrl = scratch_->talker_ctrl;
-    ggml_cgraph* decode_graph = scratch_->talker_decode.graph;
-    ggml_tensor* decode_out_pack = scratch_->talker_decode.out_pack;
-
-    // Helper: run 15-step CodePredictor for one frame given (c0, past_hidden)
     std::vector<int32_t> c0_history;
     std::vector<int32_t> generated_frames;
     std::vector<float> step_logits(static_cast<size_t>(config.talker_vocab_size));
     std::vector<float> cp_logits(static_cast<size_t>(config.cp_vocab_size));
     std::vector<float> dump_step0_cp;
 
-    int32_t* t_ctrl_host = scratch_->talker_ctrl_host;
-    int32_t fallback_t_ctrl[20] = {};
-    if (!t_ctrl_host) t_ctrl_host = fallback_t_ctrl;
-
-    int32_t* c_ctrl_host = scratch_->cp_ctrl_host;
-    int32_t fallback_c_ctrl[4] = {};
-    if (!c_ctrl_host) c_ctrl_host = fallback_c_ctrl;
-
-    float* cp_hid_host = scratch_->cp_past_hidden_host;
-    float* cp_log_host = scratch_->cp_logits_host
-        ? scratch_->cp_logits_host
-        : scratch_->fallback_cp_logits.data();
-
-    ggml_ops_ext::ops_backend_lane_guard lane_guard(b);
+    int32_t t_ctrl_host[20] = {};
+    int32_t c_ctrl_host[4] = {};
 
     for (int step = 0; step < sampling.max_new_tokens; ++step) {
         std::memcpy(
             step_logits.data(),
-            talker_out_ptr,
+            talker_out_buf.data(),
             static_cast<size_t>(config.talker_vocab_size) * sizeof(float));
-        const float* past_hidden_ptr = talker_out_ptr + config.talker_vocab_size;
+        const float* past_hidden_ptr = talker_out_buf.data() + config.talker_vocab_size;
 
         // Suppress invalid upper codec tokens [vocab-1024 .. vocab-1] except codec_eos_token_id
         const int sup_start = config.talker_vocab_size - 1024;
@@ -1076,18 +925,6 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
         }
         c0_history.push_back(c0);
 
-        // Run CodePredictor for codebooks 1..15
-        if (cp_hid_host) {
-            std::memcpy(cp_hid_host, past_hidden_ptr, static_cast<size_t>(D) * sizeof(float));
-            if (scratch_->is_cpu) {
-                ggml_backend_tensor_set(scratch_->cp_past_hidden, cp_hid_host, 0, static_cast<size_t>(D) * sizeof(float));
-            } else {
-                ggml_backend_tensor_set_async(b, scratch_->cp_past_hidden, cp_hid_host, 0, static_cast<size_t>(D) * sizeof(float));
-            }
-        } else {
-            ggml_backend_tensor_set(scratch_->cp_past_hidden, past_hidden_ptr, 0, static_cast<size_t>(D) * sizeof(float));
-        }
-
         int32_t frame[16] = {};
         frame[0] = c0;
 
@@ -1095,19 +932,11 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
         c_ctrl_host[0] = c0;
         c_ctrl_host[1] = 0;
         c_ctrl_host[2] = 2;
-        if (scratch_->is_cpu) {
-            ggml_backend_tensor_set(scratch_->cp_ctrl, c_ctrl_host, 0, 4 * sizeof(int32_t));
-            ggml_backend_graph_compute(b, scratch_->cp_graphs[0].graph);
-            ggml_backend_tensor_get(
-                scratch_->cp_graphs[0].logits, cp_log_host, 0, static_cast<size_t>(config.cp_vocab_size) * sizeof(float));
-        } else {
-            ggml_backend_tensor_set_async(b, scratch_->cp_ctrl, c_ctrl_host, 0, 4 * sizeof(int32_t));
-            ggml_backend_graph_compute_async(b, scratch_->cp_graphs[0].graph);
-            ggml_backend_tensor_get_async(
-                b, scratch_->cp_graphs[0].logits, cp_log_host, 0, static_cast<size_t>(config.cp_vocab_size) * sizeof(float));
-            ggml_backend_synchronize(b);
-        }
-        std::memcpy(cp_logits.data(), cp_log_host, static_cast<size_t>(config.cp_vocab_size) * sizeof(float));
+        DecodeScratch::CPGraph& cp0 = scratch_->cp_graphs[0];
+        cp0.graph.set_input(cp0.past_hidden, past_hidden_ptr, static_cast<size_t>(D));
+        cp0.graph.set_input(cp0.ctrl, c_ctrl_host, 4);
+        cp0.graph.run();
+        cp0.graph.read_output(cp0.logits, cp_logits.data(), static_cast<size_t>(config.cp_vocab_size));
         if (!dump_dir.empty() && step == 0) {
             dump_step0_cp.insert(dump_step0_cp.end(), cp_logits.begin(), cp_logits.end());
         }
@@ -1121,20 +950,10 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
             c_ctrl_host[0] = frame[g];
             c_ctrl_host[1] = g + 1;
             c_ctrl_host[2] = g + 2;
-            auto& cg = scratch_->cp_graphs[static_cast<size_t>(g)];
-            if (scratch_->is_cpu) {
-                ggml_backend_tensor_set(scratch_->cp_ctrl, c_ctrl_host, 0, 4 * sizeof(int32_t));
-                ggml_backend_graph_compute(b, cg.graph);
-                ggml_backend_tensor_get(
-                    cg.logits, cp_log_host, 0, static_cast<size_t>(config.cp_vocab_size) * sizeof(float));
-            } else {
-                ggml_backend_tensor_set_async(b, scratch_->cp_ctrl, c_ctrl_host, 0, 4 * sizeof(int32_t));
-                ggml_backend_graph_compute_async(b, cg.graph);
-                ggml_backend_tensor_get_async(
-                    b, cg.logits, cp_log_host, 0, static_cast<size_t>(config.cp_vocab_size) * sizeof(float));
-                ggml_backend_synchronize(b);
-            }
-            std::memcpy(cp_logits.data(), cp_log_host, static_cast<size_t>(config.cp_vocab_size) * sizeof(float));
+            DecodeScratch::CPGraph& cg = scratch_->cp_graphs[static_cast<size_t>(g)];
+            cg.graph.set_input(cg.ctrl, c_ctrl_host, 4);
+            cg.graph.run();
+            cg.graph.read_output(cg.logits, cp_logits.data(), static_cast<size_t>(config.cp_vocab_size));
             if (!dump_dir.empty() && step == 0) {
                 dump_step0_cp.insert(dump_step0_cp.end(), cp_logits.begin(), cp_logits.end());
             }
@@ -1157,20 +976,10 @@ std::vector<int32_t> Qwen3TTSTalkerModel::generate(
         t_ctrl_host[18] = std::min(step, trailing_len);
         t_ctrl_host[19] = 0;
 
-        if (scratch_->is_cpu) {
-            ggml_backend_tensor_set(t_ctrl, t_ctrl_host, 0, 20 * sizeof(int32_t));
-            if (ggml_backend_graph_compute(b, decode_graph) != GGML_STATUS_SUCCESS) {
-                std::cerr << "[Qwen3TTS Talker] Decode graph failed.\n";
-                break;
-            }
-        } else {
-            ggml_backend_tensor_set_async(b, t_ctrl, t_ctrl_host, 0, 20 * sizeof(int32_t));
-            if (ggml_backend_graph_compute_async(b, decode_graph) != GGML_STATUS_SUCCESS) {
-                std::cerr << "[Qwen3TTS Talker] Async decode graph failed.\n";
-                break;
-            }
-        }
-        read_talker_out(decode_out_pack);
+        scratch_->talker_decode.graph.set_input(scratch_->talker_decode.ctrl, t_ctrl_host, 20);
+        scratch_->talker_decode.graph.run();
+        scratch_->talker_decode.graph.read_output(
+            scratch_->talker_decode.out_pack, talker_out_buf.data(), talker_out_buf.size());
     }
 
     if (!dump_dir.empty()) {

@@ -5,10 +5,13 @@
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
 #include "gguf.h"
-#include "nn/core/executor.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -128,18 +131,22 @@ public:
                 request.image->channels, config_.shortest_edge, mean, stddev,
                 input_width, input_height, pixels)) return false;
         try {
-            nn::Context context(64 * 1024 * 1024, true);
-            ggml_tensor* input = context.input<float>(
-                "segmentation.input", {input_width, input_height, 3, 1}, nn::data::borrow(pixels));
-            ggml_tensor* logits = network_->forward(context, input, backend_);
-            if (!logits || logits->ne[0] != input_width || logits->ne[1] != input_height ||
-                logits->ne[2] != config_.class_count) return false;
-            ggml_cgraph* graph = context.build(logits, 65536);
-            nn::Executor executor(backend_);
-            executor.prepare(context, graph);
-            executor.compute(context, graph);
-            std::vector<float> values(static_cast<size_t>(input_width) * input_height * config_.class_count);
-            context.read(logits, values.data(), values.size());
+            tensor::Context context(backend_);
+            tensor::Tensor input = context.input<float>(
+                "segmentation.input",
+                {1, 3, static_cast<int64_t>(input_height), static_cast<int64_t>(input_width)});
+            tensor::Tensor logits = network_->forward(context, input);
+            if (!logits.defined() || logits.ndim() != 4 ||
+                logits.size(1) != static_cast<int64_t>(config_.class_count) ||
+                logits.size(2) != static_cast<int64_t>(input_height) ||
+                logits.size(3) != static_cast<int64_t>(input_width)) {
+                return false;
+            }
+            runtime::Executor executor(backend_);
+            runtime::Graph graph = executor.build(context, logits);
+            graph.set_input(input, pixels);
+            graph.run();
+            std::vector<float> values = graph.read_output<float>(logits);
             const uint32_t output_width = request.image->width;
             const uint32_t output_height = request.image->height;
             result.width = output_width;
@@ -202,7 +209,7 @@ public:
         ggml_backend_t backend = runtime::create_backend(runtime.device, runtime.n_threads);
         if (!backend) return nullptr;
         try {
-            nn::io::GGUFSource source(path);
+            io::GGUFSource source(path);
             ModelConfig config;
             if (!read_config(source.metadata_context(), config)) {
                 std::cerr << "[LR-ASPP] invalid metadata\n";
@@ -211,7 +218,7 @@ public:
             }
             auto network = std::make_unique<visual_perception::segmentation::lraspp::Model>(
                 static_cast<int>(config.class_count));
-            nn::io::LoadResult loaded = nn::io::load_into(*network, source, backend);
+            io::LoadResult loaded = io::load_into(*network, source, backend);
             if (!loaded) {
                 std::cerr << "[LR-ASPP] " << loaded.error << '\n';
                 ggml_backend_free(backend);

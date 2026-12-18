@@ -1,6 +1,7 @@
 #include "categories/visual_generation/visual_generation.h"
 
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -13,7 +14,7 @@ void print_progress(int32_t step, int32_t steps, float seconds, void*) {
 
 bool write_ppm(const char* path, const visual_image& image) {
     if (!path || !image.data || image.channels < 3) return false;
-    const std::filesystem::path output = std::filesystem::u8path(path);
+    const std::filesystem::path output = io::utf8_to_path(path);
     if (output.has_parent_path()) std::filesystem::create_directories(output.parent_path());
     std::ofstream file(output, std::ios::binary);
     if (!file) return false;

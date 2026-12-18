@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include "io/fs.h"
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,7 +80,7 @@ inline void chooseChatImage() {
     if (path.empty()) return;
     domains::vision::Image image;
     std::string error;
-    if (!domains::vision::load_image(std::filesystem::u8path(path), image, error)) {
+    if (!domains::vision::load_image(io::utf8_to_path(path), image, error)) {
         return finishTaskError(error.empty() ? tr("无法读取图片", "Unable to read image") : error);
     }
     state.chat_attachment_path = path;
@@ -116,7 +117,7 @@ inline void chooseTtsReference() {
     uint32_t sample_rate = 0;
     std::string error;
     if (!domains::audio::load_wav_mono(
-            std::filesystem::u8path(path), audio, sample_rate, error)) {
+            io::utf8_to_path(path), audio, sample_rate, error)) {
         return finishTaskError(error.empty() ? tr("无法读取参考 WAV", "Unable to read reference WAV") : error);
     }
     state.tts_voice_path = path;
@@ -135,7 +136,7 @@ inline void chooseAsrAudio() {
     uint32_t sample_rate = 0;
     std::string error;
     if (!domains::audio::load_wav_mono(
-            std::filesystem::u8path(path), audio, sample_rate, error)) {
+            io::utf8_to_path(path), audio, sample_rate, error)) {
         return finishTaskError(error.empty() ? tr("无法读取 WAV", "Unable to read WAV") : error);
     }
     state.asr_audio_path = path;

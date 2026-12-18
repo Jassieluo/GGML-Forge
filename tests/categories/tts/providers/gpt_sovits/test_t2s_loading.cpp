@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
         if (argc == 1) {
             TemporaryFile file = write_t2s_fixture();
             gpt_sovits::T2SModel model;
-            require(model.load(file.path.string(), backend), "T2S failed to load through nn::io");
+            require(model.load(file.path.string(), backend), "T2S failed to load through io::load_into");
             require(model.state_dict() != nullptr, "T2S did not retain StateDict ownership");
             require(model.n_layers == 1 && model.n_heads == 2 && model.head_dim == 2, "T2S topology mismatch");
             require(model.decoder.layers.size() == 1, "T2S decoder was not rebuilt from metadata");
@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
         } else {
             for (int index = 1; index < argc; ++index) {
                 gpt_sovits::T2SModel model;
-                require(model.load(argv[index], backend), "real T2S artifact failed to load through nn::io");
+                require(model.load(argv[index], backend), "real T2S artifact failed to load through io::load_into");
                 require(model.state_dict() != nullptr, "real T2S artifact did not retain StateDict ownership");
                 require(model.n_layers > 0 && model.n_heads > 0 && model.head_dim > 0,
                         "real T2S artifact has invalid topology");

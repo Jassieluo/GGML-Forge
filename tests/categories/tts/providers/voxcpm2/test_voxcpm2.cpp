@@ -2,7 +2,10 @@
 #include "providers/voxcpm2/models/audio_vae_v2.h"
 #include "providers/voxcpm2/models/voxcpm2_lm.h"
 #include "categories/tts/tts.h"
+#include "io/fs.h"
+#include "io/model_schema.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 #include "domains/audio/io/audio_io.h"
 
 #include "harness/io_utils.h"
@@ -35,7 +38,7 @@ int run_parity(const std::vector<std::string>& args) {
         voxcpm2::SpmBpeTokenizer tok;
         std::string err;
         if (!tok.load_from_path(args[3], err)) { std::cerr << err << "\n"; return 1; }
-        std::ifstream in(std::filesystem::u8path(args[4]), std::ios::binary);
+        std::ifstream in(io::utf8_to_path(args[4]), std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         const auto ids = tok.encode(text);
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -56,8 +59,8 @@ int run_parity(const std::vector<std::string>& args) {
         std::vector<float> wav;
         uint32_t sr = 0;
         std::string err;
-        if (!domains::audio::load_wav_mono(std::filesystem::u8path(args[4]), wav, sr, err)) return 1;
-        nn::Workspace ws(b);
+        if (!domains::audio::load_wav_mono(io::utf8_to_path(args[4]), wav, sr, err)) return 1;
+        runtime::Workspace ws(b);
         int frames = 0;
         const auto lat = vae.encode(wav.data(), wav.size(), frames, 2560, b, &ws);
         std::cout << "frames=" << frames << "\n";
@@ -73,11 +76,11 @@ int run_parity(const std::vector<std::string>& args) {
         if (!vae.load(args[3], b)) return 1;
         const auto lat = read_bin_file<float>(args[4]);
         const int n_frames = std::stoi(args[5]);
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         const auto wav = vae.decode(lat.data(), n_frames, 48000, b, &ws);
         std::string err;
         return domains::audio::save_wav_pcm16_mono(
-            std::filesystem::u8path(args[6]), wav.data(), wav.size(), 48000, err) ? 0 : 1;
+            io::utf8_to_path(args[6]), wav.data(), wav.size(), 48000, err) ? 0 : 1;
     }
 
     return 2;
@@ -125,8 +128,8 @@ void test_real_tokenizer_if_present() {
         "D:/Projects/Research/Speech/_ms_inspect/OpenBMB/VoxCPM2/tokenizer.json",
     };
     std::string found;
-    for (const auto& c : candidates) {
-        if (std::filesystem::is_regular_file(std::filesystem::u8path(c))) {
+    for (const std::string& c : candidates) {
+        if (std::filesystem::is_regular_file(io::utf8_to_path(c))) {
             found = c;
             break;
         }
@@ -161,13 +164,13 @@ void test_math_and_schemas() {
     check(std::abs(t_span.front() - 1.0f) < 1e-5f && std::abs(t_span.back()) < 1e-5f, "t_span endpoints 1 -> 0");
 
     voxcpm2::VoxCPM2LMModel lm;
-    const auto lm_schema = lm.schema();
+    const io::ModelSchema lm_schema = io::ModelSchema::from(lm);
     check(lm_schema.find("base_lm.embed_tokens.weight") != nullptr, "LM schema has base_lm.embed_tokens.weight");
     check(lm_schema.find("feat_decoder.delta_time_mlp.linear_2.weight") != nullptr, "LM schema has delta_time_mlp");
     check(lm_schema.find("stop_head.weight") != nullptr, "LM schema has stop_head");
 
     voxcpm2::AudioVAEV2 vae;
-    const auto vae_schema = vae.schema();
+    const io::ModelSchema vae_schema = io::ModelSchema::from(vae);
     check(vae_schema.find("encoder.conv_in.conv.weight") != nullptr, "VAE schema has encoder.conv_in");
     check(vae_schema.find("decoder.sr_cond.0.scale_embed.weight") != nullptr, "VAE schema has sr_cond.0");
     check(vae_schema.find("decoder.conv_out.conv.weight") != nullptr, "VAE schema has decoder.conv_out");

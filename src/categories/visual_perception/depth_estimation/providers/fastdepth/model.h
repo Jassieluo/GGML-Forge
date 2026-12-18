@@ -1,39 +1,51 @@
-#pragma once
+﻿#pragma once
 
 #include "nn/nn.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
+
+#include <vector>
 
 namespace visual_perception::depth::fastdepth {
 
 enum class Activation { none, relu, relu6 };
 
-class ConvAct final : public nn::Module<ConvAct> {
+class ConvAct final : public nn::Module {
 public:
     ConvAct(int kernel, int stride, int padding, int groups, Activation activation);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(conv)
+
 private:
     Activation activation_;
-    nn::Conv2d& conv_;
+    nn::Conv2d conv;
 };
 
-class Separable final : public nn::Module<Separable> {
+class Separable final : public nn::Module {
 public:
-    Separable(int channels, int kernel, int stride, int padding,
-              Activation activation);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t backend);
+    Separable(int channels, int kernel, int stride, int padding, Activation activation);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(depthwise, pointwise)
+
 private:
-    ConvAct& depthwise_;
-    ConvAct& pointwise_;
+    ConvAct depthwise;
+    ConvAct pointwise;
 };
 
-class Model final : public nn::Module<Model> {
+class Model final : public nn::Module {
 public:
     Model();
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(stem, encoder, decoder, output)
+
 private:
-    ConvAct& stem_;
-    nn::ModuleList<Separable>& encoder_;
-    nn::ModuleList<Separable>& decoder_;
-    ConvAct& output_;
+    ConvAct stem;
+    std::vector<Separable> encoder;
+    std::vector<Separable> decoder;
+    ConvAct output;
 };
 
 } // namespace visual_perception::depth::fastdepth

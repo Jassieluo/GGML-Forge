@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include "io/fs.h"
 #include <string>
 #include <vector>
 
@@ -93,7 +94,7 @@ void configureSyclCache() {
     if (ec) return;  // Leave oneAPI defaults intact if the app directory is read-only.
 
     if (!std::getenv("SYCL_CACHE_DIR")) {
-        setProcessEnvironment("SYCL_CACHE_DIR", directory.u8string());
+        setProcessEnvironment("SYCL_CACHE_DIR", io::path_to_utf8(directory));
     }
     // Own this policy instead of inheriting a machine-wide SYCL setting. The
     // tested Windows runtime crashes during first submission with persistent
@@ -134,7 +135,7 @@ static void maybeRunAutotest() {
             std::error_code ec;
             for (const auto& file : std::filesystem::directory_iterator(output_dir, ec)) {
                 if (file.is_regular_file(ec) && file.path().extension() == ".bmp") {
-                    state.vision_input_path = file.path().u8string();
+                    state.vision_input_path = io::path_to_utf8(file.path());
                     break;
                 }
             }
@@ -152,7 +153,7 @@ static void maybeRunAutotest() {
             domains::vision::Image image;
             std::string error;
             if (domains::vision::load_image(
-                    std::filesystem::u8path(message.image_path), image, error)) {
+                    io::utf8_to_path(message.image_path), image, error)) {
                 message.image_width = static_cast<int>(image.width);
                 message.image_height = static_cast<int>(image.height);
             }
@@ -207,8 +208,8 @@ const DslAppConfig& dslAppConfig() {
         const char* windows_dir = std::getenv("WINDIR");
         if (!windows_dir) windows_dir = std::getenv("SystemRoot");
         if (windows_dir) {
-            const auto yahei = std::filesystem::u8path(windows_dir) / "Fonts" / "msyh.ttc";
-            if (std::filesystem::exists(yahei)) value.textFont(yahei.u8string());
+            const std::filesystem::path yahei = io::utf8_to_path(windows_dir) / "Fonts" / "msyh.ttc";
+            if (std::filesystem::exists(yahei)) value.textFont(io::path_to_utf8(yahei));
         }
 #endif
         return value;

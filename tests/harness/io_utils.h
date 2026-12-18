@@ -1,5 +1,7 @@
 #pragma once
 
+#include "io/fs.h"
+
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -53,14 +55,14 @@ inline std::vector<std::string> utf8_args(int argc, char** argv) {
 inline std::filesystem::path write_text_file(
     const std::filesystem::path& dir, const std::string& name, const std::string& body
 ) {
-    const auto path = dir / std::filesystem::u8path(name);
+    const std::filesystem::path path = dir / io::utf8_to_path(name);
     std::ofstream out(path, std::ios::binary);
     out.write(body.data(), static_cast<std::streamsize>(body.size()));
     return path;
 }
 
 inline std::string read_text_file(const std::string& path) {
-    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+    std::ifstream in(io::utf8_to_path(path), std::ios::binary);
     if (!in) return {};
     return std::string(
         (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -68,7 +70,7 @@ inline std::string read_text_file(const std::string& path) {
 
 template <typename T>
 inline std::vector<T> read_bin_file(const std::string& path) {
-    std::ifstream in(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+    std::ifstream in(io::utf8_to_path(path), std::ios::binary | std::ios::ate);
     if (!in) return {};
     const size_t bytes = static_cast<size_t>(in.tellg());
     in.seekg(0);
@@ -81,7 +83,7 @@ inline std::vector<T> read_bin_file(const std::string& path) {
 
 template <typename T>
 inline bool write_bin_file(const std::string& path, const std::vector<T>& data) {
-    std::ofstream out(std::filesystem::u8path(path), std::ios::binary);
+    std::ofstream out(io::utf8_to_path(path), std::ios::binary);
     if (!out) return false;
     if (!data.empty()) {
         out.write(

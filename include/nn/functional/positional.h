@@ -1,14 +1,14 @@
 #pragma once
 
-#include "ggml.h"
-#include "nn/core/context.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <cstdint>
 
 namespace nn::functional {
 
-ggml_tensor* sinusoidal_position_embedding(
-    Context& context,
+tensor::Tensor sinusoidal_position_embedding(
+    tensor::Context& context,
     int64_t sequence_length,
     int64_t dimension,
     float theta = 10000.0f);

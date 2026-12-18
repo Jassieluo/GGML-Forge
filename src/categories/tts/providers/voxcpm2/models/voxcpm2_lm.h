@@ -1,6 +1,7 @@
-#pragma once
+﻿#pragma once
 
 #include "providers/voxcpm2/models/common.h"
+#include "runtime/workspace.h"
 
 #include <cstdint>
 #include <functional>
@@ -58,75 +59,80 @@ struct VoxCPM2LMConfig {
     float cfm_inference_cfg_rate = 2.0f;
 };
 
-struct VoxCPMLocEnc : public nn::Module<VoxCPMLocEnc> {
-    nn::Parameter& special_token = parameter("special_token", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::norm_affine));
-    nn::Linear& in_proj = submodule<nn::Linear>("in_proj");
-    MiniCPMBackbone& encoder = submodule<MiniCPMBackbone>("encoder");
+struct VoxCPMLocEnc : public nn::Module {
+    nn::Parameter special_token = nn::Parameter::required(
+        std::nullopt, nn::Parameter::Usage::norm_affine);
+    nn::Linear in_proj;
+    MiniCPMBackbone encoder;
 
     int hidden_dim = 1024;
 
+    NN_MODULE(special_token, in_proj, encoder)
+
     void configure(const VoxCPM2LMConfig& cfg);
 
-    // Input: [feat_dim, patch_size, T]. Returns [hidden_dim, T] (CLS output at index 0).
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* audio_feats,
-        ggml_tensor* pos_enc,
-        ggml_tensor* freq_factors,
-        ggml_backend_t selected_backend = nullptr);
+    // Input: [T, patch_size, feat_dim]. Returns [T, hidden_dim] (CLS output at index 0).
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& audio_feats,
+        const tensor::Tensor& pos_enc,
+        const tensor::Tensor& freq_factors);
 };
 
-struct TimestepEmbedding : public nn::Module<TimestepEmbedding> {
-    nn::Linear& linear_1 = submodule<nn::Linear>("linear_1");
-    nn::Linear& linear_2 = submodule<nn::Linear>("linear_2");
+struct TimestepEmbedding : public nn::Module {
+    nn::Linear linear_1;
+    nn::Linear linear_2;
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* sample) {
-        ggml_tensor* h = ggml_silu(context.native_handle(), linear_1.forward(context, sample));
+    NN_MODULE(linear_1, linear_2)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& sample) {
+        const tensor::Tensor h = linear_1.forward(context, sample).silu();
         return linear_2.forward(context, h);
     }
 };
 
-struct VoxCPMLocDiTV2 : public nn::Module<VoxCPMLocDiTV2> {
-    nn::Linear& in_proj = submodule<nn::Linear>("in_proj");
-    nn::Linear& cond_proj = submodule<nn::Linear>("cond_proj");
-    nn::Linear& out_proj = submodule<nn::Linear>("out_proj");
-    TimestepEmbedding& time_mlp = submodule<TimestepEmbedding>("time_mlp");
-    TimestepEmbedding& delta_time_mlp = submodule<TimestepEmbedding>("delta_time_mlp");
-    MiniCPMBackbone& decoder = submodule<MiniCPMBackbone>("decoder");
+struct VoxCPMLocDiTV2 : public nn::Module {
+    nn::Linear in_proj;
+    nn::Linear cond_proj;
+    nn::Linear out_proj;
+    TimestepEmbedding time_mlp;
+    TimestepEmbedding delta_time_mlp;
+    MiniCPMBackbone decoder;
 
     int hidden_dim = 1024;
     int patch_size = 4;
 
+    NN_MODULE(in_proj, cond_proj, out_proj, time_mlp, delta_time_mlp, decoder)
+
     void configure(const VoxCPM2LMConfig& cfg);
 
-    // x_in: [feat_dim, patch_size, B=2]
-    // mu_in: [hidden_dim, 2, B=2]
-    // cond_in: [feat_dim, patch_size, B=2]
+    // x_in: [B=2, patch_size, feat_dim]
+    // mu_in: [B=2, 2, hidden_dim]
+    // cond_in: [B=2, patch_size, feat_dim]
     // t_sin: [hidden_dim], dt_sin: [hidden_dim]
-    // pos_11: [2 + 1 + 2*patch_size] I32
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* x_in,
-        ggml_tensor* mu_in,
-        ggml_tensor* cond_in,
-        ggml_tensor* t_sin,
-        ggml_tensor* dt_sin,
-        ggml_tensor* pos_seq,
-        ggml_tensor* freq_factors,
-        ggml_backend_t selected_backend = nullptr);
+    // pos_seq: [2 + 1 + 2*patch_size] I32
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x_in,
+        const tensor::Tensor& mu_in,
+        const tensor::Tensor& cond_in,
+        const tensor::Tensor& t_sin,
+        const tensor::Tensor& dt_sin,
+        const tensor::Tensor& pos_seq,
+        const tensor::Tensor& freq_factors);
 };
 
-struct ScalarQuantizationLayer : public nn::Module<ScalarQuantizationLayer> {
-    nn::Linear& in_proj = submodule<nn::Linear>("in_proj");
-    nn::Linear& out_proj = submodule<nn::Linear>("out_proj");
+struct ScalarQuantizationLayer : public nn::Module {
+    nn::Linear in_proj;
+    nn::Linear out_proj;
     float scale = 9.0f;
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* hidden) {
-        ggml_context* ctx = context.native_handle();
-        ggml_tensor* h = ggml_tanh(ctx, in_proj.forward(context, hidden));
-        h = ggml_round(ctx, ggml_scale(ctx, h, scale));
-        h = ggml_scale(ctx, h, 1.0f / scale);
+    NN_MODULE(in_proj, out_proj)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& hidden) {
+        tensor::Tensor h = in_proj.forward(context, hidden).tanh() * scale;
+        ggml_tensor* rounded = ggml_round(context.native_handle(), h.as_ggml_1d());
+        h = tensor::Tensor::from_ggml(context, rounded, h.shape()) * (1.0f / scale);
         return out_proj.forward(context, h);
     }
 };
@@ -158,25 +164,38 @@ struct VoxCPM2GenerateResult {
     int context_patches = 0;
 };
 
-class VoxCPM2LMModel : public nn::Module<VoxCPM2LMModel> {
+class VoxCPM2LMModel : public nn::Module {
 public:
     VoxCPM2LMConfig config;
 
-    MiniCPMBackbone* base_lm = nullptr;
-    MiniCPMBackbone* residual_lm = nullptr;
-    VoxCPMLocEnc* feat_encoder = nullptr;
-    VoxCPMLocDiTV2* feat_decoder = nullptr;
-    ScalarQuantizationLayer* fsq_layer = nullptr;
-    nn::Linear* enc_to_lm_proj = nullptr;
-    nn::Linear* lm_to_dit_proj = nullptr;
-    nn::Linear* res_to_dit_proj = nullptr;
-    nn::Linear* fusion_concat_proj = nullptr;
-    nn::Linear* stop_proj = nullptr;
-    nn::Linear* stop_head = nullptr;
+    MiniCPMBackbone base_lm;
+    MiniCPMBackbone residual_lm;
+    VoxCPMLocEnc feat_encoder;
+    VoxCPMLocDiTV2 feat_decoder;
+    ScalarQuantizationLayer fsq_layer;
+    nn::Linear enc_to_lm_proj;
+    nn::Linear lm_to_dit_proj;
+    nn::Linear res_to_dit_proj;
+    nn::Linear fusion_concat_proj;
+    nn::Linear stop_proj;
+    nn::Linear stop_head;
+
+    NN_MODULE(
+        base_lm,
+        residual_lm,
+        feat_encoder,
+        feat_decoder,
+        fsq_layer,
+        enc_to_lm_proj,
+        lm_to_dit_proj,
+        res_to_dit_proj,
+        fusion_concat_proj,
+        stop_proj,
+        stop_head)
 
     VoxCPM2LMModel();
     explicit VoxCPM2LMModel(const VoxCPM2LMConfig& cfg);
-    ~VoxCPM2LMModel() override;
+    ~VoxCPM2LMModel();
 
     void configure(const VoxCPM2LMConfig& cfg);
     bool load(const std::string& path, ggml_backend_t target_backend);
@@ -193,7 +212,7 @@ public:
         const VoxCPM2GenerationParams& params,
         ggml_backend_t target_backend,
         std::mt19937_64& rng,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         const std::function<void(const float*, int, int)>& on_patch = nullptr);
 
 private:

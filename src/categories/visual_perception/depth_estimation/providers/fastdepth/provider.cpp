@@ -5,10 +5,13 @@
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
 #include "gguf.h"
-#include "nn/core/executor.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -104,18 +107,21 @@ public:
                 request.image->height, request.image->channels, config_.width, config_.height,
                 pixels)) return false;
         try {
-            nn::Context context(32 * 1024 * 1024, true);
-            ggml_tensor* input = context.input<float>(
-                "depth.input", {config_.width, config_.height, 3, 1}, nn::data::borrow(pixels));
-            ggml_tensor* output = network_->forward(context, input, backend_);
-            if (!output || output->ne[0] != config_.width || output->ne[1] != config_.height ||
-                output->ne[2] != 1) return false;
-            ggml_cgraph* graph = context.build(output, 32768);
-            nn::Executor executor(backend_);
-            executor.prepare(context, graph);
-            executor.compute(context, graph);
-            std::vector<float> values(static_cast<size_t>(config_.width) * config_.height);
-            context.read(output, values.data(), values.size());
+            tensor::Context context(backend_);
+            tensor::Tensor input = context.input<float>(
+                "depth.input",
+                {1, 3, static_cast<int64_t>(config_.height), static_cast<int64_t>(config_.width)});
+            tensor::Tensor output = network_->forward(context, input);
+            if (!output.defined() || output.ndim() != 4 || output.size(1) != 1 ||
+                output.size(2) != static_cast<int64_t>(config_.height) ||
+                output.size(3) != static_cast<int64_t>(config_.width)) {
+                return false;
+            }
+            runtime::Executor executor(backend_);
+            runtime::Graph graph = executor.build(context, output);
+            graph.set_input(input, pixels);
+            graph.run();
+            std::vector<float> values = graph.read_output<float>(output);
             result.width = request.image->width;
             result.height = request.image->height;
             result.kind = DEPTH_MAP_METRIC;
@@ -145,14 +151,14 @@ public:
         ggml_backend_t backend = runtime::create_backend(runtime.device, runtime.n_threads);
         if (!backend) return nullptr;
         try {
-            nn::io::GGUFSource source(path);
+            io::GGUFSource source(path);
             Config config;
             if (!read_config(source.metadata_context(), config)) {
                 std::cerr << "[FastDepth] invalid metadata\n";
                 ggml_backend_free(backend); return nullptr;
             }
             auto network = std::make_unique<visual_perception::depth::fastdepth::Model>();
-            nn::io::LoadResult loaded = nn::io::load_into(*network, source, backend);
+            io::LoadResult loaded = io::load_into(*network, source, backend);
             if (!loaded) {
                 std::cerr << "[FastDepth] " << loaded.error << '\n';
                 ggml_backend_free(backend); return nullptr;

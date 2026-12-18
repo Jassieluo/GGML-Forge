@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include "io/fs.h"
 #include <iostream>
 #include <memory>
 #include <string>
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
     uint32_t reference_rate = 0;
     std::string media_error;
     if (!domains::audio::load_wav_mono(
-            std::filesystem::u8path(reference_path), reference, reference_rate, media_error)) {
+            io::utf8_to_path(reference_path), reference, reference_rate, media_error)) {
         std::cerr << "Failed to load reference WAV: " << media_error << '\n';
         return 1;
     }
@@ -150,7 +151,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const std::filesystem::path output = std::filesystem::u8path(output_path);
+    const std::filesystem::path output = io::utf8_to_path(output_path);
     if (output.has_parent_path()) std::filesystem::create_directories(output.parent_path());
     if (!domains::audio::save_wav_pcm16_mono(
             output, audio, static_cast<size_t>(sample_count),

@@ -14,7 +14,7 @@ struct PhonemizerResult;
 
 struct ggml_context;
 typedef struct ggml_backend* ggml_backend_t;
-namespace nn { class Workspace; }
+namespace runtime { class Workspace; }
 
 namespace gpt_sovits {
 
@@ -58,7 +58,7 @@ public:
         struct ggml_context* ctx_graph,
         ggml_backend_t bert_backend,
         FrontendResult& out_result,
-        nn::Workspace* workspace = nullptr
+        runtime::Workspace* workspace = nullptr
     ) override;
 
 private:

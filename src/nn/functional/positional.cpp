@@ -6,12 +6,11 @@
 
 namespace nn::functional {
 
-ggml_tensor* sinusoidal_position_embedding(
-    Context& context,
+tensor::Tensor sinusoidal_position_embedding(
+    tensor::Context& context,
     int64_t sequence_length,
     int64_t dimension,
-    float theta
-) {
+    float theta) {
     if (sequence_length <= 0 || dimension <= 0 || dimension % 2 != 0 || theta <= 0.0f) {
         throw std::invalid_argument("sinusoidal position embedding requires a positive even dimension");
     }
@@ -30,7 +29,7 @@ ggml_tensor* sinusoidal_position_embedding(
         }
     }
     return context.constant<float>(
-        "nn.position.sinusoidal", {dimension, sequence_length}, nn::data::copy(values));
+        "nn.position.sinusoidal", {sequence_length, dimension}, values);
 }
 
 } // namespace nn::functional

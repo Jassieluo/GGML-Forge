@@ -17,6 +17,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "io/fs.h"
 
 namespace app {
 
@@ -35,7 +36,7 @@ public:
         float iou_threshold, std::atomic<float>* progress) {
         domains::vision::Image image;
         std::string error;
-        if (!domains::vision::load_image(std::filesystem::u8path(input_path), image, error)) {
+        if (!domains::vision::load_image(io::utf8_to_path(input_path), image, error)) {
             return core::async::failure<VisionResult>("无法读取图片: " + error);
         }
         if (progress) progress->store(0.10f);
@@ -50,7 +51,7 @@ public:
         if (task == VisionTask::MonocularDepth || task == VisionTask::StereoDepth) {
             domains::vision::Image right;
             if (task == VisionTask::StereoDepth &&
-                !domains::vision::load_image(std::filesystem::u8path(right_path), right, error)) {
+                !domains::vision::load_image(io::utf8_to_path(right_path), right, error)) {
                 return core::async::failure<VisionResult>("无法读取右视图: " + error);
             }
             return depth(task, model_path, image, right, device, progress);
@@ -101,7 +102,7 @@ private:
         value.width = static_cast<int>(width);
         value.height = static_cast<int>(height);
         std::string error;
-        if (!domains::vision::save_png(std::filesystem::u8path(value.path), width, height, 3,
+        if (!domains::vision::save_png(io::utf8_to_path(value.path), width, height, 3,
                                     pixels.data(), error)) {
             return core::async::failure<VisionResult>("无法保存分析结果: " + error);
         }

@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
         if (argc == 1) {
             TemporaryFile file = write_hubert_fixture();
             gpt_sovits::HubertModel model;
-            require(model.load(file.path.string(), backend), "HuBERT failed to load through nn::io");
+            require(model.load(file.path.string(), backend), "HuBERT failed to load through io::load_into");
             require(model.state_dict() != nullptr, "HuBERT did not retain StateDict ownership");
             require(model.position_encoder.weight.storage_type() == GGML_TYPE_Q4_0,
                     "HuBERT positional convolution did not preserve Q4 storage");
@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
         } else {
             for (int index = 1; index < argc; ++index) {
                 gpt_sovits::HubertModel model;
-                require(model.load(argv[index], backend), "real HuBERT artifact failed to load through nn::io");
+                require(model.load(argv[index], backend), "real HuBERT artifact failed to load through io::load_into");
                 require(model.state_dict() != nullptr, "real HuBERT artifact did not retain StateDict ownership");
                 require(model.feature_extractor.layers[0].weight.is_bound() && !model.encoder.layers.empty(),
                         "real HuBERT topology is invalid");

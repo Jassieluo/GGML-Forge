@@ -1,8 +1,13 @@
 #pragma once
 
 #include "ggml-backend.h"
-#include "nn/io/source.h"
+#include "io/source.h"
 #include "nn/nn.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/workspace.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <cstring>
 #include <optional>
@@ -15,9 +20,9 @@
 
 namespace testing {
 
-class MemorySource final : public nn::io::Source {
+class MemorySource final : public io::Source {
 public:
-    void add(nn::io::TensorInfo info, std::vector<uint8_t> bytes) {
+    void add(io::TensorInfo info, std::vector<uint8_t> bytes) {
         if (info.bytes != bytes.size()) {
             throw std::invalid_argument("MemorySource: byte count mismatch");
         }
@@ -27,9 +32,11 @@ public:
     }
 
     void add(
-        const std::string& name, ggml_type st, const nn::Shape& shape, std::vector<uint8_t> bytes
-    ) {
-        nn::io::TensorInfo info;
+        const std::string& name,
+        ggml_type st,
+        const tensor::Shape& shape,
+        std::vector<uint8_t> bytes) {
+        io::TensorInfo info;
         info.name = name;
         info.storage_type = st;
         info.storage_shape = shape;
@@ -39,9 +46,10 @@ public:
     }
 
     size_t size() const override { return infos_.size(); }
-    const nn::io::TensorInfo& info(size_t index) const override { return infos_.at(index); }
+    const io::TensorInfo& info(size_t index) const override { return infos_.at(index); }
     std::optional<size_t> find(std::string_view name) const override {
-        const auto it = indices_.find(std::string(name));
+        const std::unordered_map<std::string, size_t>::const_iterator it =
+            indices_.find(std::string(name));
         return it == indices_.end() ? std::nullopt : std::optional<size_t>(it->second);
     }
     bool read(size_t index, size_t offset, void* destination, size_t bytes) override {
@@ -56,25 +64,20 @@ public:
     }
 
 private:
-    std::vector<nn::io::TensorInfo> infos_;
+    std::vector<io::TensorInfo> infos_;
     std::vector<std::vector<uint8_t>> bytes_;
     std::unordered_map<std::string, size_t> indices_;
 };
 
 inline std::vector<float> run_single_tensor_graph(
-    ggml_backend_t backend, nn::Context& ctx, ggml_tensor* out
-) {
-    ggml_cgraph* gf = ctx.build(out);
-    nn::Workspace ws(backend);
-    nn::Executor exec(backend, &ws, ctx.compute_policy());
-    exec.prepare(ctx, gf);
-    ctx.materialize();
-    exec.compute(ctx, gf);
-    exec.synchronize();
-
-    std::vector<float> host(static_cast<size_t>(ggml_nelements(out)), 0.0f);
-    ggml_backend_tensor_get(out, host.data(), 0, host.size() * sizeof(float));
-    return host;
+    ggml_backend_t backend,
+    tensor::Context& ctx,
+    const tensor::Tensor& out) {
+    runtime::Workspace ws(backend);
+    runtime::Executor exec(backend, &ws, ctx.compute_policy());
+    runtime::Graph graph = exec.build(ctx, out);
+    graph.run();
+    return graph.read_output<float>(out);
 }
 
 } // namespace testing

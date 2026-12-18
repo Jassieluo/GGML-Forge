@@ -10,8 +10,11 @@
 #include "providers/indextts/models/unified_voice.h"
 #include "providers/indextts/models/w2v_bert.h"
 
+#include "io/fs.h"
+#include "io/model_schema.h"
 #include "nn/nn.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 #include "ops/ops.h"
 
 #include "harness/io_utils.h"
@@ -44,7 +47,7 @@ int run_parity(const std::vector<std::string>& args) {
         indextts::TiktokenTokenizer tok;
         std::string err;
         if (!tok.load_from_path(args[3], err)) { std::cerr << err << "\n"; return 1; }
-        std::ifstream in(std::filesystem::u8path(args[4]), std::ios::binary);
+        std::ifstream in(io::utf8_to_path(args[4]), std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         const auto ids = tok.encode(text);
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -60,7 +63,7 @@ int run_parity(const std::vector<std::string>& args) {
         std::vector<float> wav;
         uint32_t sr = 0;
         std::string err;
-        if (!domains::audio::load_wav_mono(std::filesystem::u8path(args[3]), wav, sr, err)) return 1;
+        if (!domains::audio::load_wav_mono(io::utf8_to_path(args[3]), wav, sr, err)) return 1;
         auto w16 = (sr == 16000) ? wav : domains::audio::resample_mono(wav.data(), wav.size(), static_cast<int32_t>(sr), 16000);
         auto w22 = (sr == 22050) ? wav : domains::audio::resample_mono(wav.data(), wav.size(), static_cast<int32_t>(sr), 22050);
         int sf = 0, kf = 0, mf = 0;
@@ -79,7 +82,7 @@ int run_parity(const std::vector<std::string>& args) {
         if (!m.load(args[3], b)) return 1;
         auto feat = read_bin_file<float>(args[4]);
         int frames = std::stoi(args[5]);
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         auto out = m.encode(feat.data(), frames, b, &ws);
         return write_bin_file(args[6], out) ? 0 : 1;
     }
@@ -91,7 +94,7 @@ int run_parity(const std::vector<std::string>& args) {
         if (!m.load(args[3], b)) return 1;
         auto feat = read_bin_file<float>(args[4]);
         int frames = std::stoi(args[5]);
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         auto out = m.encode(feat.data(), frames, b, &ws);
         return write_bin_file(args[6], out) ? 0 : 1;
     }
@@ -102,7 +105,7 @@ int run_parity(const std::vector<std::string>& args) {
         indextts::IndexSemanticCodecModel m;
         if (!m.load(args[3], b)) return 1;
         auto codes = read_bin_file<int32_t>(args[4]);
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         auto out = m.decode(codes.data(), static_cast<int>(codes.size()), b, &ws);
         return write_bin_file(args[5], out) ? 0 : 1;
     }
@@ -114,7 +117,7 @@ int run_parity(const std::vector<std::string>& args) {
         if (!m.load(args[3], b)) return 1;
         auto mel = read_bin_file<float>(args[4]);
         int frames = std::stoi(args[5]);
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         auto wav = m.decode(mel.data(), frames, b, &ws);
         return write_bin_file(args[6], wav) ? 0 : 1;
     }
@@ -135,7 +138,7 @@ int run_parity(const std::vector<std::string>& args) {
         auto style = read_bin_file<float>(args[10]);
         int target_len = std::stoi(args[11]);
         std::string dump_dir = args[13];
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         auto prompt_cond = m.regulate_length(spk_w2v.data(), spk_frames, prompt_frames, b, &ws);
         auto gen_cond = m.regulate_length(s_infer.data(), s_frames, target_len, b, &ws);
         std::mt19937_64 rng(42);
@@ -152,9 +155,9 @@ int run_parity(const std::vector<std::string>& args) {
 template <typename ModelT>
 void check_schema_limits(const char* tag) {
     ModelT model;
-    const auto& schema = model.schema();
+    const io::ModelSchema schema = io::ModelSchema::from(model);
     check(!schema.parameters().empty(), std::string(tag) + " schema non-empty");
-    for (const auto& p : schema.parameters()) {
+    for (const io::ParameterSchema& p : schema.parameters()) {
         check(p.path.size() <= 63, std::string(tag) + " param name <= 63 bytes: " + p.path);
     }
 }

@@ -2,25 +2,71 @@
 
 #include "nn/core/module.h"
 #include "ops/contracts/pad_nd.h"
+#include "tensor/tensor.h"
 
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 
 namespace nn {
 
-class Conv1d : public Module<Conv1d> {
+struct Conv1dOptions {
+    int64_t in_channels = 0;
+    int64_t out_channels = 0;
+    int64_t kernel_size = 1;
+    int stride = 1;
+    int padding = 0;
+    int dilation = 1;
+    int groups = 1;
+    bool bias = true;
+};
+
+struct ConvTranspose1dOptions {
+    int64_t in_channels = 0;
+    int64_t out_channels = 0;
+    int64_t kernel_size = 1;
+    int stride = 1;
+    int padding = 0;
+    int output_padding = 0;
+    int dilation = 1;
+    int groups = 1;
+    bool bias = true;
+};
+
+struct Conv2dOptions {
+    int64_t in_channels = 0;
+    int64_t out_channels = 0;
+    int64_t kernel_width = 1;
+    int64_t kernel_height = 1;
+    int stride_width = 1;
+    int stride_height = 1;
+    int padding_width = 0;
+    int padding_height = 0;
+    int dilation_width = 1;
+    int dilation_height = 1;
+    int groups = 1;
+    bool bias = true;
+};
+
+class Conv1d : public Module {
 public:
-    Parameter& weight = parameter("weight", Parameter::required(
-        std::nullopt, Parameter::Usage::conv1d_weight));
-    Parameter& bias = parameter("bias", Parameter::optional(
-        std::nullopt, Parameter::Usage::bias));
+    Parameter weight = Parameter::required(std::nullopt, Parameter::Usage::conv1d_weight);
+    Parameter bias = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     int stride = 1;
     int padding = 0;
     int dilation = 1;
     int groups = 1;
 
     Conv1d() = default;
+    explicit Conv1d(Conv1dOptions opts)
+        : stride(opts.stride), padding(opts.padding), dilation(opts.dilation), groups(opts.groups) {
+        if (opts.in_channels > 0 && opts.out_channels > 0 && opts.kernel_size > 0 && opts.groups > 0) {
+            weight.set_logical_shape(tensor::Shape{
+                opts.kernel_size, opts.in_channels / opts.groups, opts.out_channels});
+        }
+        bias.set_presence(opts.bias ? Parameter::Presence::required : Parameter::Presence::optional);
+        if (opts.bias && opts.out_channels > 0) {
+            bias.set_logical_shape(tensor::Shape{opts.out_channels});
+        }
+    }
     Conv1d(
         ggml_tensor* weight_value,
         ggml_tensor* bias_value = nullptr,
@@ -33,16 +79,15 @@ public:
         if (bias_value) bias.bind(bias_value);
     }
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
-    ggml_tensor* forward_lcn(Context& context, ggml_tensor* input);
+    NN_MODULE(weight, bias)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class ConvTranspose1d : public Module<ConvTranspose1d> {
+class ConvTranspose1d : public Module {
 public:
-    Parameter& weight = parameter("weight", Parameter::required(
-        std::nullopt, Parameter::Usage::conv_transpose1d_weight));
-    Parameter& bias = parameter("bias", Parameter::optional(
-        std::nullopt, Parameter::Usage::bias));
+    Parameter weight = Parameter::required(std::nullopt, Parameter::Usage::conv_transpose1d_weight);
+    Parameter bias = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     int stride = 1;
     int padding = 0;
     int output_padding = 0;
@@ -50,6 +95,21 @@ public:
     int groups = 1;
 
     ConvTranspose1d() = default;
+    explicit ConvTranspose1d(ConvTranspose1dOptions opts)
+        : stride(opts.stride),
+          padding(opts.padding),
+          output_padding(opts.output_padding),
+          dilation(opts.dilation),
+          groups(opts.groups) {
+        if (opts.in_channels > 0 && opts.out_channels > 0 && opts.kernel_size > 0 && opts.groups > 0) {
+            weight.set_logical_shape(tensor::Shape{
+                opts.kernel_size, opts.out_channels / opts.groups, opts.in_channels});
+        }
+        bias.set_presence(opts.bias ? Parameter::Presence::required : Parameter::Presence::optional);
+        if (opts.bias && opts.out_channels > 0) {
+            bias.set_logical_shape(tensor::Shape{opts.out_channels});
+        }
+    }
     ConvTranspose1d(
         ggml_tensor* weight_value,
         ggml_tensor* bias_value = nullptr,
@@ -67,16 +127,17 @@ public:
         if (bias_value) bias.bind(bias_value);
     }
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
-    ggml_tensor* forward_lcn(Context& context, ggml_tensor* input);
+    NN_MODULE(weight, bias)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class CausalConv1d : public Module<CausalConv1d> {
+class CausalConv1d : public Module {
 public:
     struct FixedPadTag {};
     static constexpr FixedPadTag fixed_pad{};
 
-    Conv1d& conv = submodule<Conv1d>("conv");
+    Conv1d conv;
     int kernel_size = 1;
     int left_pad = -1;
     bool auto_extra_pad = true;
@@ -110,12 +171,14 @@ public:
         conv.groups = groups_v;
     }
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    NN_MODULE(conv)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class CausalConvTranspose1d : public Module<CausalConvTranspose1d> {
+class CausalConvTranspose1d : public Module {
 public:
-    ConvTranspose1d& conv = submodule<ConvTranspose1d>("conv");
+    ConvTranspose1d conv;
     int kernel_size = 1;
     int right_trim = -1;
 
@@ -132,15 +195,15 @@ public:
         conv.groups = groups_v;
     }
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    NN_MODULE(conv)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class Conv2d : public Module<Conv2d> {
+class Conv2d : public Module {
 public:
-    Parameter& weight = parameter("weight", Parameter::required(
-        std::nullopt, Parameter::Usage::conv2d_weight));
-    Parameter& bias = parameter("bias", Parameter::optional(
-        std::nullopt, Parameter::Usage::bias));
+    Parameter weight = Parameter::required(std::nullopt, Parameter::Usage::conv2d_weight);
+    Parameter bias = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     int stride_width = 1;
     int stride_height = 1;
     int padding_width = 0;
@@ -150,57 +213,76 @@ public:
     int groups = 1;
 
     Conv2d() = default;
+    explicit Conv2d(Conv2dOptions opts)
+        : stride_width(opts.stride_width),
+          stride_height(opts.stride_height),
+          padding_width(opts.padding_width),
+          padding_height(opts.padding_height),
+          dilation_width(opts.dilation_width),
+          dilation_height(opts.dilation_height),
+          groups(opts.groups) {
+        if (opts.in_channels > 0 && opts.out_channels > 0 &&
+            opts.kernel_width > 0 && opts.kernel_height > 0 && opts.groups > 0) {
+            weight.set_logical_shape(tensor::Shape{
+                opts.kernel_width, opts.kernel_height,
+                opts.in_channels / opts.groups, opts.out_channels});
+        }
+        bias.set_presence(opts.bias ? Parameter::Presence::required : Parameter::Presence::optional);
+        if (opts.bias && opts.out_channels > 0) {
+            bias.set_logical_shape(tensor::Shape{opts.out_channels});
+        }
+    }
     Conv2d(int stride, int padding)
         : stride_width(stride), stride_height(stride),
           padding_width(padding), padding_height(padding) {}
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    NN_MODULE(weight, bias)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class ConvTranspose2d : public Module<ConvTranspose2d> {
+class ConvTranspose2d : public Module {
 public:
-    Parameter& weight = parameter("weight", Parameter::required(
-        std::nullopt, Parameter::Usage::conv_transpose2d_weight));
-    Parameter& bias = parameter("bias", Parameter::optional(
-        std::nullopt, Parameter::Usage::bias));
+    Parameter weight = Parameter::required(std::nullopt, Parameter::Usage::conv_transpose2d_weight);
+    Parameter bias = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     int stride[2] = { 1, 1 };
     int padding[2] = { 0, 0 };
     int output_padding[2] = { 0, 0 };
     int dilation[2] = { 1, 1 };
     int groups = 1;
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    NN_MODULE(weight, bias)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class Conv3d : public Module<Conv3d> {
+class Conv3d : public Module {
 public:
-    Parameter& weight = parameter("weight", Parameter::required(
-        std::nullopt, Parameter::Usage::conv3d_weight));
-    Parameter& bias = parameter("bias", Parameter::optional(
-        std::nullopt, Parameter::Usage::bias));
-    int input_size[3] = {};
+    Parameter weight = Parameter::required(std::nullopt, Parameter::Usage::conv3d_weight);
+    Parameter bias = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     int stride[3] = { 1, 1, 1 };
     int padding[3] = { 0, 0, 0 };
     int dilation[3] = { 1, 1, 1 };
     int groups = 1;
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    NN_MODULE(weight, bias)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-class ConvTranspose3d : public Module<ConvTranspose3d> {
+class ConvTranspose3d : public Module {
 public:
-    Parameter& weight = parameter("weight", Parameter::required(
-        std::nullopt, Parameter::Usage::conv_transpose3d_weight));
-    Parameter& bias = parameter("bias", Parameter::optional(
-        std::nullopt, Parameter::Usage::bias));
-    int input_size[3] = {};
+    Parameter weight = Parameter::required(std::nullopt, Parameter::Usage::conv_transpose3d_weight);
+    Parameter bias = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     int stride[3] = { 1, 1, 1 };
     int padding[3] = { 0, 0, 0 };
     int output_padding[3] = { 0, 0, 0 };
     int dilation[3] = { 1, 1, 1 };
     int groups = 1;
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input);
+    NN_MODULE(weight, bias)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
 } // namespace nn

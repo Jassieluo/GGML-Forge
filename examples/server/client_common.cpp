@@ -1,4 +1,5 @@
 #include "client_common.h"
+#include "io/fs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -101,13 +102,13 @@ std::string Client::post_multipart(
 }
 
 std::vector<uint8_t> read_binary(const std::string& path) {
-    std::ifstream input(std::filesystem::u8path(path), std::ios::binary);
+    std::ifstream input(io::utf8_to_path(path), std::ios::binary);
     if (!input) throw std::runtime_error("failed to open " + path);
     return {std::istreambuf_iterator<char>(input), {}};
 }
 
 void write_binary(const std::string& path, const std::string& bytes) {
-    std::ofstream output(std::filesystem::u8path(path), std::ios::binary);
+    std::ofstream output(io::utf8_to_path(path), std::ios::binary);
     if (!output || !output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()))) {
         throw std::runtime_error("failed to write " + path);
     }
@@ -155,7 +156,7 @@ std::vector<uint8_t> base64_decode(const std::string& text) {
 }
 
 std::string image_mime_type(const std::string& path) {
-    std::string extension = std::filesystem::u8path(path).extension().u8string();
+    std::string extension = io::path_to_utf8(io::utf8_to_path(path).extension());
     std::transform(extension.begin(), extension.end(), extension.begin(),
         [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
     if (extension == ".jpg" || extension == ".jpeg") return "image/jpeg";

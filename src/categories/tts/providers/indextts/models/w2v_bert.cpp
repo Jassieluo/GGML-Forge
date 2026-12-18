@@ -1,64 +1,59 @@
 #include "providers/indextts/models/w2v_bert.h"
 
 #include "gguf.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/policy.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <span>
 
 namespace indextts {
 
-ggml_tensor* W2VBertConvModule::forward(
-    nn::Context& context,
-    ggml_tensor* x,
-    ggml_backend_t backend
+tensor::Tensor W2VBertConvModule::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x
 ) {
-    ggml_context* ctx = context.native_handle();
-    ggml_tensor* h = ln.forward(context, x);                 // [1024, T]
-    ggml_tensor* h_lc = ggml_cont(ctx, ggml_transpose(ctx, h)); // [T, 1024]
-    h_lc = pw1.forward_lcn(context, h_lc); // [T, 2048]
-    // GLU along ne[1] (channel dim): transpose to [2048, T], split halves -> [1024, T]
-    ggml_tensor* h_cl = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [2048, T]
-    const int64_t T = h_cl->ne[1];
-    ggml_tensor* a = ggml_view_2d(ctx, h_cl, hidden_size, T, h_cl->nb[1], 0);
-    ggml_tensor* b = ggml_view_2d(ctx, h_cl, hidden_size, T, h_cl->nb[1],
-                                  static_cast<size_t>(hidden_size) * sizeof(float));
-    ggml_tensor* glu_cl = ggml_mul(ctx, a, ggml_sigmoid(ctx, b)); // [1024, T]
-    ggml_tensor* glu_lc = ggml_cont(ctx, ggml_transpose(ctx, glu_cl)); // [T, 1024]
+    tensor::Tensor h = ln.forward(context, x);                 // [T, 1024]
+    const tensor::Tensor h_cl = pw1.forward(context, h.transpose(0, 1).contiguous()); // [2048, T]
+    const tensor::Tensor h_td = h_cl.transpose(0, 1).contiguous(); // [T, 2048]
+    const tensor::Tensor a = h_td.slice(1, 0, hidden_size).contiguous();
+    const tensor::Tensor b = h_td.slice(1, hidden_size, hidden_size * 2).contiguous();
+    const tensor::Tensor glu = a * b.sigmoid();                // [T, 1024]
 
-    h_lc = dw.forward(context, glu_lc); // [T, 1024]
-    h = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [1024, T]
-    h = dw_ln.forward(context, h);
-    h = ggml_silu(ctx, h);
-    h_lc = ggml_cont(ctx, ggml_transpose(ctx, h)); // [T, 1024]
-    h_lc = pw2.forward_lcn(context, h_lc); // [T, 1024]
-    return ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [1024, T]
+    tensor::Tensor dw_td = dw.forward(context, glu.transpose(0, 1).contiguous())
+                             .transpose(0, 1)
+                             .contiguous();                    // [T, 1024]
+    dw_td = dw_ln.forward(context, dw_td).silu();
+    return pw2.forward(context, dw_td.transpose(0, 1).contiguous())
+              .transpose(0, 1)
+              .contiguous();                                   // [T, 1024]
 }
 
-ggml_tensor* W2VBertAttention::forward(
-    nn::Context& context,
-    ggml_tensor* x,
-    ggml_tensor* rel_flat_idx,
-    ggml_backend_t backend
+tensor::Tensor W2VBertAttention::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x,
+    const tensor::Tensor& rel_flat_idx
 ) {
     ggml_context* ctx = context.native_handle();
-    const int64_t T = x->ne[1];
+    const int64_t T = x.size(0);
     const int H = cfg.num_heads;
     const int D = cfg.head_dim;
     const int R = cfg.left_max_pos + cfg.right_max_pos + 1; // 73
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(D));
 
-    ggml_tensor* q_proj = q.forward(context, x); // [1024, T]
-    ggml_tensor* k_proj = k.forward(context, x);
-    ggml_tensor* v_proj = v.forward(context, x);
+    const tensor::Tensor Q_t = q.forward(context, x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor K_t = k.forward(context, x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor V_t_in = v.forward(context, x).reshape({T, H, D}).permute({1, 0, 2}).contiguous();
 
-    // [D, H, T] -> permute(0, 2, 1, 3) -> [D, T, H]
-    ggml_tensor* Q = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, q_proj, D, H, T), 0, 2, 1, 3));
-    ggml_tensor* K = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, k_proj, D, H, T), 0, 2, 1, 3));
-    ggml_tensor* V = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v_proj, D, H, T), 0, 2, 1, 3));
+    ggml_tensor* Q = Q_t.as_ggml_3d();
+    ggml_tensor* K = K_t.as_ggml_3d();
+    ggml_tensor* V = V_t_in.as_ggml_3d();
 
     // Content scores: [T(k), T(q), H]
     ggml_tensor* scores = ggml_mul_mat(ctx, K, Q);
@@ -66,7 +61,7 @@ ggml_tensor* W2VBertAttention::forward(
     // Asymmetric relative_key positional attention: QE = dist_emb @ Q -> [R=73, T(q), H]
     ggml_tensor* QE = ggml_mul_mat(ctx, dist_emb.tensor(), Q);
     ggml_tensor* QE_flat = ggml_reshape_2d(ctx, ggml_cont(ctx, QE), 1, R * T * H);
-    ggml_tensor* rel_scores_flat = ggml_get_rows(ctx, QE_flat, rel_flat_idx); // [1, T*T*H]
+    ggml_tensor* rel_scores_flat = ggml_get_rows(ctx, QE_flat, rel_flat_idx.as_ggml_1d()); // [1, T*T*H]
     ggml_tensor* rel_scores = ggml_reshape_3d(ctx, rel_scores_flat, T, T, H);
 
     scores = ggml_scale(ctx, ggml_add(ctx, scores, rel_scores), inv_sqrt_d);
@@ -74,36 +69,36 @@ ggml_tensor* W2VBertAttention::forward(
 
     // Context: V [D, T(k), H] -> V_T [T(k), D, H], probs [T(k), T(q), H] -> mul_mat(V_T, probs) -> [D, T(q), H]
     ggml_tensor* V_t = ggml_cont(ctx, ggml_permute(ctx, V, 1, 0, 2, 3));
-    ggml_tensor* attn_out = ggml_mul_mat(ctx, V_t, probs); // [D, T, H]
-    attn_out = ggml_cont(ctx, ggml_permute(ctx, attn_out, 0, 2, 1, 3)); // [D, H, T]
-    attn_out = ggml_reshape_2d(ctx, attn_out, H * D, T); // [1024, T]
-    (void)backend;
+    ggml_tensor* attn_raw = ggml_mul_mat(ctx, V_t, probs); // GGML [D, T, H] -> PyTorch [H, T, D]
+    const tensor::Tensor attn_out = tensor::Tensor::from_ggml(context, attn_raw, {H, T, D})
+                                        .permute({1, 0, 2})
+                                        .contiguous()
+                                        .reshape({T, static_cast<int64_t>(H) * D});
     return out.forward(context, attn_out);
 }
 
-ggml_tensor* W2VBertLayer::forward(
-    nn::Context& context,
-    ggml_tensor* x,
-    ggml_tensor* rel_flat_idx,
-    ggml_backend_t backend
+tensor::Tensor W2VBertLayer::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x_in,
+    const tensor::Tensor& rel_flat_idx
 ) {
-    ggml_context* ctx = context.native_handle();
     // 1. FFN1 (0.5x residual)
-    ggml_tensor* f1 = ffn1.forward(context, ffn1_ln.forward(context, x));
-    x = ggml_add(ctx, x, ggml_scale(ctx, f1, 0.5f));
+    const tensor::Tensor f1 = ffn1.forward(context, ffn1_ln.forward(context, x_in));
+    tensor::Tensor x = x_in + f1 * 0.5f;
     // 2. Self-Attention
-    ggml_tensor* att = attn.forward(context, attn_ln.forward(context, x), rel_flat_idx, backend);
-    x = ggml_add(ctx, x, att);
+    const tensor::Tensor att = attn.forward(context, attn_ln.forward(context, x), rel_flat_idx);
+    x = x + att;
     // 3. Causal Conformer ConvModule
-    x = ggml_add(ctx, x, conv.forward(context, x, backend));
+    x = x + conv.forward(context, x);
     // 4. FFN2 (0.5x residual) + Final LayerNorm
-    ggml_tensor* f2 = ffn2.forward(context, ffn2_ln.forward(context, x));
-    x = ggml_add(ctx, x, ggml_scale(ctx, f2, 0.5f));
+    const tensor::Tensor f2 = ffn2.forward(context, ffn2_ln.forward(context, x));
+    x = x + f2 * 0.5f;
     return final_ln.forward(context, x);
 }
 
 IndexW2VBertModel::IndexW2VBertModel(const W2VBertConfig& cfg)
-    : fp_ln(submodule<nn::LayerNorm>("fp_ln", cfg.norm_eps)), cfg_(cfg) {
+    : fp_ln(cfg.norm_eps), cfg_(cfg) {
+    layers.reserve(static_cast<size_t>(std::max(0, cfg_.num_layers)));
     for (int i = 0; i < cfg_.num_layers; ++i) {
         layers.emplace_back(cfg_);
     }
@@ -112,14 +107,13 @@ IndexW2VBertModel::IndexW2VBertModel(const W2VBertConfig& cfg)
 bool IndexW2VBertModel::load(const std::string& gguf_path, ggml_backend_t backend) {
     if (!backend) return false;
     try {
-        nn::io::GGUFSource source(gguf_path);
-        auto loaded = nn::io::load_into(*this, source, backend);
+        io::GGUFSource source(gguf_path);
+        const io::LoadResult loaded = io::load_into(*this, source, backend);
         if (!loaded) {
             std::cerr << "[IndexTTS W2VBert] load failed: " << loaded.error << std::endl;
             return false;
         }
-        weights_ = loaded.state;
-        this->to(backend);
+        this->set_backend(backend);
         backend_ = backend;
         loaded_ = true;
         return true;
@@ -133,7 +127,7 @@ std::vector<float> IndexW2VBertModel::encode(
     const float* features_160,
     int n_frames,
     ggml_backend_t backend,
-    nn::Workspace* workspace
+    runtime::Workspace* workspace
 ) const {
     if (!loaded_ || !features_160 || n_frames <= 0) return {};
     ggml_backend_t target = backend ? backend : backend_;
@@ -144,54 +138,50 @@ std::vector<float> IndexW2VBertModel::encode(
     const int R = cfg_.left_max_pos + cfg_.right_max_pos + 1;
     std::vector<int32_t> flat_idx(static_cast<size_t>(n_frames) * n_frames * H);
     for (int h = 0; h < H; ++h) {
-        for (int q = 0; q < n_frames; ++q) {
-            for (int k = 0; k < n_frames; ++k) {
-                const int d = std::clamp(k - q, -cfg_.left_max_pos, cfg_.right_max_pos) + cfg_.left_max_pos;
-                const size_t dst = static_cast<size_t>(k) + static_cast<size_t>(n_frames) * (q + static_cast<size_t>(n_frames) * h);
-                flat_idx[dst] = d + R * (q + n_frames * h);
+        for (int q_idx = 0; q_idx < n_frames; ++q_idx) {
+            for (int k_idx = 0; k_idx < n_frames; ++k_idx) {
+                const int d = std::clamp(k_idx - q_idx, -cfg_.left_max_pos, cfg_.right_max_pos) + cfg_.left_max_pos;
+                const size_t dst = static_cast<size_t>(k_idx) +
+                    static_cast<size_t>(n_frames) * (q_idx + static_cast<size_t>(n_frames) * h);
+                flat_idx[dst] = d + R * (q_idx + n_frames * h);
             }
         }
     }
 
-    nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
+    runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(target);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context context(32 * 1024 * 1024, target);
-    context.set_compute_policy(policy);
-    ggml_context* ctx = context.native_handle();
+    tensor::Context context(target, policy);
+    tensor::Context::BackendGuard guard = context.use_backend(target);
 
-    ggml_tensor* feat = context.constant<float>("w2v.feat", {cfg_.feat_in_dim, n_frames},
-                                                nn::data::copy(features_160, static_cast<size_t>(n_frames) * cfg_.feat_in_dim));
-    ggml_tensor* rel_idx = context.constant<int32_t>("w2v.rel_idx", {static_cast<int64_t>(flat_idx.size())},
-                                                     nn::data::copy(flat_idx));
+    const tensor::Tensor feat = context.constant<float>(
+        "w2v.feat", {n_frames, cfg_.feat_in_dim},
+        std::span<const float>(features_160, static_cast<size_t>(n_frames) * cfg_.feat_in_dim));
+    const tensor::Tensor rel_idx = context.constant<int32_t>(
+        "w2v.rel_idx", {static_cast<int64_t>(flat_idx.size())},
+        std::span<const int32_t>(flat_idx));
 
-    auto* self = const_cast<IndexW2VBertModel*>(this);
-    ggml_tensor* h = self->fp_proj.forward(context, self->fp_ln.forward(context, feat));
+    IndexW2VBertModel* self = const_cast<IndexW2VBertModel*>(this);
+    tensor::Tensor h = self->fp_proj.forward(context, self->fp_ln.forward(context, feat));
 
     for (int i = 0; i < cfg_.num_layers; ++i) {
-        h = self->layers[static_cast<size_t>(i)].forward(context, h, rel_idx, target);
+        h = self->layers[static_cast<size_t>(i)].forward(context, h, rel_idx);
     }
 
     // Normalize with precomputed (hidden - mean) / std
+    ggml_context* ctx = context.native_handle();
     ggml_tensor* mean_f32 = (self->sem_mean.tensor()->type == GGML_TYPE_F32)
         ? self->sem_mean.tensor()
         : ggml_cast(ctx, self->sem_mean.tensor(), GGML_TYPE_F32);
     ggml_tensor* std_f32 = (self->sem_std.tensor()->type == GGML_TYPE_F32)
         ? self->sem_std.tensor()
         : ggml_cast(ctx, self->sem_std.tensor(), GGML_TYPE_F32);
-    h = ggml_div(ctx, ggml_sub(ctx, h, mean_f32), std_f32);
+    ggml_tensor* norm_raw = ggml_div(ctx, ggml_sub(ctx, h.as_ggml_2d(), mean_f32), std_f32);
+    const tensor::Tensor out = tensor::Tensor::from_ggml(context, norm_raw, h.shape());
 
-    ggml_cgraph* graph = context.build(h, 8192);
-    nn::Workspace local_ws(target);
-    nn::Workspace* ws = workspace ? workspace : &local_ws;
-    nn::Executor executor(target, ws, policy);
-    executor.prepare(context, graph);
-    context.materialize();
-    executor.compute(context, graph);
-    executor.synchronize();
-
-    std::vector<float> out(static_cast<size_t>(ggml_nelements(h)));
-    ggml_backend_tensor_get(h, out.data(), 0, out.size() * sizeof(float));
-    return out;
+    runtime::Executor executor(target, workspace, policy);
+    runtime::Graph graph = executor.build(context, out);
+    graph.run();
+    return graph.read_output<float>(out);
 }
 
 } // namespace indextts

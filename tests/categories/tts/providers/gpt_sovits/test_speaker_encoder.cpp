@@ -2,6 +2,7 @@
 #include "providers/gpt_sovits/models/speaker_encoder/eres2net_v2.h"
 #include "domains/audio/io/audio_io.h"
 #include "domains/audio/transforms/resample.h"
+#include "io/fs.h"
 
 #include "harness/backend_fixture.h"
 
@@ -23,7 +24,7 @@ int main(int argc, char** argv) {
     uint32_t source_rate = 0;
     std::string error;
     if (!domains::audio::load_wav_mono(
-            std::filesystem::u8path(argv[2]), source, source_rate, error)) return 1;
+            io::utf8_to_path(argv[2]), source, source_rate, error)) return 1;
     std::vector<float> audio = source_rate == 16000
         ? source
         : domains::audio::resample_mono(

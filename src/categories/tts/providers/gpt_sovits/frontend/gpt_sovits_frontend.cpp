@@ -432,7 +432,7 @@ static bool process_frontend_impl(
     struct ggml_context* ctx_graph,
     ggml_backend_t bert_backend,
     FrontendResult& out_result,
-    nn::Workspace* workspace,
+    runtime::Workspace* workspace,
     bool is_final
 ) {
     out_result.phones.clear();
@@ -568,7 +568,7 @@ bool GPTSoVITSFrontend::process(
     struct ggml_context* ctx_graph,
     ggml_backend_t bert_backend,
     FrontendResult& out_result,
-    nn::Workspace* workspace
+    runtime::Workspace* workspace
 ) {
     return process_frontend_impl(
         text, language, phonemizer_.get(), *this, bert_model,

@@ -1,9 +1,11 @@
 #include "providers/kokoro/provider.h"
+#include "io/fs.h"
 
 #include "categories/tts/shared/provider_utils.h"
 #include "providers/kokoro/frontend/kokoro_g2p.h"
 #include "providers/kokoro/models/kokoro_model.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 
 #include <algorithm>
 #include <cctype>
@@ -25,7 +27,7 @@ struct KokoroSharedState {
     kokoro::KokoroVoiceBank voices;
     kokoro::KokoroG2P g2p;
     ggml_backend_t model_backend = nullptr;
-    nn::WorkspacePool workspaces;
+    runtime::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
 
@@ -185,13 +187,13 @@ std::shared_ptr<ITTSModel> load_model(
 ) {
     auto shared = std::make_shared<KokoroSharedState>();
 
-    const std::string model_path = config.resolve_path(config.models.at("model")).u8string();
-    const std::string voices_path = config.resolve_path(config.models.at("voices")).u8string();
+    const std::string model_path = io::path_to_utf8(config.resolve_path(config.models.at("model")));
+    const std::string voices_path = io::path_to_utf8(config.resolve_path(config.models.at("voices")));
     std::string lex_dir;
     if (const auto it = config.models.find("lexicon_dir"); it != config.models.end() && !it->second.empty()) {
-        lex_dir = config.resolve_path(it->second).u8string();
+        lex_dir = io::path_to_utf8(config.resolve_path(it->second));
     } else {
-        lex_dir = (std::filesystem::u8path(model_path).parent_path().parent_path() / "resources").u8string();
+        lex_dir = io::path_to_utf8(io::utf8_to_path(model_path).parent_path().parent_path() / "resources");
     }
 
     const std::string dev = rt.resolve_device("model");

@@ -1,11 +1,13 @@
-#pragma once
+﻿#pragma once
 
 #include "models/common.h"
 #include "models/speaker_encoder.h"
+#include "runtime/workspace.h"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -63,58 +65,77 @@ struct Qwen3TTSTalkerConfig {
     std::unordered_map<std::string, std::string> speaker_dialects;
 };
 
-struct Qwen3TTSTextProjection : public nn::Module<Qwen3TTSTextProjection> {
-    nn::Linear& linear_fc1 = submodule<nn::Linear>("linear_fc1");
-    nn::Linear& linear_fc2 = submodule<nn::Linear>("linear_fc2");
+struct Qwen3TTSTextProjection : public nn::Module {
+    nn::Linear linear_fc1;
+    nn::Linear linear_fc2;
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input) {
-        ggml_tensor* h = linear_fc1.forward(context, input);
-        h = ggml_silu(context.native_handle(), h);
+    NN_MODULE(linear_fc1, linear_fc2)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input) {
+        const tensor::Tensor h = linear_fc1.forward(context, input).silu();
         return linear_fc2.forward(context, h);
     }
 };
 
-struct Qwen3TTSCodePredictorInner : public nn::Module<Qwen3TTSCodePredictorInner> {
-    nn::ModuleList<nn::Embedding>& codec_embedding =
-        submodule<nn::ModuleList<nn::Embedding>>("codec_embedding");
-    nn::ModuleList<Qwen3DecoderLayer>& layers =
-        submodule<nn::ModuleList<Qwen3DecoderLayer>>("layers");
-    nn::RMSNorm& norm = submodule<nn::RMSNorm>("norm");
+struct Qwen3TTSCodePredictorInner : public nn::Module {
+    std::vector<nn::Embedding> codec_embedding;
+    std::vector<Qwen3DecoderLayer> layers;
+    nn::RMSNorm norm;
+
+    NN_MODULE(codec_embedding, layers, norm)
 
     void configure(const Qwen3TTSTalkerConfig& cfg);
 };
 
-struct Qwen3TTSCodePredictor : public nn::Module<Qwen3TTSCodePredictor> {
-    nn::Linear* small_to_mtp_projection = nullptr;
-    Qwen3TTSCodePredictorInner& model = submodule<Qwen3TTSCodePredictorInner>("model");
-    nn::ModuleList<nn::Linear>& lm_head = submodule<nn::ModuleList<nn::Linear>>("lm_head");
+struct Qwen3TTSCodePredictor : public nn::Module {
+    std::optional<nn::Linear> small_to_mtp_projection;
+    Qwen3TTSCodePredictorInner model;
+    std::vector<nn::Linear> lm_head;
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("mtp_proj", self.small_to_mtp_projection);
+        fn("model", self.model);
+        fn("lm_head", self.lm_head);
+    }
 
     void configure(const Qwen3TTSTalkerConfig& cfg);
-    ggml_tensor* project_input(nn::Context& context, ggml_tensor* input) {
+    tensor::Tensor project_input(tensor::Context& context, const tensor::Tensor& input) {
         return small_to_mtp_projection ? small_to_mtp_projection->forward(context, input) : input;
     }
 };
 
-struct Qwen3TextEmbedding : public nn::Module<Qwen3TextEmbedding> {
-    nn::Parameter& weight = parameter("weight", nn::Parameter::optional(
-        std::nullopt, nn::Parameter::Usage::embedding_weight));
+struct Qwen3TextEmbedding : public nn::Module {
+    nn::Parameter weight = nn::Parameter::optional(
+        std::nullopt, nn::Parameter::Usage::embedding_weight);
+
+    NN_MODULE(weight)
 };
 
-struct Qwen3TTSTalkerInner : public nn::Module<Qwen3TTSTalkerInner> {
-    Qwen3TextEmbedding& text_embedding = submodule<Qwen3TextEmbedding>("text_embedding");
-    nn::Embedding& codec_embedding = submodule<nn::Embedding>("codec_embedding");
-    nn::ModuleList<Qwen3DecoderLayer>& layers =
-        submodule<nn::ModuleList<Qwen3DecoderLayer>>("layers");
-    nn::RMSNorm& norm = submodule<nn::RMSNorm>("norm");
+struct Qwen3TTSTalkerInner : public nn::Module {
+    Qwen3TextEmbedding text_embedding;
+    nn::Embedding codec_embedding;
+    std::vector<Qwen3DecoderLayer> layers;
+    nn::RMSNorm norm;
+
+    NN_MODULE(text_embedding, codec_embedding, layers, norm)
 
     void configure(const Qwen3TTSTalkerConfig& cfg);
 };
 
-struct Qwen3TTSTalkerSubmodule : public nn::Module<Qwen3TTSTalkerSubmodule> {
-    Qwen3TTSTextProjection& text_projection = submodule<Qwen3TTSTextProjection>("text_projection");
-    nn::Linear& codec_head = submodule<nn::Linear>("codec_head");
-    Qwen3TTSTalkerInner& model = submodule<Qwen3TTSTalkerInner>("model");
-    Qwen3TTSCodePredictor& code_predictor = submodule<Qwen3TTSCodePredictor>("cp");
+struct Qwen3TTSTalkerSubmodule : public nn::Module {
+    Qwen3TTSTextProjection text_projection;
+    nn::Linear codec_head;
+    Qwen3TTSTalkerInner model;
+    Qwen3TTSCodePredictor code_predictor;
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("text_projection", self.text_projection);
+        fn("codec_head", self.codec_head);
+        fn("model", self.model);
+        fn("cp", self.code_predictor);
+    }
 
     void configure(const Qwen3TTSTalkerConfig& cfg);
 };
@@ -153,15 +174,17 @@ struct Qwen3TTSTalkerPrompt {
     int ref_code_frames = 0;
 };
 
-class Qwen3TTSTalkerModel : public nn::Module<Qwen3TTSTalkerModel> {
+class Qwen3TTSTalkerModel : public nn::Module {
 public:
     Qwen3TTSTalkerConfig config;
-    Qwen3TTSSpeakerEncoder* speaker_encoder = nullptr;
-    Qwen3TTSTalkerSubmodule* talker = nullptr;
+    std::optional<Qwen3TTSSpeakerEncoder> speaker_encoder;
+    Qwen3TTSTalkerSubmodule talker;
+
+    NN_MODULE(talker, speaker_encoder)
 
     Qwen3TTSTalkerModel();
     explicit Qwen3TTSTalkerModel(const Qwen3TTSTalkerConfig& cfg);
-    ~Qwen3TTSTalkerModel() override;
+    ~Qwen3TTSTalkerModel();
 
     void configure(const Qwen3TTSTalkerConfig& cfg);
     bool load(const std::string& path, ggml_backend_t backend);
@@ -170,7 +193,7 @@ public:
         const float* audio_24k,
         size_t sample_count,
         ggml_backend_t target_backend,
-        nn::Workspace* workspace,
+        runtime::Workspace* workspace,
         std::vector<float>& out_embedding
     );
 
@@ -181,7 +204,7 @@ public:
         const Qwen3TTSSamplingParams& sampling,
         ggml_backend_t target_backend,
         std::mt19937_64& rng,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         const std::function<void(const int32_t*, int)>& on_frame = nullptr
     );
 

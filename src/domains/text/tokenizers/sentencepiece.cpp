@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <queue>
 
@@ -104,7 +105,7 @@ bool SentencePieceTokenizer::load_from_path(const std::string& path, std::string
     pad_id_ = -1;
     std::fill(std::begin(byte_token_ids_), std::end(byte_token_ids_), -1);
 
-    std::filesystem::path model_path = std::filesystem::u8path(path);
+    std::filesystem::path model_path = io::utf8_to_path(path);
     if (std::filesystem::is_directory(model_path)) {
         model_path /= "tokenizer.model";
     }

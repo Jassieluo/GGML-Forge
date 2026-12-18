@@ -4,6 +4,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include "io/fs.h"
 
 namespace {
 
@@ -93,7 +94,7 @@ int main(int argc, char** argv) {
             uint32_t sample_rate = 0;
             std::string media_error;
             domains::audio::load_wav_mono(
-                std::filesystem::u8path(argv[2]), audio, sample_rate, media_error);
+                io::utf8_to_path(argv[2]), audio, sample_rate, media_error);
             std::string transcript;
             asr_request_params inference = asr_request_default_params();
             inference.language = "zh";

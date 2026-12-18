@@ -1,39 +1,10 @@
 #include "nn/core/parameter.h"
+#include "tensor/tensor.h"
 
 #include <stdexcept>
 #include <utility>
 
 namespace nn {
-
-Layout Layout::identity() {
-    return Layout({});
-}
-
-Layout Layout::permuted(std::initializer_list<int> axes) {
-    return permuted(std::vector<int>(axes));
-}
-
-Layout Layout::permuted(const std::vector<int>& axes) {
-    if (axes.empty()) throw std::invalid_argument("layout permutation cannot be empty");
-    std::vector<bool> seen(axes.size(), false);
-    for (int axis : axes) {
-        if (axis < 0 || static_cast<size_t>(axis) >= axes.size() || seen[static_cast<size_t>(axis)]) {
-            throw std::invalid_argument("layout axes must be a permutation");
-        }
-        seen[static_cast<size_t>(axis)] = true;
-    }
-    bool identity = true;
-    for (size_t i = 0; i < axes.size(); ++i) identity = identity && axes[i] == static_cast<int>(i);
-    return Layout(identity ? std::vector<int>{} : axes);
-}
-
-Shape Layout::logical_shape(const Shape& storage_shape) const {
-    if (is_identity()) return storage_shape;
-    if (axes_.size() != storage_shape.size()) throw std::invalid_argument("layout rank does not match storage shape");
-    Shape result(storage_shape.size());
-    for (size_t i = 0; i < axes_.size(); ++i) result[i] = storage_shape[static_cast<size_t>(axes_[i])];
-    return result;
-}
 
 Parameter::Sensitivity Parameter::default_sensitivity(Usage usage) noexcept {
     switch (usage) {
@@ -50,19 +21,17 @@ Parameter::Sensitivity Parameter::default_sensitivity(Usage usage) noexcept {
 }
 
 Parameter Parameter::required(
-    std::optional<Shape> shape,
+    std::optional<tensor::Shape> shape,
     Usage usage,
-    std::optional<Sensitivity> sensitivity
-) {
+    std::optional<Sensitivity> sensitivity) {
     return Parameter({std::move(shape), Presence::required, usage,
                       sensitivity.value_or(default_sensitivity(usage))});
 }
 
 Parameter Parameter::optional(
-    std::optional<Shape> shape,
+    std::optional<tensor::Shape> shape,
     Usage usage,
-    std::optional<Sensitivity> sensitivity
-) {
+    std::optional<Sensitivity> sensitivity) {
     return Parameter({std::move(shape), Presence::optional, usage,
                       sensitivity.value_or(default_sensitivity(usage))});
 }
@@ -97,18 +66,30 @@ void Parameter::resolve_tie() {
     tensor_ = tied_to_->tensor_;
     logical_shape_ = tied_to_->logical_shape_;
     layout_ = tied_to_->layout_;
+    storage_owner_ = tied_to_->storage_owner_;
 }
 
 void Parameter::bind(ggml_tensor* tensor) {
     if (!tensor) throw std::invalid_argument("parameter tensor cannot be null");
-    Shape shape;
+    tensor::Shape shape;
     const int rank = ggml_n_dims(tensor);
     shape.reserve(static_cast<size_t>(rank));
     for (int dim = 0; dim < rank; ++dim) shape.push_back(tensor->ne[dim]);
     bind(tensor, std::move(shape));
 }
 
-void Parameter::bind(ggml_tensor* tensor, Shape logical_shape, Layout layout) {
+void Parameter::bind(const tensor::Tensor& tensor_val) {
+    if (!tensor_val.defined()) {
+        throw std::invalid_argument("parameter tensor cannot be empty");
+    }
+    bind(tensor_val.raw());
+}
+
+void Parameter::bind(
+    ggml_tensor* tensor,
+    tensor::Shape logical_shape,
+    tensor::Layout layout,
+    std::shared_ptr<const void> owner) {
     if (!tensor) throw std::invalid_argument("parameter tensor cannot be null");
     if (is_bound()) throw std::logic_error("parameter is already bound");
     if (tied_to_) throw std::logic_error("tied parameter must be resolved from its target");
@@ -118,12 +99,14 @@ void Parameter::bind(ggml_tensor* tensor, Shape logical_shape, Layout layout) {
     tensor_ = tensor;
     logical_shape_ = std::move(logical_shape);
     layout_ = std::move(layout);
+    storage_owner_ = std::move(owner);
 }
 
 void Parameter::clear() noexcept {
     tensor_ = nullptr;
     logical_shape_.clear();
-    layout_ = Layout::identity();
+    layout_ = tensor::Layout::identity();
+    storage_owner_.reset();
 }
 
 } // namespace nn

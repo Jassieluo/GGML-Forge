@@ -1,16 +1,11 @@
 #pragma once
 
-#include "nn/core/context.h"
-#include "nn/core/executor.h"
-#include "nn/core/layout.h"
 #include "nn/core/module.h"
 #include "nn/core/module_dict.h"
-#include "nn/core/module_list.h"
 #include "nn/core/parameter.h"
-#include "nn/core/parameter_list.h"
-#include "nn/core/state_dict.h"
-#include "nn/core/types.h"
-#include "nn/core/workspace.h"
+#include "nn/core/reflect.h"
+#include "nn/core/sequential.h"
+
 #include "nn/functional/activation.h"
 #include "nn/functional/attention.h"
 #include "nn/functional/convolution.h"
@@ -21,23 +16,19 @@
 #include "nn/functional/padding.h"
 #include "nn/functional/pooling.h"
 #include "nn/functional/positional.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
-#include "nn/io/source.h"
+
+#include "nn/layers/activation.h"
+#include "nn/layers/attention.h"
 #include "nn/layers/convolution.h"
 #include "nn/layers/embedding.h"
-#include "nn/layers/linear.h"
-#include "nn/layers/rnn.h"
-#include "nn/layers/activation.h"
-#include "nn/layers/normalization.h"
 #include "nn/layers/feedforward.h"
-#include "nn/layers/attention.h"
+#include "nn/layers/linear.h"
+#include "nn/layers/normalization.h"
+#include "nn/layers/rnn.h"
 #include "nn/layers/transformer.h"
-#include "nn/execution/debug_dump.h"
-#include "nn/execution/kv_cache.h"
-#include "nn/execution/static_graph.h"
+
+#include "nn/cache/kv_cache.h"
 #include "nn/diffusion/flow_matching.h"
-#include "nn/schema/model_schema.h"
 
 namespace nn {
 namespace F = functional;

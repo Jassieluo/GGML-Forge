@@ -1,7 +1,11 @@
-#pragma once
+﻿#pragma once
 
+#include "io/state_dict.h"
 #include "nn/nn.h"
 #include "ops/ops.h"
+#include "runtime/workspace.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <array>
 #include <cstdint>
@@ -25,15 +29,15 @@ struct AudioTokenizerConfig {
     float norm_eps = 1e-5f;
 };
 
-struct CodecTransformerLayer : public nn::Module<CodecTransformerLayer> {
-    nn::LayerNorm& norm1 = submodule<nn::LayerNorm>("n1", 1e-5f);
-    nn::LayerNorm& norm2 = submodule<nn::LayerNorm>("n2", 1e-5f);
-    nn::Linear& in_proj = submodule<nn::Linear>("in_proj");
-    nn::Linear& out_proj = submodule<nn::Linear>("out_proj");
-    nn::LayerScale& ls1 = submodule<nn::LayerScale>("ls1", "scale");
-    nn::LayerScale& ls2 = submodule<nn::LayerScale>("ls2", "scale");
-    nn::Linear& ffn0 = submodule<nn::Linear>("ffn0");
-    nn::Linear& ffn2 = submodule<nn::Linear>("ffn2");
+struct CodecTransformerLayer : public nn::Module {
+    nn::LayerNorm norm1{1e-5f};
+    nn::LayerNorm norm2{1e-5f};
+    nn::Linear in_proj;
+    nn::Linear out_proj;
+    nn::LayerScale ls1{"scale"};
+    nn::LayerScale ls2{"scale"};
+    nn::Linear ffn0;
+    nn::Linear ffn2;
 
     int d_model = 256;
     int num_heads = 4;
@@ -45,60 +49,103 @@ struct CodecTransformerLayer : public nn::Module<CodecTransformerLayer> {
     CodecTransformerLayer(int d, int h, int ctx_win, float theta)
         : d_model(d), num_heads(h), head_dim(d / h), context_window(ctx_win), rope_theta(theta) {}
 
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* x,          // [d_model, T]
-        ggml_tensor* pos_tensor, // [T] I32
-        ggml_tensor* mask,       // [T, T] F32 causal+window mask
-        ggml_backend_t selected_backend = nullptr
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("n1", self.norm1);
+        fn("n2", self.norm2);
+        fn("in_proj", self.in_proj);
+        fn("out_proj", self.out_proj);
+        fn("ls1", self.ls1);
+        fn("ls2", self.ls2);
+        fn("ffn0", self.ffn0);
+        fn("ffn2", self.ffn2);
+    }
+
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,          // [T, d_model]
+        const tensor::Tensor& pos_tensor, // [T] I32
+        const tensor::Tensor& mask        // [T, T] F32 causal+window mask
     );
 };
 
-struct CodecProjectedTransformer : public nn::Module<CodecProjectedTransformer> {
-    nn::Linear& input_proj = submodule<nn::Linear>("in_proj");
-    nn::Linear& output_proj = submodule<nn::Linear>("out_proj");
-    nn::ModuleList<CodecTransformerLayer>& layers =
-        submodule<nn::ModuleList<CodecTransformerLayer>>("l");
+struct CodecProjectedTransformer : public nn::Module {
+    nn::Linear input_proj;
+    nn::Linear output_proj;
+    std::vector<CodecTransformerLayer> layers;
 
     int d_model = 256;
     int num_heads = 4;
     int context_window = 500;
     float rope_theta = 10000.0f;
 
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("in_proj", self.input_proj);
+        fn("out_proj", self.output_proj);
+        fn("l", self.layers);
+    }
+
     void configure(int num_layers, int d, int heads, int ctx_win, float theta);
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* x, // [in_dim, T]
-        ggml_backend_t selected_backend = nullptr
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x // [T, in_dim]
     );
 };
 
-struct RLFQStage : public nn::Module<RLFQStage> {
-    nn::Linear& in_proj = submodule<nn::Linear>("in");
-    nn::Linear& out_proj = submodule<nn::Linear>("out");
-    nn::Parameter& codebook = parameter("cb", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::embedding_weight));
+struct RLFQStage : public nn::Module {
+    nn::Linear in_proj;
+    nn::Linear out_proj;
+    nn::Parameter codebook = nn::Parameter::required(
+        std::nullopt, nn::Parameter::Usage::embedding_weight);
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("in", self.in_proj);
+        fn("out", self.out_proj);
+        fn("cb", self.codebook);
+    }
 };
 
-struct ResidualLFQ : public nn::Module<ResidualLFQ> {
-    nn::Linear& input_proj = submodule<nn::Linear>("in");
-    nn::Linear& output_proj = submodule<nn::Linear>("out");
-    nn::ModuleList<RLFQStage>& quantizers = submodule<nn::ModuleList<RLFQStage>>("q");
+struct ResidualLFQ : public nn::Module {
+    nn::Linear input_proj;
+    nn::Linear output_proj;
+    std::vector<RLFQStage> quantizers;
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("in", self.input_proj);
+        fn("out", self.output_proj);
+        fn("q", self.quantizers);
+    }
 
     void configure(int n_vq);
 };
 
-class MossAudioTokenizerModel : public nn::Module<MossAudioTokenizerModel> {
+class MossAudioTokenizerModel : public nn::Module {
 public:
     AudioTokenizerConfig config;
 
     // 4 projected transformers in encoder (stage indices 1, 3, 5, 7) and 4 in decoder (1, 3, 5, 7)
-    CodecProjectedTransformer* enc[4] = {};
-    CodecProjectedTransformer* dec[4] = {};
-    ResidualLFQ* quantizer = nullptr;
+    std::array<CodecProjectedTransformer, 4> enc;
+    std::array<CodecProjectedTransformer, 4> dec;
+    ResidualLFQ quantizer;
 
     MossAudioTokenizerModel();
     explicit MossAudioTokenizerModel(const AudioTokenizerConfig& cfg);
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("enc1", self.enc[0]);
+        fn("enc3", self.enc[1]);
+        fn("enc5", self.enc[2]);
+        fn("enc7", self.enc[3]);
+        fn("q", self.quantizer);
+        fn("dec1", self.dec[0]);
+        fn("dec3", self.dec[1]);
+        fn("dec5", self.dec[2]);
+        fn("dec7", self.dec[3]);
+    }
 
     void configure(const AudioTokenizerConfig& cfg);
     bool load(
@@ -115,7 +162,7 @@ public:
         int& out_frames,
         int nq = 16,
         ggml_backend_t selected_backend = nullptr,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         const std::string& dump_dir = {});
 
     // Decode [n_frames, n_vq] row-major codes -> 48 kHz stereo waveform [2 * T] (interleaved L,R)
@@ -127,14 +174,14 @@ public:
         int nq = 16,
         bool downmix_mono = true,
         ggml_backend_t selected_backend = nullptr,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         const std::string& dump_dir = {});
 
 private:
     bool loaded_ = false;
     ggml_backend_t backend_ = nullptr;
     ggml_backend_t encode_backend_ = nullptr;
-    std::shared_ptr<const nn::StateDict> weights_;
+    std::shared_ptr<const io::StateDict> weights_;
 
     // Cached host FP32 copies of small RLFQ weights (~3.2 MB total) for exact FP32 encode/decode
     struct HostStage {

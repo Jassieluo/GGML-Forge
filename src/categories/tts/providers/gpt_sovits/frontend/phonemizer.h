@@ -24,7 +24,7 @@
 
 typedef struct ggml_backend* ggml_backend_t;
 
-namespace nn {
+namespace runtime {
     class Workspace;
 }
 
@@ -89,7 +89,7 @@ private:
     EnWordSegmenter en_word_segmenter;
 
     ggml_backend_t frontend_cpu_backend_ = nullptr;
-    std::unique_ptr<nn::Workspace> frontend_cpu_workspace_;
+    std::unique_ptr<runtime::Workspace> frontend_cpu_workspace_;
     bool owns_ops_hook_ = false;
     std::unique_ptr<gpt_sovits::G2pEnModel> g2p_en_model_;
     std::unique_ptr<gpt_sovits::G2pEnRunner> g2p_en_runner_;

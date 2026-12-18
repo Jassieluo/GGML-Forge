@@ -1,30 +1,34 @@
 #include "shared/sampling.h"
 #include "providers/indextts/models/unified_voice.h"
 
-#include "ggml-alloc.h"
 #include "gguf.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/fs.h"
+#include "io/gguf.h"
+#include "io/load.h"
+#include "nn/functional/attention.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/policy.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace indextts {
 namespace {
 
-class FilteredSource final : public nn::io::Source {
+class FilteredSource final : public io::Source {
 public:
-    FilteredSource(nn::io::Source& inner, const std::unordered_set<size_t>& excluded)
+    FilteredSource(io::Source& inner, const std::unordered_set<size_t>& excluded)
         : inner_(inner) {
         const size_t n = inner_.size();
         map_.reserve(n);
@@ -37,7 +41,7 @@ public:
     }
 
     size_t size() const override { return map_.size(); }
-    const nn::io::TensorInfo& info(size_t index) const override {
+    const io::TensorInfo& info(size_t index) const override {
         return inner_.info(map_.at(index));
     }
     std::optional<size_t> find(std::string_view name) const override {
@@ -50,15 +54,15 @@ public:
     }
 
 private:
-    nn::io::Source& inner_;
+    io::Source& inner_;
     std::vector<size_t> map_;
     std::unordered_map<std::string, size_t> by_name_;
 };
 
 void dump_f32_file(const std::string& dir, const std::string& name, const float* data, size_t n) {
     if (dir.empty() || !data || n == 0) return;
-    std::filesystem::create_directories(std::filesystem::u8path(dir));
-    std::ofstream f(std::filesystem::u8path(dir) / name, std::ios::binary);
+    std::filesystem::create_directories(io::utf8_to_path(dir));
+    std::ofstream f(io::utf8_to_path(dir) / name, std::ios::binary);
     if (f) f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n * sizeof(float)));
 }
 
@@ -134,9 +138,10 @@ struct IndexUnifiedVoiceModel::DecodeScratch {
     int vocab_mel = 8194;
     std::unique_ptr<nn::KVCache> kv;
 
-    nn::StaticGraph graph;
-    ggml_tensor* in_x = nullptr;   // F32 [dim, 1]
-    ggml_tensor* ctrl = nullptr;   // I32 [2]: pos_id, valid_len
+    runtime::Graph graph;
+    tensor::Tensor in_x;       // F32 [1, dim]
+    tensor::Tensor ctrl;       // I32 [2]: pos_id, valid_len
+    tensor::Tensor out_logits; // F32 [1, vocab_mel]
 
     ~DecodeScratch() {
         graph.reset();
@@ -158,59 +163,72 @@ struct IndexUnifiedVoiceModel::DecodeScratch {
             return false;
         }
 
-        const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        if (!graph.init(b, policy, 32 * 1024 * 1024)) return false;
-        in_x = graph.add_input<float>("uv.in_x", {dim, 1});
-        ctrl = graph.add_input<int32_t>("uv.ctrl", {2});
-        if (!graph.allocate_inputs()) return false;
+        const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(backend);
+        tensor::Context ctx(b, policy);
+        in_x = ctx.input<float>("uv.in_x", {1, dim});
+        ctrl = ctx.input<int32_t>("uv.ctrl", {2});
+        const tensor::Tensor pos_view = ctrl.slice(0, 0, 1);
+        const tensor::Tensor len_view = ctrl.slice(0, 1, 2);
 
-        nn::Context& ctx = graph.context();
-        ggml_context* gctx = ctx.native_handle();
-        ggml_tensor* pos_view = ggml_view_1d(gctx, ctrl, 1, 0);
-        ggml_tensor* len_view = ggml_view_1d(gctx, ctrl, 1, sizeof(int32_t));
-
-        ggml_tensor* h = in_x;
+        tensor::Tensor h = in_x;
         for (size_t i = 0; i < owner.blocks.size(); ++i) {
             h = owner.blocks[i].forward_decode(
-                ctx, h, *kv, static_cast<int>(i), pos_view, len_view, backend);
+                ctx, h, *kv, static_cast<int>(i), pos_view, len_view);
         }
         h = owner.ln_f.forward(ctx, h);
         h = owner.final_norm.forward(ctx, h);
-        ggml_tensor* out_logits = owner.mel_head.forward(ctx, h);
+        out_logits = owner.mel_head.forward(ctx, h);
 
-        return graph.compile(out_logits, 8192, nullptr, true);
+        runtime::Executor executor(b, nullptr, policy);
+        graph = executor.build(ctx, out_logits, {.persistent = true});
+        return graph.is_valid();
     }
 
     void run_step(const float* emb_f32, int pos_id, int valid_len, float* dst_logits) {
         const int32_t cvals[2] = {pos_id, valid_len};
         graph.set_input(in_x, emb_f32, static_cast<size_t>(dim));
         graph.set_input(ctrl, cvals, 2);
-        graph.compute_and_read(dst_logits, static_cast<size_t>(vocab_mel));
+        graph.run();
+        graph.read_output(out_logits, dst_logits, static_cast<size_t>(vocab_mel));
     }
 };
 
-ggml_tensor* EmoConformerAttn::forward(nn::Context& context, ggml_tensor* x, ggml_tensor* pos_emb) {
+tensor::Tensor EmoConformerAttn::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x,
+    const tensor::Tensor& pos_emb
+) {
     ggml_context* ctx = context.native_handle();
-    const int64_t T = x->ne[1];
+    const int64_t T = x.size(0);
     const float inv_sqrt_dk = 1.0f / std::sqrt(static_cast<float>(d_k));
 
-    ggml_tensor* q_h = ggml_reshape_3d(ctx, q.forward(context, x), d_k, n_head, T);
-    ggml_tensor* k_h = ggml_reshape_3d(ctx, k.forward(context, x), d_k, n_head, T);
-    ggml_tensor* v_h = ggml_reshape_3d(ctx, v.forward(context, x), d_k, n_head, T);
-    ggml_tensor* p_h = ggml_reshape_3d(ctx, pos.forward(context, pos_emb), d_k, n_head, T);
+    const tensor::Tensor q_h = q.forward(context, x).reshape({T, n_head, d_k});
+    const tensor::Tensor k_h = k.forward(context, x).reshape({T, n_head, d_k});
+    const tensor::Tensor v_h = v.forward(context, x).reshape({T, n_head, d_k});
+    const tensor::Tensor p_h = pos.forward(context, pos_emb).reshape({T, n_head, d_k});
 
-    // Note ConformerEncoder RelPositionMultiHeadedAttention adds pbu/pbv on [T, H, D], then transposes to [D, T, H].
     ggml_tensor* pbu_f32 = (pbu.tensor()->type == GGML_TYPE_F32)
         ? pbu.tensor() : ggml_cast(ctx, pbu.tensor(), GGML_TYPE_F32);
     ggml_tensor* pbv_f32 = (pbv.tensor()->type == GGML_TYPE_F32)
         ? pbv.tensor() : ggml_cast(ctx, pbv.tensor(), GGML_TYPE_F32);
-    ggml_tensor* u3 = ggml_reshape_3d(ctx, pbu_f32, d_k, n_head, 1);
-    ggml_tensor* v3 = ggml_reshape_3d(ctx, pbv_f32, d_k, n_head, 1);
-    ggml_tensor* q_u = ggml_cont(ctx, ggml_permute(ctx, ggml_add(ctx, q_h, u3), 0, 2, 1, 3)); // [d_k, T, n_head]
-    ggml_tensor* q_v = ggml_cont(ctx, ggml_permute(ctx, ggml_add(ctx, q_h, v3), 0, 2, 1, 3));
-    ggml_tensor* K = ggml_cont(ctx, ggml_permute(ctx, k_h, 0, 2, 1, 3));
-    ggml_tensor* P = ggml_cont(ctx, ggml_permute(ctx, p_h, 0, 2, 1, 3));
-    ggml_tensor* V = ggml_cont(ctx, ggml_permute(ctx, v_h, 0, 2, 1, 3));
+    const tensor::Tensor u_t = tensor::Tensor::from_ggml(
+        context, ggml_reshape_3d(ctx, pbu_f32, d_k, n_head, 1), {1, n_head, d_k});
+    const tensor::Tensor v_t = tensor::Tensor::from_ggml(
+        context, ggml_reshape_3d(ctx, pbv_f32, d_k, n_head, 1), {1, n_head, d_k});
+
+    ggml_tensor* q_u_raw = ggml_add(ctx, q_h.as_ggml_3d(), u_t.as_ggml_3d());
+    ggml_tensor* q_v_raw = ggml_add(ctx, q_h.as_ggml_3d(), v_t.as_ggml_3d());
+    ggml_tensor* q_u = tensor::Tensor::from_ggml(context, q_u_raw, {T, n_head, d_k})
+                           .permute({1, 0, 2})
+                           .contiguous()
+                           .as_ggml_3d();
+    ggml_tensor* q_v = tensor::Tensor::from_ggml(context, q_v_raw, {T, n_head, d_k})
+                           .permute({1, 0, 2})
+                           .contiguous()
+                           .as_ggml_3d();
+    ggml_tensor* K = k_h.permute({1, 0, 2}).contiguous().as_ggml_3d();
+    ggml_tensor* P = p_h.permute({1, 0, 2}).contiguous().as_ggml_3d();
+    ggml_tensor* V = v_h.permute({1, 0, 2}).contiguous().as_ggml_3d();
 
     ggml_tensor* ac = ggml_mul_mat(ctx, K, q_u); // [T(k), T(q), n_head]
     ggml_tensor* bd = ggml_mul_mat(ctx, P, q_v); // Note: upstream comments out rel_shift!
@@ -218,137 +236,139 @@ ggml_tensor* EmoConformerAttn::forward(nn::Context& context, ggml_tensor* x, ggm
     ggml_tensor* probs = ggml_soft_max(ctx, scores);
 
     ggml_tensor* V_t = ggml_cont(ctx, ggml_permute(ctx, V, 1, 0, 2, 3)); // [T, d_k, n_head]
-    ggml_tensor* ctx_v = ggml_mul_mat(ctx, V_t, probs); // [d_k, T, n_head]
-    ctx_v = ggml_cont(ctx, ggml_permute(ctx, ctx_v, 0, 2, 1, 3)); // [d_k, n_head, T]
-    return out.forward(context, ggml_reshape_2d(ctx, ctx_v, n_head * d_k, T));
+    ggml_tensor* ctx_v = ggml_mul_mat(ctx, V_t, probs);                   // GGML [d_k, T, n_head] -> PyTorch [n_head, T, d_k]
+    const tensor::Tensor merged = tensor::Tensor::from_ggml(context, ctx_v, {n_head, T, d_k})
+                                      .permute({1, 0, 2})
+                                      .contiguous()
+                                      .reshape({T, static_cast<int64_t>(n_head) * d_k});
+    return out.forward(context, merged);
 }
 
-ggml_tensor* EmoConformerConv::forward(nn::Context& context, ggml_tensor* x, ggml_backend_t backend) {
-    (void)backend;
-    ggml_context* ctx = context.native_handle();
-    const int64_t T = x->ne[1];
-    ggml_tensor* h_lc = ggml_cont(ctx, ggml_transpose(ctx, x)); // [T, D]
-    h_lc = pw1.forward_lcn(context, h_lc); // [T, 2*D]
-    ggml_tensor* h_cl = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [2*D, T]
-    ggml_tensor* a = ggml_view_2d(ctx, h_cl, dim, T, h_cl->nb[1], 0);
-    ggml_tensor* b = ggml_view_2d(ctx, h_cl, dim, T, h_cl->nb[1], static_cast<size_t>(dim) * sizeof(float));
-    ggml_tensor* glu = ggml_mul(ctx, a, ggml_sigmoid(ctx, b));
-    h_lc = ggml_cont(ctx, ggml_transpose(ctx, glu)); // [T, D]
-    h_lc = dw.forward_lcn(context, h_lc);
-    ggml_tensor* h = ln.forward(context, ggml_cont(ctx, ggml_transpose(ctx, h_lc))); // [D, T]
-    h = ggml_silu(ctx, h);
-    h_lc = pw2.forward_lcn(context, ggml_cont(ctx, ggml_transpose(ctx, h)));
-    return ggml_cont(ctx, ggml_transpose(ctx, h_lc));
+tensor::Tensor EmoConformerConv::forward(tensor::Context& context, const tensor::Tensor& x) {
+    const tensor::Tensor h_cl = pw1.forward(context, x.transpose(0, 1).contiguous()); // [2*D, T]
+    const tensor::Tensor h_td = h_cl.transpose(0, 1).contiguous();                  // [T, 2*D]
+    const tensor::Tensor a = h_td.slice(1, 0, dim).contiguous();
+    const tensor::Tensor b = h_td.slice(1, dim, 2 * dim).contiguous();
+    const tensor::Tensor glu = a * b.sigmoid();                                     // [T, D]
+    const tensor::Tensor dw_cl = dw.forward(context, glu.transpose(0, 1).contiguous());
+    const tensor::Tensor normed = ln.forward(context, dw_cl.transpose(0, 1).contiguous()).silu();
+    return pw2.forward(context, normed.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
 }
 
-ggml_tensor* EmoConformerLayer::forward(nn::Context& context, ggml_tensor* x, ggml_tensor* pos_emb, ggml_backend_t backend) {
-    ggml_context* ctx = context.native_handle();
-    x = ggml_add(ctx, x, sa.forward(context, nm.forward(context, x), pos_emb));
-    x = ggml_add(ctx, x, cm.forward(context, nc.forward(context, x), backend));
-    x = ggml_add(ctx, x, ff.forward(context, nf.forward(context, x)));
+tensor::Tensor EmoConformerLayer::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x_in,
+    const tensor::Tensor& pos_emb
+) {
+    tensor::Tensor x = x_in + sa.forward(context, nm.forward(context, x_in), pos_emb);
+    x = x + cm.forward(context, nc.forward(context, x));
+    x = x + ff.forward(context, nf.forward(context, x));
     return no.forward(context, x);
 }
 
-ggml_tensor* EmoPerceiverLayer::forward(nn::Context& context, ggml_tensor* latents, ggml_tensor* ctx_feat) {
-    ggml_context* ctx = context.native_handle();
-    const int64_t N_q = latents->ne[1];
+tensor::Tensor EmoPerceiverLayer::forward(
+    tensor::Context& context,
+    const tensor::Tensor& latents_in,
+    const tensor::Tensor& ctx_feat
+) {
+    const int64_t N_q = latents_in.size(0);
     // cross_attn_include_queries=True
-    ggml_tensor* full_ctx = ggml_concat(ctx, latents, ctx_feat, 1); // [1024, 1 + T']
-    const int64_t N_k = full_ctx->ne[1];
+    const tensor::Tensor full_ctx = tensor::Tensor::cat({latents_in, ctx_feat}, 0); // [1 + T', 1024]
+    const int64_t N_k = full_ctx.size(0);
     const int dim_inner = heads * dim_head; // 256
     const float scale = 1.0f / std::sqrt(static_cast<float>(dim_head));
 
-    ggml_tensor* q_proj = ggml_reshape_3d(ctx, q.forward(context, latents), dim_head, heads, N_q);
-    ggml_tensor* kv_proj = kv.forward(context, full_ctx); // [512, N_k]
-    ggml_tensor* k_proj = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, kv_proj, dim_inner, N_k, kv_proj->nb[1], 0)), dim_head, heads, N_k);
-    ggml_tensor* v_proj = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, kv_proj, dim_inner, N_k, kv_proj->nb[1], static_cast<size_t>(dim_inner) * sizeof(float))), dim_head, heads, N_k);
+    const tensor::Tensor Q = q.forward(context, latents_in).reshape({N_q, heads, dim_head}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor kv_proj = kv.forward(context, full_ctx); // [N_k, 512]
+    const tensor::Tensor K = kv_proj.slice(1, 0, dim_inner).contiguous().reshape({N_k, heads, dim_head}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor V = kv_proj.slice(1, dim_inner, 2 * dim_inner).contiguous().reshape({N_k, heads, dim_head}).permute({1, 0, 2}).contiguous();
 
-    ggml_tensor* Q = ggml_cont(ctx, ggml_permute(ctx, q_proj, 0, 2, 1, 3));
-    ggml_tensor* K = ggml_cont(ctx, ggml_permute(ctx, k_proj, 0, 2, 1, 3));
-    ggml_tensor* V = ggml_cont(ctx, ggml_permute(ctx, v_proj, 0, 2, 1, 3));
-    ggml_tensor* probs = ggml_soft_max(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, K, Q), scale));
-    ggml_tensor* att = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_permute(ctx, V, 1, 0, 2, 3)), probs);
-    att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim_inner, N_q);
-    latents = ggml_add(ctx, latents, out.forward(context, att));
+    const tensor::Tensor att = nn::functional::attention(context, Q, K, V, {}, nullptr, scale, -1)
+                                   .permute({1, 0, 2})
+                                   .contiguous()
+                                   .reshape({N_q, dim_inner});
+    const tensor::Tensor latents = latents_in + out.forward(context, att);
 
     // GEGLU FFN: perceiver.py::GEGLU splits [first=x, second=gate] -> F.gelu(gate) * x
-    ggml_tensor* ff_h = ff1.forward(context, latents);
-    const int64_t half_ff = ff_h->ne[0] / 2;
-    ggml_tensor* ff_x = ggml_cont(ctx, ggml_view_2d(ctx, ff_h, half_ff, N_q, ff_h->nb[1], 0));
-    ggml_tensor* ff_gate = ggml_cont(ctx, ggml_view_2d(
-        ctx, ff_h, half_ff, N_q, ff_h->nb[1], static_cast<size_t>(half_ff) * ff_h->nb[0]));
-    ggml_tensor* act = ggml_mul(ctx, ff_x, ggml_gelu_erf(ctx, ff_gate));
-    return ggml_add(ctx, latents, ff2.forward(context, act));
+    const tensor::Tensor ff_h = ff1.forward(context, latents);
+    const int64_t half_ff = ff_h.size(1) / 2;
+    const tensor::Tensor ff_x = ff_h.slice(1, 0, half_ff).contiguous();
+    const tensor::Tensor ff_gate = ff_h.slice(1, half_ff, half_ff * 2).contiguous();
+    nn::GELU gelu(false);
+    const tensor::Tensor act = ff_x * gelu.forward(context, ff_gate);
+    return latents + ff2.forward(context, act);
 }
 
-ggml_tensor* GPT2Block::forward_full(
-    nn::Context& context, ggml_tensor* x, ggml_tensor* mask, nn::KVCache* kv, int layer_idx, ggml_backend_t backend
+tensor::Tensor GPT2Block::forward_full(
+    tensor::Context& context,
+    const tensor::Tensor& x_in,
+    const tensor::Tensor& mask,
+    nn::KVCache* kv,
+    int layer_idx
 ) {
-    ggml_context* ctx = context.native_handle();
-    const int64_t S = x->ne[1];
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    const int64_t S = x_in.size(0);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    ggml_tensor* h = ln1.forward(context, x);
-    ggml_tensor* qkv = c_attn.forward(context, h); // [3*dim, S]
-    ggml_tensor* q_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, S, qkv->nb[1], 0));
-    ggml_tensor* k_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, S, qkv->nb[1], static_cast<size_t>(dim) * sizeof(float)));
-    ggml_tensor* v_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, S, qkv->nb[1], static_cast<size_t>(2) * dim * sizeof(float)));
+    const tensor::Tensor h = ln1.forward(context, x_in);
+    const tensor::Tensor qkv = c_attn.forward(context, h); // [S, 3*dim]
+    const tensor::Tensor Q = qkv.slice(1, 0, dim).contiguous().reshape({S, n_head, head_dim}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor K = qkv.slice(1, dim, 2 * dim).contiguous().reshape({S, n_head, head_dim}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor V = qkv.slice(1, 2 * dim, 3 * dim).contiguous().reshape({S, n_head, head_dim}).permute({1, 0, 2}).contiguous();
 
-    ggml_tensor* Q = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, q_raw, head_dim, n_head, S), 0, 2, 1, 3));
-    ggml_tensor* K = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, k_raw, head_dim, n_head, S), 0, 2, 1, 3));
-    ggml_tensor* V = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v_raw, head_dim, n_head, S), 0, 2, 1, 3));
-
-    ggml_tensor* att = kv
+    tensor::Tensor att = kv
         ? kv->prefill_attention(context, layer_idx, Q, K, V, scale, mask)
-        : ggml_ops_attention(ctx, Q, K, V, mask, nullptr, scale, -1, backend);
-    att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim, S);
-    x = ggml_add(ctx, x, c_proj.forward(context, att));
+        : nn::functional::attention(context, Q, K, V, mask, nullptr, scale, -1);
+    att = att.permute({1, 0, 2}).contiguous().reshape({S, dim});
+    const tensor::Tensor x = x_in + c_proj.forward(context, att);
 
-    ggml_tensor* h2 = ln2.forward(context, x);
-    ggml_tensor* m = ggml_gelu(ctx, fc.forward(context, h2));
-    return ggml_add(ctx, x, fcp.forward(context, m));
+    const tensor::Tensor h2 = ln2.forward(context, x);
+    const tensor::Tensor m = fc.forward(context, h2).gelu();
+    return x + fcp.forward(context, m);
 }
 
-ggml_tensor* GPT2Block::forward_decode(
-    nn::Context& context, ggml_tensor* x, nn::KVCache& kv, int layer_idx,
-    ggml_tensor* pos_tensor, ggml_tensor* valid_len_tensor, ggml_backend_t backend
+tensor::Tensor GPT2Block::forward_decode(
+    tensor::Context& context,
+    const tensor::Tensor& x_in,
+    nn::KVCache& kv,
+    int layer_idx,
+    const tensor::Tensor& pos_tensor,
+    const tensor::Tensor& valid_len_tensor
 ) {
-    ggml_context* ctx = context.native_handle();
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    ggml_tensor* h = ln1.forward(context, x);
-    ggml_tensor* qkv = c_attn.forward(context, h);
-    ggml_tensor* q_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, 1, qkv->nb[1], 0));
-    ggml_tensor* k_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, 1, qkv->nb[1], static_cast<size_t>(dim) * sizeof(float)));
-    ggml_tensor* v_raw = ggml_cont(ctx, ggml_view_2d(ctx, qkv, dim, 1, qkv->nb[1], static_cast<size_t>(2) * dim * sizeof(float)));
+    const tensor::Tensor h = ln1.forward(context, x_in);
+    const tensor::Tensor qkv = c_attn.forward(context, h); // [1, 3*dim]
+    const tensor::Tensor Q = qkv.slice(1, 0, dim).contiguous().reshape({1, n_head, head_dim}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor K = qkv.slice(1, dim, 2 * dim).contiguous().reshape({1, n_head, head_dim}).permute({1, 0, 2}).contiguous();
+    const tensor::Tensor V = qkv.slice(1, 2 * dim, 3 * dim).contiguous().reshape({1, n_head, head_dim}).permute({1, 0, 2}).contiguous();
 
-    ggml_tensor* Q = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, q_raw, head_dim, n_head, 1), 0, 2, 1, 3));
-    ggml_tensor* K = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, k_raw, head_dim, n_head, 1), 0, 2, 1, 3));
-    ggml_tensor* V = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v_raw, head_dim, n_head, 1), 0, 2, 1, 3));
+    tensor::Tensor att = kv.decode_attention(
+        context, layer_idx, Q, K, V, pos_tensor, valid_len_tensor, scale, {});
+    att = att.permute({1, 0, 2}).contiguous().reshape({1, dim});
+    const tensor::Tensor x = x_in + c_proj.forward(context, att);
 
-    ggml_tensor* att = kv.decode_attention(
-        context, layer_idx, Q, K, V, pos_tensor, valid_len_tensor, scale, nullptr);
-    att = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, att, 0, 2, 1, 3)), dim, 1);
-    x = ggml_add(ctx, x, c_proj.forward(context, att));
-
-    ggml_tensor* h2 = ln2.forward(context, x);
-    ggml_tensor* m = ggml_gelu(ctx, fc.forward(context, h2));
-    return ggml_add(ctx, x, fcp.forward(context, m));
+    const tensor::Tensor h2 = ln2.forward(context, x);
+    const tensor::Tensor m = fc.forward(context, h2).gelu();
+    return x + fcp.forward(context, m);
 }
 
 IndexUnifiedVoiceModel::IndexUnifiedVoiceModel(const UnifiedVoiceConfig& cfg)
-    : ec_norm(submodule<nn::LayerNorm>("ec_norm", cfg.norm_eps)),
-      ln_f(submodule<nn::LayerNorm>("ln_f", cfg.norm_eps)),
-      final_norm(submodule<nn::LayerNorm>("fn", cfg.norm_eps)),
+    : ec_norm(cfg.norm_eps),
+      ln_f(cfg.norm_eps),
+      final_norm(cfg.norm_eps),
       cfg_(cfg) {
     ec_conv.stride_width = 2; ec_conv.stride_height = 2;
     ec_conv.padding_width = 0; ec_conv.padding_height = 0;
+    ec_layers.reserve(static_cast<size_t>(std::max(0, cfg_.emo_conf_layers)));
     for (int i = 0; i < cfg_.emo_conf_layers; ++i) {
         ec_layers.emplace_back(cfg_.emo_conf_dim, cfg_.emo_conf_heads);
     }
+    ep_layers.reserve(static_cast<size_t>(std::max(0, cfg_.emo_perc_layers)));
     for (int i = 0; i < cfg_.emo_perc_layers; ++i) {
         ep_layers.emplace_back(cfg_.emo_perc_heads, cfg_.emo_perc_head_dim);
     }
+    blocks.reserve(static_cast<size_t>(std::max(0, cfg_.num_layers)));
     for (int i = 0; i < cfg_.num_layers; ++i) {
         blocks.emplace_back(cfg_.model_dim, cfg_.num_heads, cfg_.norm_eps);
     }
@@ -362,7 +382,7 @@ bool IndexUnifiedVoiceModel::load(const std::string& gguf_path, ggml_backend_t b
     if (!backend) return false;
     scratch_.reset();
     try {
-        nn::io::GGUFSource source(gguf_path);
+        io::GGUFSource source(gguf_path);
 
         nn::HostEmbeddingTable t_espk;
         nn::HostEmbeddingTable t_evec;
@@ -387,15 +407,14 @@ bool IndexUnifiedVoiceModel::load(const std::string& gguf_path, ggml_backend_t b
             t_evec.read_row_f32(r, emo_vec_host_.data() + static_cast<size_t>(r) * t_evec.dim());
         }
 
-        std::unordered_set<size_t> excluded{*i0, *i1, *i2, *i3, *i4, *i5, *i6};
+        const std::unordered_set<size_t> excluded{*i0, *i1, *i2, *i3, *i4, *i5, *i6};
         FilteredSource filtered(source, excluded);
-        nn::io::LoadResult loaded = nn::io::load_into(*this, filtered, backend);
+        const io::LoadResult loaded = io::load_into(*this, filtered, backend);
         if (!loaded) {
             std::cerr << "[IndexTTS GPT] load_into failed: " << loaded.error << std::endl;
             return false;
         }
-        weights_ = loaded.state;
-        this->to(backend);
+        this->set_backend(backend);
         backend_ = backend;
         loaded_ = true;
         return true;
@@ -409,62 +428,57 @@ std::vector<float> IndexUnifiedVoiceModel::compute_emovec(
     const float* w2v_feat_1024,
     int n_frames,
     ggml_backend_t backend,
-    nn::Workspace* workspace
+    runtime::Workspace* workspace
 ) const {
     if (!loaded_ || !w2v_feat_1024 || n_frames < 3) return {};
     ggml_backend_t target = backend ? backend : backend_;
 
-    nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
+    runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(target);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context context(32 * 1024 * 1024, target);
-    context.set_compute_policy(policy);
+    tensor::Context context(target, policy);
+    tensor::Context::BackendGuard guard = context.use_backend(target);
     ggml_context* ctx = context.native_handle();
 
-    // w2v_feat_1024: [1024, T] -> Conv2dSubsampling2 expects [W=1024, H=T, C=1, B=1]
-    ggml_tensor* feat = context.constant<float>(
-        "ev.w2v", {1024, n_frames, 1, 1},
-        nn::data::copy(w2v_feat_1024, static_cast<size_t>(n_frames) * 1024));
+    // w2v_feat_1024: [n_frames, 1024] -> Conv2dSubsampling2 expects [B=1, C=1, H=n_frames, W=1024]
+    const tensor::Tensor feat = context.constant<float>(
+        "ev.w2v", {1, 1, n_frames, 1024},
+        std::span<const float>(w2v_feat_1024, static_cast<size_t>(n_frames) * 1024));
 
-    auto* self = const_cast<IndexUnifiedVoiceModel*>(this);
-    ggml_tensor* c = ggml_relu(ctx, self->ec_conv.forward(context, feat)); // [511, t', 512, 1]
-    const int64_t tp = c->ne[1];
-    // Permute [511, t', 512, 1] -> [511, 512, t', 1] -> [261632, t']
-    ggml_tensor* flat = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, c, 0, 2, 1, 3)), c->ne[0] * c->ne[2], tp);
-    ggml_tensor* x = self->ec_out.forward(context, flat); // [512, tp]
-    x = ggml_scale(ctx, x, std::sqrt(static_cast<float>(cfg_.emo_conf_dim)));
+    IndexUnifiedVoiceModel* self = const_cast<IndexUnifiedVoiceModel*>(this);
+    const tensor::Tensor c = self->ec_conv.forward(context, feat).relu(); // [1, 512, tp, 511]
+    const int64_t tp = c.size(2);
+    // Squeeze B=1 -> [512, tp, 511] -> permute {1, 0, 2} -> [tp, 512, 511] -> [tp, 512*511]
+    const tensor::Tensor flat = c.squeeze(0).permute({1, 0, 2}).contiguous().reshape({tp, c.size(1) * c.size(3)});
+    tensor::Tensor x = self->ec_out.forward(context, flat) * std::sqrt(static_cast<float>(cfg_.emo_conf_dim)); // [tp, 512]
 
-    ggml_tensor* pe_all = self->ec_pe.tensor(); // [512, 5000]
-    ggml_tensor* pos_emb = ggml_cont(ctx, ggml_view_2d(ctx, pe_all, cfg_.emo_conf_dim, tp, pe_all->nb[1], 0));
+    ggml_tensor* pe_raw = self->ec_pe.tensor(); // GGML [512, 5000]
+    const tensor::Tensor pe_all = context.wrap(pe_raw, {pe_raw->ne[1], cfg_.emo_conf_dim});
+    const tensor::Tensor pos_emb = pe_all.slice(0, 0, tp).contiguous();
 
     for (size_t i = 0; i < self->ec_layers.size(); ++i) {
-        x = self->ec_layers[i].forward(context, x, pos_emb, target);
+        x = self->ec_layers[i].forward(context, x, pos_emb);
     }
-    x = self->ec_norm.forward(context, x); // [512, tp]
+    x = self->ec_norm.forward(context, x); // [tp, 512]
 
     // PerceiverResampler
-    ggml_tensor* ctx_feat = self->ep_pc.forward(context, x); // [1024, tp]
-    ggml_tensor* latents = (self->ep_lat.tensor()->type == GGML_TYPE_F32)
-        ? self->ep_lat.tensor() : ggml_cast(ctx, self->ep_lat.tensor(), GGML_TYPE_F32); // [1024, 1]
+    const tensor::Tensor ctx_feat = self->ep_pc.forward(context, x); // [tp, 1024]
+    ggml_tensor* ep_lat_raw = self->ep_lat.tensor();
+    ggml_tensor* ep_lat_f32 = (ep_lat_raw->type == GGML_TYPE_F32)
+        ? ep_lat_raw : ggml_cast(ctx, ep_lat_raw, GGML_TYPE_F32);
+    tensor::Tensor latents = context.wrap(ep_lat_f32, {1, 1024});
     for (size_t i = 0; i < self->ep_layers.size(); ++i) {
         latents = self->ep_layers[i].forward(context, latents, ctx_feat);
     }
     // Perceiver RMSNorm: F.normalize(latents) * sqrt(1024) * gamma == ggml_rms_norm(1e-12f) * gamma
-    latents = ggml_mul(ctx, ggml_rms_norm(ctx, latents, 1e-12f), self->ep_gamma.tensor());
-    ggml_tensor* emovec = self->emo_layer.forward(
-        context, self->emovec_layer.forward(context, latents));
+    ggml_tensor* norm_lat = ggml_mul(ctx, ggml_rms_norm(ctx, latents.as_ggml_2d(), 1e-12f), self->ep_gamma.tensor());
+    latents = tensor::Tensor::from_ggml(context, norm_lat, {1, 1024});
+    const tensor::Tensor emovec = self->emo_layer.forward(
+        context, self->emovec_layer.forward(context, latents)).reshape({cfg_.model_dim});
 
-    ggml_cgraph* graph = context.build(emovec, 4096);
-    nn::Workspace local_ws(target);
-    nn::Workspace* ws = workspace ? workspace : &local_ws;
-    nn::Executor executor(target, ws, policy);
-    executor.prepare(context, graph);
-    context.materialize();
-    executor.compute(context, graph);
-    executor.synchronize();
-
-    std::vector<float> out(static_cast<size_t>(cfg_.model_dim));
-    ggml_backend_tensor_get(emovec, out.data(), 0, out.size() * sizeof(float));
-    return out;
+    runtime::Executor executor(target, workspace, policy);
+    runtime::Graph graph = executor.build(context, emovec);
+    graph.run();
+    return graph.read_output<float>(emovec);
 }
 
 std::vector<float> IndexUnifiedVoiceModel::blend_emo_vector(
@@ -552,7 +566,7 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
     const GPTGenerationParams& params,
     ggml_backend_t backend,
     std::mt19937_64& rng,
-    nn::Workspace* workspace
+    runtime::Workspace* workspace
 ) {
     GPTGenerateResult res;
     res.emovec = emovec_1280;
@@ -592,22 +606,18 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
         }
     }
 
-    // 1. Compute cond0 = spk_emb_proj(style) + emovec on GPU/backend, then build prefill emb [D, P]
-    std::vector<float> spk_proj_vec(static_cast<size_t>(D), 0.0f);
+    // 1. Compute cond0 = spk_emb_proj(style) + emovec on GPU/backend, then build prefill emb [P, D]
+    std::vector<float> spk_proj_vec;
     {
-        nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
+        runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(b);
         policy.activation_type = GGML_TYPE_F32;
-        nn::Context ctx(4 * 1024 * 1024, b);
-        ctx.set_compute_policy(policy);
-        ggml_tensor* st = ctx.constant<float>("spk.in", {192, 1}, nn::data::copy(style_192));
-        ggml_tensor* out = spk_proj.forward(ctx, st);
-        ggml_cgraph* graph = ctx.build(out, 256);
-        nn::Executor ex(b, workspace, policy);
-        ex.prepare(ctx, graph);
-        ctx.materialize();
-        ex.compute(ctx, graph);
-        ex.synchronize();
-        ggml_backend_tensor_get(out, spk_proj_vec.data(), 0, spk_proj_vec.size() * sizeof(float));
+        tensor::Context ctx(b, policy);
+        const tensor::Tensor st = ctx.constant<float>("spk.in", {1, 192}, std::span<const float>(style_192));
+        const tensor::Tensor out = spk_proj.forward(ctx, st).reshape({D});
+        runtime::Executor ex(b, workspace, policy);
+        runtime::Graph graph = ex.build(ctx, out);
+        graph.run();
+        spk_proj_vec = graph.read_output<float>(out);
     }
 
     std::vector<float> prefill_emb(static_cast<size_t>(P) * D, 0.0f);
@@ -619,7 +629,8 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
     std::vector<float> l_vec(static_cast<size_t>(D));
     lang_emb_store_.read_row_f32(lang_id, l_vec.data());
 
-    std::vector<float> row_a(static_cast<size_t>(D)), row_b(static_cast<size_t>(D));
+    std::vector<float> row_a(static_cast<size_t>(D));
+    std::vector<float> row_b(static_cast<size_t>(D));
     for (int i = 0; i < N_txt; ++i) {
         txt_emb_store_.read_row_f32(txt_ids[static_cast<size_t>(i)], row_a.data());
         txt_pe_store_.read_row_f32(i, row_b.data());
@@ -640,29 +651,26 @@ GPTGenerateResult IndexUnifiedVoiceModel::generate(
     // 2. Prefill GPT-2
     std::vector<float> logits(static_cast<size_t>(V_mel), 0.0f);
     {
-        const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
-        nn::Context ctx(32 * 1024 * 1024, b);
-        ctx.set_compute_policy(policy);
-        ggml_context* gctx = ctx.native_handle();
+        const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(b);
+        tensor::Context ctx(b, policy);
 
-        ggml_tensor* x = ctx.constant<float>("gpt.pre_x", {D, P}, nn::data::copy(prefill_emb));
-        const auto mask_vec = nn::functional::causal_mask(P, cfg_.num_heads);
-        ggml_tensor* mask_t = ctx.constant<float>("gpt.pre_m", {P, P, cfg_.num_heads}, nn::data::copy(mask_vec));
+        tensor::Tensor x = ctx.constant<float>(
+            "gpt.pre_x", {P, D}, std::span<const float>(prefill_emb));
+        const std::vector<float> mask_vec = nn::functional::causal_mask(P, cfg_.num_heads);
+        const tensor::Tensor mask_t = ctx.constant<float>(
+            "gpt.pre_m", {cfg_.num_heads, P, P}, std::span<const float>(mask_vec));
 
         for (size_t i = 0; i < blocks.size(); ++i) {
-            x = blocks[i].forward_full(ctx, x, mask_t, scratch_->kv.get(), static_cast<int>(i), b);
+            x = blocks[i].forward_full(ctx, x, mask_t, scratch_->kv.get(), static_cast<int>(i));
         }
-        ggml_tensor* last_x = ggml_cont(gctx, ggml_view_2d(gctx, x, D, 1, x->nb[1], static_cast<size_t>(P - 1) * x->nb[1]));
-        ggml_tensor* h = final_norm.forward(ctx, ln_f.forward(ctx, last_x));
-        ggml_tensor* out = mel_head.forward(ctx, h);
-        ggml_cgraph* graph = ctx.build(out, 8192);
+        const tensor::Tensor last_x = x.slice(0, P - 1, P).contiguous();
+        const tensor::Tensor h = final_norm.forward(ctx, ln_f.forward(ctx, last_x));
+        const tensor::Tensor out = mel_head.forward(ctx, h);
 
-        nn::Executor ex(b, workspace, policy);
-        ex.prepare(ctx, graph);
-        ctx.materialize();
-        ex.compute(ctx, graph);
-        ex.synchronize();
-        ggml_backend_tensor_get(out, logits.data(), 0, logits.size() * sizeof(float));
+        runtime::Executor ex(b, workspace, policy);
+        runtime::Graph graph = ex.build(ctx, out);
+        graph.run();
+        graph.read_output(out, logits.data(), logits.size());
     }
 
     if (!params.dump_dir.empty()) {

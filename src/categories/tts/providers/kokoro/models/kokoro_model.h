@@ -1,10 +1,15 @@
-#pragma once
+﻿#pragma once
 
+#include "io/state_dict.h"
 #include "nn/nn.h"
 #include "ops/ops.h"
+#include "runtime/workspace.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -40,164 +45,184 @@ struct KokoroConfig {
     int resblock_dilations[3][3] = {{1, 3, 5}, {1, 3, 5}, {1, 3, 5}};
 };
 
-struct KokoroAlbert : public nn::Module<KokoroAlbert> {
-    nn::Embedding& we = submodule<nn::Embedding>("we");
-    nn::Embedding& pe = submodule<nn::Embedding>("pe");
-    nn::Embedding& te = submodule<nn::Embedding>("te");
-    nn::LayerNorm& eln = submodule<nn::LayerNorm>("eln", 1e-12f);
-    nn::Linear& eproj = submodule<nn::Linear>("eproj");
+struct KokoroAlbert : public nn::Module {
+    nn::Embedding we;
+    nn::Embedding pe;
+    nn::Embedding te;
+    nn::LayerNorm eln{1e-12f};
+    nn::Linear eproj;
 
-    nn::Linear& q = submodule<nn::Linear>("q");
-    nn::Linear& k = submodule<nn::Linear>("k");
-    nn::Linear& v = submodule<nn::Linear>("v");
-    nn::Linear& dense = submodule<nn::Linear>("dense");
-    nn::LayerNorm& att_ln = submodule<nn::LayerNorm>("att_ln", 1e-12f);
-    nn::Linear& ffn = submodule<nn::Linear>("ffn");
-    nn::Linear& ffn_out = submodule<nn::Linear>("ffn_out");
-    nn::LayerNorm& full_ln = submodule<nn::LayerNorm>("full_ln", 1e-12f);
+    nn::Linear q;
+    nn::Linear k;
+    nn::Linear v;
+    nn::Linear dense;
+    nn::LayerNorm att_ln{1e-12f};
+    nn::Linear ffn;
+    nn::Linear ffn_out;
+    nn::LayerNorm full_ln{1e-12f};
 
     int num_layers = 12;
     int hidden_size = 768;
     int num_heads = 12;
 
+    NN_MODULE(we, pe, te, eln, eproj, q, k, v, dense, att_ln, ffn, ffn_out, full_ln)
+
     void configure(int layers, int hidden, int heads, float eps);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input_ids, int64_t seq_len, ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_ids);
 };
 
-struct KokoroTextEncoder : public nn::Module<KokoroTextEncoder> {
-    nn::Embedding& emb = submodule<nn::Embedding>("emb");
-    nn::Conv1d& c0 = submodule<nn::Conv1d>("c0");
-    nn::LayerNorm& n0 = submodule<nn::LayerNorm>("n0", 1e-5f);
-    nn::Conv1d& c1 = submodule<nn::Conv1d>("c1");
-    nn::LayerNorm& n1 = submodule<nn::LayerNorm>("n1", 1e-5f);
-    nn::Conv1d& c2 = submodule<nn::Conv1d>("c2");
-    nn::LayerNorm& n2 = submodule<nn::LayerNorm>("n2", 1e-5f);
-    nn::BiLSTM& lstm = submodule<nn::BiLSTM>("lstm");
+struct KokoroTextEncoder : public nn::Module {
+    nn::Embedding emb;
+    nn::Conv1d c0;
+    nn::LayerNorm n0{1e-5f};
+    nn::Conv1d c1;
+    nn::LayerNorm n1{1e-5f};
+    nn::Conv1d c2;
+    nn::LayerNorm n2{1e-5f};
+    nn::BiLSTM lstm;
+
+    NN_MODULE(emb, c0, n0, c1, n1, c2, n2, lstm)
 
     void configure(int kernel_size);
-    // Returns [hidden_dim, T] (features in ne[0], time in ne[1])
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input_ids, ggml_backend_t backend);
+    // Returns [T, hidden_dim]
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_ids);
 };
 
-struct KokoroAdaLayerNorm : public nn::Module<KokoroAdaLayerNorm> {
-    nn::Linear& fc = submodule<nn::Linear>("fc");
+struct KokoroAdaLayerNorm : public nn::Module {
+    nn::Linear fc;
     float eps = 1e-5f;
 
     KokoroAdaLayerNorm() {
         fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     }
-    // x: [C, T], style: [style_dim] -> [C, T]
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* style);
+
+    NN_MODULE(fc)
+
+    // x: [T, C], style: [style_dim] -> [T, C]
+    tensor::Tensor forward(
+        tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style);
 };
 
-struct KokoroDurationEncoder : public nn::Module<KokoroDurationEncoder> {
-    nn::BiLSTM& l0 = submodule<nn::BiLSTM>("l0");
-    KokoroAdaLayerNorm& n0 = submodule<KokoroAdaLayerNorm>("n0");
-    nn::BiLSTM& l1 = submodule<nn::BiLSTM>("l1");
-    KokoroAdaLayerNorm& n1 = submodule<KokoroAdaLayerNorm>("n1");
-    nn::BiLSTM& l2 = submodule<nn::BiLSTM>("l2");
-    KokoroAdaLayerNorm& n2 = submodule<KokoroAdaLayerNorm>("n2");
+struct KokoroDurationEncoder : public nn::Module {
+    nn::BiLSTM l0;
+    KokoroAdaLayerNorm n0;
+    nn::BiLSTM l1;
+    KokoroAdaLayerNorm n1;
+    nn::BiLSTM l2;
+    KokoroAdaLayerNorm n2;
 
-    // d_en: [512, T], style: [128] -> [640, T]
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* d_en, ggml_tensor* style, ggml_backend_t backend);
+    NN_MODULE(l0, n0, l1, n1, l2, n2)
+
+    // d_en: [T, 512], style: [128] -> [T, 640]
+    tensor::Tensor forward(
+        tensor::Context& context, const tensor::Tensor& d_en, const tensor::Tensor& style);
 };
 
-struct KokoroAdainResBlk1d : public nn::Module<KokoroAdainResBlk1d> {
-    nn::Conv1d& conv1 = submodule<nn::Conv1d>("conv1");
-    nn::Conv1d& conv2 = submodule<nn::Conv1d>("conv2");
-    nn::AdaIN1d& norm1 = submodule<nn::AdaIN1d>("norm1");
-    nn::AdaIN1d& norm2 = submodule<nn::AdaIN1d>("norm2");
-    nn::Conv1d* conv1x1 = nullptr;
-    nn::ConvTranspose1d* pool = nullptr;
+struct KokoroAdainResBlk1d : public nn::Module {
+    nn::Conv1d conv1;
+    nn::Conv1d conv2;
+    nn::AdaIN1d norm1;
+    nn::AdaIN1d norm2;
+    std::optional<nn::Conv1d> c1x1;
+    std::optional<nn::ConvTranspose1d> pool;
 
     int dim_in = 512;
     int dim_out = 512;
     bool upsample = false;
 
+    NN_MODULE(conv1, conv2, norm1, norm2, c1x1, pool)
+
     void configure(int in_c, int out_c, bool do_upsample);
-    // x: LCN [L, dim_in], style: [style_dim] -> LCN [L_out, dim_out]
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* style, ggml_backend_t backend);
+    // x: [dim_in, L], style: [style_dim] -> [dim_out, L_out]
+    tensor::Tensor forward(
+        tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style);
 };
 
-struct KokoroProsodyPredictor : public nn::Module<KokoroProsodyPredictor> {
-    KokoroDurationEncoder& de = submodule<KokoroDurationEncoder>("de");
-    nn::BiLSTM& lstm = submodule<nn::BiLSTM>("lstm");
-    nn::Linear& dproj = submodule<nn::Linear>("dproj");
-    nn::BiLSTM& shared = submodule<nn::BiLSTM>("shared");
+struct KokoroProsodyPredictor : public nn::Module {
+    KokoroDurationEncoder de;
+    nn::BiLSTM lstm;
+    nn::Linear dproj;
+    nn::BiLSTM shared;
 
-    KokoroAdainResBlk1d& f0_0 = submodule<KokoroAdainResBlk1d>("f0_0");
-    KokoroAdainResBlk1d& f0_1 = submodule<KokoroAdainResBlk1d>("f0_1");
-    KokoroAdainResBlk1d& f0_2 = submodule<KokoroAdainResBlk1d>("f0_2");
+    KokoroAdainResBlk1d f0_0;
+    KokoroAdainResBlk1d f0_1;
+    KokoroAdainResBlk1d f0_2;
 
-    KokoroAdainResBlk1d& n_0 = submodule<KokoroAdainResBlk1d>("n_0");
-    KokoroAdainResBlk1d& n_1 = submodule<KokoroAdainResBlk1d>("n_1");
-    KokoroAdainResBlk1d& n_2 = submodule<KokoroAdainResBlk1d>("n_2");
+    KokoroAdainResBlk1d n_0;
+    KokoroAdainResBlk1d n_1;
+    KokoroAdainResBlk1d n_2;
 
-    nn::Conv1d& f0_proj = submodule<nn::Conv1d>("f0_proj");
-    nn::Conv1d& n_proj = submodule<nn::Conv1d>("n_proj");
+    nn::Conv1d f0_proj;
+    nn::Conv1d n_proj;
+
+    NN_MODULE(de, lstm, dproj, shared, f0_0, f0_1, f0_2, n_0, n_1, n_2, f0_proj, n_proj)
 
     void configure(int hidden_dim);
-    // Part 2: en [640, F], style [128] -> sets out_f0 [2*F, 1], out_n [2*F, 1]
+    // Part 2: en [F, 640], style [128] -> sets out_f0 [1, 2*F], out_n [1, 2*F]
     void forward_f0n(
-        nn::Context& context,
-        ggml_tensor* en,
-        ggml_tensor* style,
-        ggml_tensor*& out_f0,
-        ggml_tensor*& out_n,
-        ggml_backend_t backend);
+        tensor::Context& context,
+        const tensor::Tensor& en,
+        const tensor::Tensor& style,
+        tensor::Tensor& out_f0,
+        tensor::Tensor& out_n);
 };
 
-struct KokoroAdaINResBlock1 : public nn::Module<KokoroAdaINResBlock1> {
-    nn::ModuleList<nn::Conv1d>& c1 = submodule<nn::ModuleList<nn::Conv1d>>("c1");
-    nn::ModuleList<nn::Conv1d>& c2 = submodule<nn::ModuleList<nn::Conv1d>>("c2");
-    nn::ModuleList<nn::AdaIN1d>& n1 = submodule<nn::ModuleList<nn::AdaIN1d>>("n1");
-    nn::ModuleList<nn::AdaIN1d>& n2 = submodule<nn::ModuleList<nn::AdaIN1d>>("n2");
-    nn::ParameterList& a1 = submodule<nn::ParameterList>("a1");
-    nn::ParameterList& a2 = submodule<nn::ParameterList>("a2");
+struct KokoroAdaINResBlock1 : public nn::Module {
+    std::vector<nn::Conv1d> c1;
+    std::vector<nn::Conv1d> c2;
+    std::vector<nn::AdaIN1d> n1;
+    std::vector<nn::AdaIN1d> n2;
+    std::vector<nn::Parameter> a1;
+    std::vector<nn::Parameter> a2;
+
+    NN_MODULE(c1, c2, n1, n2, a1, a2)
 
     void configure(int kernel_size, const int dilations[3], bool high_sens_conv = false);
-    // x: LCN [L, C], style: [style_dim]
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* style, ggml_backend_t backend);
+    // x: [C, L], style: [style_dim]
+    tensor::Tensor forward(
+        tensor::Context& context, const tensor::Tensor& x, const tensor::Tensor& style);
 };
 
-struct KokoroGenerator : public nn::Module<KokoroGenerator> {
-    nn::Linear& src_lin = submodule<nn::Linear>("src_lin");
-    nn::ModuleList<nn::ConvTranspose1d>& ups = submodule<nn::ModuleList<nn::ConvTranspose1d>>("ups");
-    nn::ModuleList<nn::Conv1d>& nc = submodule<nn::ModuleList<nn::Conv1d>>("nc");
-    nn::ModuleList<KokoroAdaINResBlock1>& nr = submodule<nn::ModuleList<KokoroAdaINResBlock1>>("nr");
-    nn::ModuleList<KokoroAdaINResBlock1>& rb = submodule<nn::ModuleList<KokoroAdaINResBlock1>>("rb");
-    nn::Conv1d& cpost = submodule<nn::Conv1d>("cpost");
+struct KokoroGenerator : public nn::Module {
+    nn::Linear src_lin;
+    std::vector<nn::ConvTranspose1d> ups;
+    std::vector<nn::Conv1d> nc;
+    std::vector<KokoroAdaINResBlock1> nr;
+    std::vector<KokoroAdaINResBlock1> rb;
+    nn::Conv1d cpost;
+
+    NN_MODULE(src_lin, ups, nc, nr, rb, cpost)
 
     void configure(const KokoroConfig& cfg);
-    // x: LCN [2*F, 512], har: LCN [120*F + 1, 22], style: [128] -> LCN [120*F + 1, 22]
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* x,
-        ggml_tensor* har,
-        ggml_tensor* style,
-        ggml_backend_t backend);
+    // x: [512, 2*F], har: [22, 120*F + 1], style: [128] -> [22, 120*F + 1]
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& har,
+        const tensor::Tensor& style);
 };
 
-struct KokoroDecoder : public nn::Module<KokoroDecoder> {
-    nn::Conv1d& f0c = submodule<nn::Conv1d>("f0c");
-    nn::Conv1d& nc = submodule<nn::Conv1d>("nc");
-    nn::Conv1d& asr = submodule<nn::Conv1d>("asr");
-    KokoroAdainResBlk1d& enc = submodule<KokoroAdainResBlk1d>("enc");
-    KokoroAdainResBlk1d& d0 = submodule<KokoroAdainResBlk1d>("d0");
-    KokoroAdainResBlk1d& d1 = submodule<KokoroAdainResBlk1d>("d1");
-    KokoroAdainResBlk1d& d2 = submodule<KokoroAdainResBlk1d>("d2");
-    KokoroAdainResBlk1d& d3 = submodule<KokoroAdainResBlk1d>("d3");
-    KokoroGenerator& gen = submodule<KokoroGenerator>("gen");
+struct KokoroDecoder : public nn::Module {
+    nn::Conv1d f0c;
+    nn::Conv1d nc;
+    nn::Conv1d asr;
+    KokoroAdainResBlk1d enc;
+    KokoroAdainResBlk1d d0;
+    KokoroAdainResBlk1d d1;
+    KokoroAdainResBlk1d d2;
+    KokoroAdainResBlk1d d3;
+    KokoroGenerator gen;
+
+    NN_MODULE(f0c, nc, asr, enc, d0, d1, d2, d3, gen)
 
     void configure(const KokoroConfig& cfg);
-    // asr_lcn: [F, 512], f0_2f: [2*F, 1], n_2f: [2*F, 1], style: [128] -> LCN [2*F, 512]
-    ggml_tensor* forward_features(
-        nn::Context& context,
-        ggml_tensor* asr_lcn,
-        ggml_tensor* f0_2f,
-        ggml_tensor* n_2f,
-        ggml_tensor* style,
-        ggml_backend_t backend);
+    // asr_cl: [512, F], f0_2f: [1, 2*F], n_2f: [1, 2*F], style: [128] -> [512, 2*F]
+    tensor::Tensor forward_features(
+        tensor::Context& context,
+        const tensor::Tensor& asr_cl,
+        const tensor::Tensor& f0_2f,
+        const tensor::Tensor& n_2f,
+        const tensor::Tensor& style);
 };
 
 class KokoroVoiceBank {
@@ -213,18 +238,20 @@ private:
     std::string default_voice_;
 };
 
-class KokoroModel : public nn::Module<KokoroModel> {
+class KokoroModel : public nn::Module {
 public:
     KokoroConfig config;
 
-    KokoroAlbert* bert = nullptr;
-    nn::Linear* bert_enc = nullptr;
-    KokoroTextEncoder* te = nullptr;
-    KokoroProsodyPredictor* pred = nullptr;
-    KokoroDecoder* dec = nullptr;
+    KokoroAlbert bert;
+    nn::Linear bert_enc;
+    KokoroTextEncoder te;
+    KokoroProsodyPredictor pred;
+    KokoroDecoder dec;
 
     KokoroModel();
     explicit KokoroModel(const KokoroConfig& cfg);
+
+    NN_MODULE(bert, bert_enc, te, pred, dec)
 
     void configure(const KokoroConfig& cfg);
     bool load(const std::string& gguf_path, ggml_backend_t target_backend);
@@ -239,14 +266,14 @@ public:
         float speed,
         ggml_backend_t target_backend,
         std::mt19937_64& rng,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         bool deterministic_zero_noise = false,
         const std::string& dump_dir = {});
 
 private:
     bool loaded_ = false;
     ggml_backend_t backend_ = nullptr;
-    std::shared_ptr<const nn::StateDict> weights_;
+    std::shared_ptr<const io::StateDict> weights_;
 
     std::unordered_map<std::string, int32_t> vocab_;
     std::string default_speaker_;

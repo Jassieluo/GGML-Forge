@@ -9,6 +9,7 @@
 #include <memory>
 #include <cstring>
 #include <filesystem>
+#include "io/fs.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -31,7 +32,7 @@ tts_model_ptr tts_load_model(ggml_runtime_ptr rt, const char* path) {
     // 1. Parse the portable model composition.
     std::string path_str(path);
     tts::ModelConfig config;
-    const std::filesystem::path input_path = std::filesystem::u8path(path_str);
+    const std::filesystem::path input_path = io::utf8_to_path(path_str);
 
     if (!std::filesystem::is_regular_file(input_path) || input_path.extension() != ".json") {
         const std::string err = "Expected a tts-model JSON composition: " + path_str;

@@ -1,7 +1,8 @@
 #pragma once
 
+#include "io/source.h"
 #include "nn/core/module.h"
-#include "nn/io/source.h"
+#include "tensor/tensor.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,20 +12,27 @@
 
 namespace nn {
 
-class Embedding : public Module<Embedding> {
+class Embedding : public Module {
 public:
-    Parameter& weight = parameter("weight", Parameter::required(
-        std::nullopt, Parameter::Usage::embedding_weight));
+    Parameter weight = Parameter::required(std::nullopt, Parameter::Usage::embedding_weight);
 
     Embedding() = default;
-    explicit Embedding(ggml_tensor* value) : Embedding() {
+    Embedding(int64_t num_embeddings, int64_t embedding_dim) {
+        weight.set_logical_shape(tensor::Shape{embedding_dim, num_embeddings});
+    }
+    explicit Embedding(ggml_tensor* value) {
         if (value) weight.bind(value);
     }
+    explicit Embedding(const tensor::Tensor& value) {
+        if (value.defined()) weight.bind(value);
+    }
 
-    ggml_tensor* forward(Context& context, ggml_tensor* input_ids);
+    NN_MODULE(weight)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_ids);
 };
 
-// Host-resident quantized/F16/F32 embedding lookup table backed by an nn::io::Source.
+// Host-resident quantized/F16/F32 embedding lookup table backed by an io::Source.
 // Keeps large text/codebook embedding matrices in host RAM and dequantizes only the
 // requested rows on demand.
 class HostEmbeddingTable {

@@ -1,10 +1,12 @@
-#pragma once
+﻿#pragma once
 
 #include "providers/fish_speech/models/common.h"
+#include "runtime/workspace.h"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -42,9 +44,11 @@ struct DualARConfig {
     bool fast_attention_qk_norm = false;
 };
 
-struct FishOptionalEmbedding : public nn::Module<FishOptionalEmbedding> {
-    nn::Parameter& weight = parameter("weight", nn::Parameter::optional(
-        std::nullopt, nn::Parameter::Usage::embedding_weight));
+struct FishOptionalEmbedding : public nn::Module {
+    nn::Parameter weight = nn::Parameter::optional(
+        std::nullopt, nn::Parameter::Usage::embedding_weight);
+
+    NN_MODULE(weight)
 };
 
 struct DualARGenerationParams {
@@ -66,24 +70,28 @@ struct DualARGenerateResult {
     bool hit_im_end = false;
 };
 
-class DualARModel : public nn::Module<DualARModel> {
+class DualARModel : public nn::Module {
 public:
     DualARConfig config;
 
-    FishOptionalEmbedding* embeddings = nullptr;
-    FishOptionalEmbedding* codebook_embeddings = nullptr;
-    nn::ModuleList<FishTransformerBlock>* layers = nullptr;
-    nn::RMSNorm* norm = nullptr;
+    FishOptionalEmbedding embeddings;
+    FishOptionalEmbedding codebook_embeddings;
+    std::vector<FishTransformerBlock> layers;
+    nn::RMSNorm norm;
 
-    nn::Embedding* fast_embeddings = nullptr;
-    nn::Linear* fast_project_in = nullptr;
-    nn::ModuleList<FishTransformerBlock>* fast_layers = nullptr;
-    nn::RMSNorm* fast_norm = nullptr;
-    nn::Linear* fast_output = nullptr;
+    nn::Embedding fast_embeddings;
+    std::optional<nn::Linear> fast_project_in;
+    std::vector<FishTransformerBlock> fast_layers;
+    nn::RMSNorm fast_norm;
+    nn::Linear fast_output;
 
     DualARModel();
     explicit DualARModel(const DualARConfig& cfg);
-    ~DualARModel() override;
+    ~DualARModel();
+
+    NN_MODULE(
+        embeddings, codebook_embeddings, layers, norm,
+        fast_embeddings, fast_project_in, fast_layers, fast_norm, fast_output)
 
     void configure(const DualARConfig& cfg);
     bool load(const std::string& path, ggml_backend_t target_backend);
@@ -97,9 +105,8 @@ public:
         const DualARGenerationParams& params,
         ggml_backend_t target_backend,
         std::mt19937_64& rng,
-        nn::Workspace* workspace = nullptr,
-        const std::function<void(const int32_t* frame_codes, int num_codebooks, int frame_idx)>& on_frame = nullptr
-    );
+        runtime::Workspace* workspace = nullptr,
+        const std::function<void(const int32_t* frame_codes, int num_codebooks, int frame_idx)>& on_frame = nullptr);
 
     static int sample_top_k_top_p(
         const float* logits,
@@ -108,8 +115,7 @@ public:
         float top_p,
         int top_k,
         std::mt19937_64& rng,
-        std::vector<std::pair<float, int32_t>>& work_buf
-    );
+        std::vector<std::pair<float, int32_t>>& work_buf);
 
 private:
     struct DecodeScratch;
@@ -119,8 +125,8 @@ private:
 
     ggml_context* active_head_ctx_ = nullptr;
     ggml_backend_buffer_t active_head_buf_ = nullptr;
-    ggml_tensor* active_lm_head_ = nullptr; // [dim, 1 + codebook_size]: row 0 = im_end, rows 1.. = semantic_begin..end
-    std::vector<int32_t> active_token_ids_; // size = 1 + codebook_size
+    ggml_tensor* active_lm_head_ = nullptr; // [dim, 1 + codebook_size]
+    std::vector<int32_t> active_token_ids_;
 
     std::unique_ptr<DecodeScratch> scratch_;
 

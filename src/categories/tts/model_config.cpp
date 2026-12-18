@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
+#include "io/fs.h"
 
 namespace tts {
 namespace {
@@ -288,7 +289,7 @@ private:
 } // namespace
 
 std::filesystem::path ModelConfig::resolve_path(const std::string& value) const {
-    const std::filesystem::path path = std::filesystem::u8path(value);
+    const std::filesystem::path path = io::utf8_to_path(value);
     return path.is_absolute() ? path.lexically_normal() : (base_directory / path).lexically_normal();
 }
 

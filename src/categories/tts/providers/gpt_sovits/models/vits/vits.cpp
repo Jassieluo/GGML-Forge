@@ -1,14 +1,13 @@
-#include "providers/gpt_sovits/models/vits/vits.h"
+﻿#include "providers/gpt_sovits/models/vits/vits.h"
+#include "io/fs.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "nn/nn.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
 #include <cstdlib>
 #include <random>
 #include "ggml.h"
 #include "gguf.h"
-#include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -22,14 +21,18 @@
 #include <filesystem>
 #include <exception>
 #include <memory>
-#if defined(__AVX2__) || defined(__AVX__)
-#include <immintrin.h>
-#endif
 
 namespace gpt_sovits {
+namespace {
+
+tensor::Tensor conv1d_tc(nn::Conv1d& conv, tensor::Context& context, const tensor::Tensor& x_tc) {
+    return conv.forward(context, x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
+}
+
+} // namespace
 
 static std::string fingerprint_file(const std::string& path) {
-    const std::filesystem::path file_path = std::filesystem::u8path(path);
+    const std::filesystem::path file_path = io::utf8_to_path(path);
     std::ifstream input(file_path, std::ios::binary);
     if (!input) return "unavailable";
 
@@ -124,7 +127,7 @@ bool VITSModel::read_metadata(const struct gguf_context* ctx_gguf, const std::st
             gguf_get_arr_type(ctx_gguf, id) != GGUF_TYPE_INT32) return false;
         const size_t count = gguf_get_arr_n(ctx_gguf, id);
         if (count == 0 || count > 16) return false;
-        const auto* data = static_cast<const int32_t*>(gguf_get_arr_data(ctx_gguf, id));
+        const int32_t* data = static_cast<const int32_t*>(gguf_get_arr_data(ctx_gguf, id));
         values.assign(data, data + count);
         return std::all_of(values.begin(), values.end(), [](int value) { return value > 0; });
     };
@@ -195,10 +198,10 @@ void VITSModel::refresh_profile() {
     };
 
     next.upsample_initial_channel = static_cast<int>(dim(generator->pre.weight, 2));
-    next.ge_dim = speaker ? static_cast<int>(dim(speaker->activation.weight, 0)) : 0;
+    next.ge_dim = speaker.has_value() ? static_cast<int>(dim(speaker->activation.weight, 0)) : 0;
     if (next.ge_dim == 0) next.ge_dim = static_cast<int>(dim(reference_encoder.output.bias, 0));
 
-    if (speaker) {
+    if (speaker.has_value()) {
         next.sv_emb_dim = static_cast<int>(std::max(
             dim(speaker->projection.weight, 0), dim(speaker->projection.weight, 1)));
     }
@@ -233,16 +236,16 @@ void VITSModel::refresh_profile() {
 }
 
 bool VITSModel::configure_modules() {
-    if (generator) return true;
+    if (generator.has_value()) return true;
     if (profile.exact_version.empty() || profile.vits_version <= 0) return false;
     if (profile.requires_sv_emb) {
-        speaker = &submodule<SpeakerStack>("speaker");
+        speaker.emplace();
     }
-    generator = &submodule<vits::Generator>("generator", profile);
+    generator.emplace(profile);
 
-    const auto mark_high_weights = [](nn::ModuleBase& mod) {
+    const auto mark_high_weights = [](auto& mod) {
         mod.for_each_parameter([](std::string_view, nn::Parameter& p) {
-            const auto u = p.spec().usage;
+            const nn::Parameter::Usage u = p.spec().usage;
             if (u == nn::Parameter::Usage::linear_weight ||
                 u == nn::Parameter::Usage::conv1d_weight ||
                 u == nn::Parameter::Usage::conv_transpose1d_weight ||
@@ -258,10 +261,10 @@ bool VITSModel::configure_modules() {
     semantic.output_projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     mark_high_weights(reference_encoder);
 
-    if (auto* classic = dynamic_cast<VITSModelClassic*>(this)) {
+    if (VITSModelClassic* classic = dynamic_cast<VITSModelClassic*>(this)) {
         mark_high_weights(classic->flow);
         mark_high_weights(semantic);
-    } else if (auto* cfm = dynamic_cast<VITSModelCFM*>(this)) {
+    } else if (VITSModelCFM* cfm = dynamic_cast<VITSModelCFM*>(this)) {
         cfm->bridge_projection.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     }
     return true;
@@ -270,9 +273,9 @@ bool VITSModel::configure_modules() {
 bool VITSModel::load(const std::string& path, ggml_backend_t backend) {
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS] Loading VITS GGUF model: " << path << std::endl;
     if (!backend) return false;
-    std::unique_ptr<nn::io::GGUFSource> source;
+    std::unique_ptr<io::GGUFSource> source;
     try {
-        source = std::make_unique<nn::io::GGUFSource>(path);
+        source = std::make_unique<io::GGUFSource>(path);
     } catch (const std::exception& error) {
         std::cerr << "[VITS] " << error.what() << std::endl;
         return false;
@@ -296,7 +299,7 @@ bool VITSModel::load(const std::string& path, ggml_backend_t backend) {
 
     if (!configure_modules()) return false;
 
-    nn::io::LoadResult loaded = nn::io::load_into(*this, *source, backend);
+    io::LoadResult loaded = io::load_into(*this, *source, backend);
     if (!loaded) {
         std::cerr << "[VITS] " << loaded.error << std::endl;
         return false;
@@ -307,9 +310,9 @@ bool VITSModel::load(const std::string& path, ggml_backend_t backend) {
     this->to(backend);
 
     refresh_profile();
-    const auto* cfm_model = dynamic_cast<const VITSModelCFM*>(this);
+    const VITSModelCFM* cfm_model = dynamic_cast<const VITSModelCFM*>(this);
     const bool has_cfm = cfm_model && cfm_model->estimator.is_bound();
-    const bool has_sv_conditioning = speaker && speaker->projection.weight.is_bound() &&
+    const bool has_sv_conditioning = speaker.has_value() && speaker->projection.weight.is_bound() &&
                                      speaker->activation.weight.is_bound() &&
                                      speaker->output_projection.weight.is_bound();
     if (has_cfm != profile.uses_cfm || has_sv_conditioning != profile.requires_sv_emb ||
@@ -331,23 +334,21 @@ bool VITSModel::load(const std::string& path, ggml_backend_t backend) {
 }
 
 VITSModel::EncodeResult VITSModel::encode_semantic_base(
-    nn::Context& context,
-    struct ggml_tensor* phone_ids,
-    struct ggml_tensor* prompt_semantics,
-    struct ggml_tensor* refer_audio,
-    ggml_backend_t backend
+    tensor::Context& context,
+    const tensor::Tensor& phone_ids,
+    const tensor::Tensor& prompt_semantics,
+    const tensor::Tensor& refer_audio
 ) {
-    struct ggml_context* ctx_graph = context.native_handle();
     EncodeResult res;
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Starting encode_semantic_base..." << std::endl;
 
-    // Step 1: VQ Decode - semantic token IDs -> continuous features [768, N]
+    // Step 1: VQ Decode - semantic token IDs -> continuous features [N, 768]
     if (!quantizer.codebook.weight.is_bound()) {
         std::cerr << "[VITS] Error: Missing quantizer codebook!" << std::endl;
         return res;
     }
-    struct ggml_tensor* decoded = quantizer.codebook.forward(context, prompt_semantics);
-    if (!decoded) {
+    tensor::Tensor decoded = quantizer.codebook.forward(context, prompt_semantics);
+    if (!decoded.defined()) {
         std::cerr << "[VITS] Error: VQ decode failed!" << std::endl;
         return res;
     }
@@ -356,68 +357,65 @@ VITSModel::EncodeResult VITSModel::encode_semantic_base(
     // Step 2: Match the semantic rate expected by the acoustic decoder. V1
     // semantics are already at the decoder rate (stride 1), while V2 and
     // later artifacts carry 25 Hz semantics that must be expanded to 50 Hz.
-    struct ggml_tensor* interp = decoded;
+    tensor::Tensor interp = decoded;
     if (profile.semantic_frame_stride == 2) {
-        interp = nn::F::interpolate_nearest_2x(ctx_graph, decoded);
+        interp = nn::F::interpolate_nearest_2x(context, decoded);
     } else if (profile.semantic_frame_stride != 1) {
         std::cerr << "[VITS] Unsupported semantic frame stride: "
                   << profile.semantic_frame_stride << std::endl;
         return res;
     }
-    res.T_y = (int)interp->ne[1];
+    res.T_y = static_cast<int>(interp.size(0));
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 2 interpolation done." << std::endl;
 
     // Step 3: SSL Projection - 768 -> 192 channels via enc_p.ssl_proj
-    struct ggml_tensor* y = semantic.ssl_projection.forward(context, interp);
+    tensor::Tensor y = conv1d_tc(semantic.ssl_projection, context, interp);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 3 SSL Projection done." << std::endl;
 
     // Step 4: Load speaker embedding (ge)
-    struct ggml_tensor* ge = refer_audio;
-    if (ge) {
-        int64_t ge_size = ggml_nelements(ge);
-        ge = ggml_reshape_2d(ctx_graph, ge, ge_size, 1);
+    tensor::Tensor ge;
+    if (refer_audio.defined()) {
+        ge = refer_audio.reshape({1, refer_audio.numel()});
     } else {
         int64_t ge_dim = 512;
-        if (speaker && speaker->activation.weight.is_bound()) {
+        if (speaker.has_value() && speaker->activation.weight.is_bound()) {
             ge_dim = speaker->activation.weight.tensor()->ne[0];
         }
-        ge = context.empty<float>("vits.speaker_embedding", {ge_dim, 1});
-        ge = ggml_fill(ctx_graph, ge, 0.0f);
+        ge = context.zeros<float>("vits.speaker_embedding", {1, ge_dim});
     }
     res.ge = ge;
 
-    struct ggml_tensor* ge_512 = ge;
-    if (speaker && speaker->output_projection.weight.is_bound() && ge) {
+    tensor::Tensor ge_512 = ge;
+    if (speaker.has_value() && speaker->output_projection.weight.is_bound() && ge.defined()) {
         ge_512 = speaker->output_projection.forward(context, ge);
     }
     res.ge_512 = ge_512;
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 4 speaker embedding done." << std::endl;
 
     // Step 5: encoder_ssl (3 layers) on ssl features
-    struct ggml_tensor* y_enc = semantic.ssl_encoder.forward(context, y, backend);
+    tensor::Tensor y_enc = semantic.ssl_encoder.forward(context, y);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 5 encoder_ssl done." << std::endl;
 
     // Step 6: encoder_text (6 layers) on phone embeddings
-    struct ggml_tensor* text_emb = semantic.text_embedding.forward(context, phone_ids);
-
-    struct ggml_tensor* text_enc = semantic.text_encoder.forward(context, text_emb, backend);
+    tensor::Tensor text_emb = semantic.text_embedding.forward(context, phone_ids);
+    tensor::Tensor text_enc = semantic.text_encoder.forward(context, text_emb);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 6 encoder_text done." << std::endl;
 
     // Step 7: MRTE - cross-attention between y_enc and text_enc with speaker conditioning
-    struct ggml_tensor* mrte_out = semantic.mrte.forward(context, y_enc, text_enc, ge_512, backend);
+    tensor::Tensor mrte_out = semantic.mrte.forward(context, y_enc, text_enc, ge_512);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 7 MRTE done." << std::endl;
 
     // Step 8: encoder2 (3 layers)
-    res.y2 = semantic.output_encoder.forward(context, mrte_out, backend);
+    res.y2 = semantic.output_encoder.forward(context, mrte_out);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Encode] Step 8 encoder2 done." << std::endl;
 
     return res;
 }
 
 std::unique_ptr<VITSModel> VITSModel::create(const std::string& path) {
-    std::unique_ptr<nn::io::GGUFSource> source;
+    std::unique_ptr<io::GGUFSource> source;
     try {
-        source = std::make_unique<nn::io::GGUFSource>(path);
+        source = std::make_unique<io::GGUFSource>(path);
     } catch (const std::exception& error) {
         std::cerr << "[VITSModel::create] " << error.what() << std::endl;
         return nullptr;

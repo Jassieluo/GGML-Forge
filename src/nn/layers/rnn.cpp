@@ -1,13 +1,12 @@
 #include "nn/layers/rnn.h"
 
-#include "nn/core/context.h"
 #include "ops/ops.h"
 
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace nn {
-
 namespace {
 
 ggml_tensor* ensure_contiguous_f32(ggml_context* ctx, ggml_tensor* t) {
@@ -32,84 +31,71 @@ std::string tensor_desc(const ggml_tensor* t) {
 
 } // namespace
 
-ggml_tensor* GRUCell::forward(Context& context, ggml_tensor* input, ggml_tensor* hidden) {
-    if (!input || !hidden) {
-        throw std::invalid_argument("nn::GRUCell::forward: input and hidden must not be null");
+tensor::Tensor GRUCell::forward(
+    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& hidden) {
+    if (!input.defined() || !hidden.defined()) {
+        throw std::invalid_argument("nn::GRUCell::forward: input and hidden must not be empty");
     }
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    const bool unbatched = (hidden.ndim() == 1);
+    tensor::Tensor x = (input.ndim() == 1) ? input.unsqueeze(0) : input;
+    tensor::Tensor h = unbatched ? hidden.unsqueeze(0) : hidden;
+    const int64_t hidden_size = h.size(-1);
 
-    ggml_context* ctx = context.native_handle();
-    const int64_t hidden_size = hidden->ne[0];
-    const int64_t batch_size = hidden->ne[1];
-
-    ggml_tensor* x = ggml_n_dims(input) == 1
-        ? ggml_reshape_2d(ctx, input, input->ne[0], 1)
-        : input;
-    ggml_tensor* h = ggml_n_dims(hidden) == 1
-        ? ggml_reshape_2d(ctx, hidden, hidden_size, 1)
-        : hidden;
-
-    ggml_tensor* rzn_ih = ih(context, x);
-    ggml_tensor* rzn_hh = hh(context, h);
-
-    if (rzn_ih->ne[0] != 3 * hidden_size || rzn_hh->ne[0] != 3 * hidden_size) {
+    tensor::Tensor rzn_ih = ih.forward(context, x);
+    tensor::Tensor rzn_hh = hh.forward(context, h);
+    if (rzn_ih.size(-1) != 3 * hidden_size || rzn_hh.size(-1) != 3 * hidden_size) {
         throw std::invalid_argument("nn::GRUCell::forward: gate projection size mismatch");
     }
 
-    auto slice_gate = [&](ggml_tensor* proj, int gate_index) {
-        const size_t offset = static_cast<size_t>(gate_index) *
-            static_cast<size_t>(hidden_size) * proj->nb[0];
-        return ggml_cont(
-            ctx,
-            ggml_view_2d(ctx, proj, hidden_size, batch_size, proj->nb[1], offset));
-    };
-
-    ggml_tensor* r_ih = slice_gate(rzn_ih, 0);
-    ggml_tensor* z_ih = slice_gate(rzn_ih, 1);
-    ggml_tensor* n_ih = slice_gate(rzn_ih, 2);
-
-    ggml_tensor* r_hh = slice_gate(rzn_hh, 0);
-    ggml_tensor* z_hh = slice_gate(rzn_hh, 1);
-    ggml_tensor* n_hh = slice_gate(rzn_hh, 2);
-
-    ggml_tensor* r = ggml_sigmoid(ctx, ggml_add(ctx, r_ih, r_hh));
-    ggml_tensor* z = ggml_sigmoid(ctx, ggml_add(ctx, z_ih, z_hh));
-    ggml_tensor* n = ggml_tanh(ctx, ggml_add(ctx, n_ih, ggml_mul(ctx, r, n_hh)));
-    ggml_tensor* h_new = ggml_add(ctx, n, ggml_mul(ctx, z, ggml_sub(ctx, h, n)));
-    return ggml_cont(ctx, h_new);
+    std::vector<tensor::Tensor> ih_gates = rzn_ih.chunk(3, -1);
+    std::vector<tensor::Tensor> hh_gates = rzn_hh.chunk(3, -1);
+    tensor::Tensor r = (ih_gates[0] + hh_gates[0]).sigmoid();
+    tensor::Tensor z = (ih_gates[1] + hh_gates[1]).sigmoid();
+    tensor::Tensor n = (ih_gates[2] + r * hh_gates[2]).tanh();
+    tensor::Tensor h_new = n + z * (h - n);
+    if (unbatched) {
+        h_new = h_new.squeeze(0);
+    }
+    h_new = h_new.contiguous();
+    if (backend()) h_new = h_new.pin(backend());
+    return h_new;
 }
 
-ggml_tensor* LSTM::forward(
-    Context& context, ggml_tensor* input, ggml_tensor* h0, ggml_tensor* c0
-) {
-    if (!input) {
-        throw std::invalid_argument("nn::LSTM::forward: input must not be null");
+tensor::Tensor LSTM::forward(
+    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& h0, const tensor::Tensor& c0) {
+    if (!input.defined()) {
+        throw std::invalid_argument("nn::LSTM::forward: input tensor is empty");
     }
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
-    ggml_tensor* xf = ensure_contiguous_f32(ctx, input);
+    ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());
     ggml_tensor* wih = ensure_contiguous_f32(ctx, w_ih.tensor());
     ggml_tensor* whh = ensure_contiguous_f32(ctx, w_hh.tensor());
     ggml_tensor* bih = ensure_contiguous_f32(ctx, b_ih.local_tensor());
     ggml_tensor* bhh = ensure_contiguous_f32(ctx, b_hh.local_tensor());
-    ggml_tensor* out = ggml_ops_lstm(
-        ctx, xf, wih, whh, bih, bhh,
-        ensure_contiguous_f32(ctx, h0), ensure_contiguous_f32(ctx, c0),
-        reverse, b);
+    ggml_tensor* h0_raw = ensure_contiguous_f32(ctx, h0.defined() ? h0.as_ggml_nd() : nullptr);
+    ggml_tensor* c0_raw = ensure_contiguous_f32(ctx, c0.defined() ? c0.as_ggml_nd() : nullptr);
+    ggml_tensor* out = ggml_ops_lstm(ctx, xf, wih, whh, bih, bhh, h0_raw, c0_raw, reverse, b);
     if (!out) {
         throw std::runtime_error(
             "nn::LSTM::forward: ggml_ops_lstm returned nullptr (x=" + tensor_desc(xf) +
             ", w_ih=" + tensor_desc(wih) + ", w_hh=" + tensor_desc(whh) + ")");
     }
-    return out;
+    tensor::Shape out_shape = input.shape();
+    out_shape.back() = out->ne[0];
+    tensor::Tensor result = tensor::Tensor::from_ggml(context, out, std::move(out_shape));
+    if (backend()) result = result.pin(backend());
+    return result;
 }
 
-ggml_tensor* BiLSTM::forward(Context& context, ggml_tensor* input) {
-    if (!input) {
-        throw std::invalid_argument("nn::BiLSTM::forward: input must not be null");
+tensor::Tensor BiLSTM::forward(tensor::Context& context, const tensor::Tensor& input) {
+    if (!input.defined()) {
+        throw std::invalid_argument("nn::BiLSTM::forward: input tensor is empty");
     }
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
-    ggml_tensor* xf = ensure_contiguous_f32(ctx, input);
+    ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());
     ggml_tensor* wih_f = ensure_contiguous_f32(ctx, w_ih_f.tensor());
     ggml_tensor* whh_f = ensure_contiguous_f32(ctx, w_hh_f.tensor());
     ggml_tensor* bih_f = ensure_contiguous_f32(ctx, b_ih_f.local_tensor());
@@ -126,28 +112,38 @@ ggml_tensor* BiLSTM::forward(Context& context, ggml_tensor* input) {
             "nn::BiLSTM::forward: ggml_ops_lstm returned nullptr (x=" + tensor_desc(xf) +
             ", w_ih=" + tensor_desc(wih_f) + ", w_hh=" + tensor_desc(whh_f) + ")");
     }
-    return ggml_concat(ctx, fw, bw, 0);
+    ggml_tensor* out = ggml_concat(ctx, fw, bw, 0);
+    tensor::Shape out_shape = input.shape();
+    out_shape.back() = out->ne[0];
+    tensor::Tensor result = tensor::Tensor::from_ggml(context, out, std::move(out_shape));
+    if (backend()) result = result.pin(backend());
+    return result;
 }
 
-ggml_tensor* GRU::forward(Context& context, ggml_tensor* input, ggml_tensor* h0) {
-    if (!input) {
-        throw std::invalid_argument("nn::GRU::forward: input must not be null");
+tensor::Tensor GRU::forward(
+    tensor::Context& context, const tensor::Tensor& input, const tensor::Tensor& h0) {
+    if (!input.defined()) {
+        throw std::invalid_argument("nn::GRU::forward: input tensor is empty");
     }
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
-    ggml_tensor* xf = ensure_contiguous_f32(ctx, input);
+    ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());
     ggml_tensor* wih = ensure_contiguous_f32(ctx, w_ih.tensor());
     ggml_tensor* whh = ensure_contiguous_f32(ctx, w_hh.tensor());
     ggml_tensor* bih = ensure_contiguous_f32(ctx, b_ih.local_tensor());
     ggml_tensor* bhh = ensure_contiguous_f32(ctx, b_hh.local_tensor());
-    ggml_tensor* out = ggml_ops_gru(
-        ctx, xf, wih, whh, bih, bhh, ensure_contiguous_f32(ctx, h0), reverse, b);
+    ggml_tensor* h0_raw = ensure_contiguous_f32(ctx, h0.defined() ? h0.as_ggml_nd() : nullptr);
+    ggml_tensor* out = ggml_ops_gru(ctx, xf, wih, whh, bih, bhh, h0_raw, reverse, b);
     if (!out) {
         throw std::runtime_error(
             "nn::GRU::forward: ggml_ops_gru returned nullptr (x=" + tensor_desc(xf) +
             ", w_ih=" + tensor_desc(wih) + ", w_hh=" + tensor_desc(whh) + ")");
     }
-    return out;
+    tensor::Shape out_shape = input.shape();
+    out_shape.back() = out->ne[0];
+    tensor::Tensor result = tensor::Tensor::from_ggml(context, out, std::move(out_shape));
+    if (backend()) result = result.pin(backend());
+    return result;
 }
 
 } // namespace nn

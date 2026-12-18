@@ -1,4 +1,5 @@
 #include "speech_voices.h"
+#include "io/fs.h"
 #include "protocols/chat.h"
 
 #include <fstream>
@@ -11,12 +12,12 @@ bool load_speech_voices(const std::filesystem::path& root,
     error.clear();
     try {
         for (const auto& directory : std::filesystem::directory_iterator(root)) {
-            if (!directory.is_directory() || directory.path().filename().u8string().front() == '.') continue;
+            const std::string character = io::path_to_utf8(directory.path().filename());
+            if (!directory.is_directory() || character.empty() || character.front() == '.') continue;
             const auto config = directory.path() / "config.json";
             if (!std::filesystem::is_regular_file(config)) continue;
             std::ifstream input(config);
             const Json body = Json::parse(input);
-            const std::string character = directory.path().filename().u8string();
             const std::string language = body.at("lang").get<std::string>();
             const auto& emotions = body.at("emotions");
             if (!emotions.is_object() || emotions.empty() || language.empty()) {
@@ -29,7 +30,7 @@ bool load_speech_voices(const std::filesystem::path& root,
                 if (emotion.key().empty() || emotion.key().find_first_of("/\\") != std::string::npos) {
                     error = "invalid voice emotion name"; voices.clear(); return false;
                 }
-                const auto relative = std::filesystem::u8path(emotion.value().at("audio").get<std::string>());
+                const std::filesystem::path relative = io::utf8_to_path(emotion.value().at("audio").get<std::string>());
                 if (relative.is_absolute() || relative.has_root_name()) {
                     error = "voice audio must be relative: " + id; voices.clear(); return false;
                 }

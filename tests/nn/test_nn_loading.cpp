@@ -1,5 +1,7 @@
-#include "nn/io/load.h"
-#include "nn/io/gguf.h"
+#include "io/fs.h"
+#include "io/gguf.h"
+#include "io/load.h"
+#include "io/model_schema.h"
 #include "nn/nn.h"
 
 #include "ggml-backend.h"
@@ -13,7 +15,9 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,49 +26,48 @@ namespace {
 
 using testing::MemorySource;
 
-class Layer final : public nn::Module<Layer> {
-public:
-    nn::Parameter& weight = parameter("weight", nn::Parameter::required(nn::Shape{2, 3}));
-    nn::Parameter& bias = parameter("bias", nn::Parameter::optional(nn::Shape{2}));
+struct Layer final : public nn::Module {
+    nn::Parameter weight = nn::Parameter::required(tensor::Shape{2, 3});
+    nn::Parameter bias = nn::Parameter::optional(tensor::Shape{2});
 };
+static_assert(std::is_aggregate_v<Layer>, "Layer with nn::Parameter members must be a C++23 aggregate");
 
-class Model final : public nn::Module<Model> {
-public:
-    Layer& layer = submodule<Layer>("layer");
-    nn::Parameter& tied = parameter("tied", nn::Parameter::required(nn::Shape{2, 3}));
+struct Model final : public nn::Module {
+    Layer layer;
+    nn::Parameter tied = nn::Parameter::required(tensor::Shape{2, 3});
 
     Model() { tied.tie(layer.weight); }
+    NN_MODULE(layer, tied)
 };
 
-class EmbeddingModel final : public nn::Module<EmbeddingModel> {
-public:
-    nn::Embedding& embedding = submodule<nn::Embedding>("embedding");
+struct EmbeddingModel final : public nn::Module {
+    nn::Embedding embedding;
+};
+static_assert(std::is_aggregate_v<EmbeddingModel>, "EmbeddingModel must be an aggregate");
+
+struct CallableLeaf final : public nn::Module {
+    int forward(int value) const { return value + 1; }
 };
 
-class CallableLeaf final : public nn::Module<CallableLeaf> {
-public:
-    int forward(int value) { return value + 1; }
+struct OwnedModel final : public nn::Module {
+    CallableLeaf leaf;
+    nn::Parameter scale = nn::Parameter::required(tensor::Shape{1});
 };
+static_assert(std::is_aggregate_v<OwnedModel>, "OwnedModel must be an aggregate");
 
-class OwnedModel final : public nn::Module<OwnedModel> {
-public:
-    CallableLeaf& leaf = submodule<CallableLeaf>("leaf");
-    nn::Parameter& scale = parameter("scale", nn::Parameter::required(nn::Shape{1}));
+struct CapabilityModel final : public nn::Module {
+    nn::Linear linear;
+    nn::Embedding embedding;
+    nn::Conv1d conv;
+    nn::LayerNorm norm;
 };
+static_assert(std::is_aggregate_v<CapabilityModel>, "CapabilityModel must be an aggregate");
 
-class CapabilityModel final : public nn::Module<CapabilityModel> {
-public:
-    nn::Linear& linear = submodule<nn::Linear>("linear");
-    nn::Embedding& embedding = submodule<nn::Embedding>("embedding");
-    nn::Conv1d& conv = submodule<nn::Conv1d>("conv");
-    nn::LayerNorm& norm = submodule<nn::LayerNorm>("norm");
+struct SplitBackendModel final : public nn::Module {
+    Layer layer;
+    nn::Parameter extra = nn::Parameter::required(tensor::Shape{2});
 };
-
-class SplitBackendModel final : public nn::Module<SplitBackendModel> {
-public:
-    Layer& layer = submodule<Layer>("layer");
-    nn::Parameter& extra = parameter("extra", nn::Parameter::required(nn::Shape{2}));
-};
+static_assert(std::is_aggregate_v<SplitBackendModel>, "SplitBackendModel must be an aggregate");
 
 std::vector<uint8_t> bytes(const std::vector<float>& values) {
     std::vector<uint8_t> result(values.size() * sizeof(float));
@@ -103,7 +106,7 @@ struct TemporaryFile {
 TemporaryFile write_test_gguf() {
     const auto unique = std::chrono::high_resolution_clock::now().time_since_epoch().count();
     TemporaryFile file(std::filesystem::temp_directory_path() /
-                       ("nn-gguf-source-" + std::to_string(unique) + ".gguf"));
+                       io::utf8_to_path("nn-gguf-测试-" + std::to_string(unique) + ".gguf"));
 
     ggml_init_params params = {/*.mem_size =*/ 1024 * 1024, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false};
     std::unique_ptr<ggml_context, decltype(&ggml_free)> tensors(ggml_init(params), ggml_free);
@@ -123,7 +126,8 @@ TemporaryFile write_test_gguf() {
     gguf_set_arr_data(output.get(), "nn.storage_layout.offsets", GGUF_TYPE_INT32, offsets, 2);
     gguf_set_arr_data(output.get(), "nn.storage_layout.axes", GGUF_TYPE_INT32, axes, 2);
     gguf_add_tensor(output.get(), weight);
-    require(gguf_write_to_file(output.get(), file.path.string().c_str(), false), "failed to write GGUF test file");
+    require(gguf_write_to_file(output.get(), io::path_to_utf8(file.path).c_str(), false),
+            "failed to write GGUF test file");
     return file;
 }
 
@@ -140,7 +144,7 @@ TemporaryFile write_single_row_quantized_gguf() {
     ggml_tensor* native = ggml_new_tensor_4d(tensors.get(), GGML_TYPE_F16, 1, 1, 64, 1);
     ggml_set_name(native, "native.weight");
     std::vector<float> values(64);
-    for (size_t i = 0; i < values.size(); ++i) values[i] = std::sin(i * 0.1f);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = std::sin(static_cast<float>(i) * 0.1f);
     const std::vector<uint8_t> quantized = quantize_q4_0(values, 1, 64);
     std::memcpy(weight->data, quantized.data(), quantized.size());
 
@@ -170,19 +174,19 @@ int main() {
 
     try {
         OwnedModel owned;
-        require(owned.leaf(41) == 42, "CRTP module call did not forward to forward()");
+        require(owned.leaf(41) == 42, "deducing-this module call did not forward to forward()");
         require(owned.parameter_count() == 1, "owned parameter was not registered");
 
         CapabilityModel capability_model;
-        const nn::ModelSchema schema = capability_model.schema();
+        const io::ModelSchema schema = capability_model.schema();
         require(schema.to_json().find("\"path\":\"embedding.weight\"") != std::string::npos,
                 "model schema JSON omitted a canonical parameter path");
         require(schema.to_json().find("\"Q4_0\"") != std::string::npos,
                 "model schema JSON did not use canonical storage type names");
-        const nn::ParameterSchema* linear_weight = schema.find("linear.weight");
-        const nn::ParameterSchema* embedding_weight = schema.find("embedding.weight");
-        const nn::ParameterSchema* conv_weight = schema.find("conv.weight");
-        const nn::ParameterSchema* norm_weight = schema.find("norm.weight");
+        const io::ParameterSchema* linear_weight = schema.find("linear.weight");
+        const io::ParameterSchema* embedding_weight = schema.find("embedding.weight");
+        const io::ParameterSchema* conv_weight = schema.find("conv.weight");
+        const io::ParameterSchema* norm_weight = schema.find("norm.weight");
         require(linear_weight && linear_weight->supports_direct_storage(GGML_TYPE_Q4_K),
                 "linear schema omitted direct Q4_K storage");
         require(embedding_weight && embedding_weight->supports_direct_storage(GGML_TYPE_Q4_0) &&
@@ -196,51 +200,66 @@ int main() {
 
         Model model;
         MemorySource source;
-        source.add({"layer.weight", GGML_TYPE_F32, {3, 2}, {}, nn::Layout::permuted({1, 0}), 6 * sizeof(float)},
+        source.add({"layer.weight", GGML_TYPE_F32, {3, 2}, {}, tensor::Layout::permuted({1, 0}), 6 * sizeof(float)},
                    bytes({1, 2, 3, 4, 5, 6}));
 
-        nn::io::LoadResult result = nn::io::load_into(model, source, backend);
+        io::LoadResult result = io::load_into(model, source, backend);
         require(static_cast<bool>(result), result.error.c_str());
         require(model.parameter_count() == 3, "recursive parameter count mismatch");
         require(model.layer.weight.is_bound(), "required parameter was not bound");
         require(!model.layer.bias.is_bound(), "missing optional parameter was unexpectedly bound");
         require(model.tied.local_tensor() == model.layer.weight.local_tensor(), "tied parameter did not share storage");
         require(result.state->size() == 1, "state dict should contain one physical tensor");
-        require(model.layer.weight.logical_shape() == nn::Shape({2, 3}), "logical layout was not applied");
+        require(model.layer.weight.logical_shape() == tensor::Shape({2, 3}), "logical layout was not applied");
+
+        // Verify dropping LoadResult & moving a loaded aggregate keeps weights alive via Parameter::storage_owner_
+        Layer movable_layer;
+        MemorySource layer_src;
+        layer_src.add({"weight", GGML_TYPE_F32, {3, 2}, {}, tensor::Layout::permuted({1, 0}), 6 * sizeof(float)},
+                      bytes({10, 20, 30, 40, 50, 60}));
+        {
+            io::LoadResult layer_res = io::load_into(movable_layer, layer_src, backend);
+            require(static_cast<bool>(layer_res), layer_res.error.c_str());
+        }
+        Layer moved_layer = std::move(movable_layer);
+        std::vector<float> moved_vals(6);
+        ggml_backend_tensor_get(moved_layer.weight.local_tensor(), moved_vals.data(), 0, 6 * sizeof(float));
+        require(moved_vals == std::vector<float>({10, 20, 30, 40, 50, 60}),
+                "moved layer weights did not remain valid after LoadResult destruction");
 
         Model strict_model;
         MemorySource source_with_extra;
         source_with_extra.add(
-            {"layer.weight", GGML_TYPE_F32, {3, 2}, {}, nn::Layout::permuted({1, 0}), 6 * sizeof(float)},
+            {"layer.weight", GGML_TYPE_F32, {3, 2}, {}, tensor::Layout::permuted({1, 0}), 6 * sizeof(float)},
             bytes({1, 2, 3, 4, 5, 6}));
         source_with_extra.add(
-            {"unused.weight", GGML_TYPE_F32, {1}, {}, nn::Layout::identity(), sizeof(float)},
+            {"unused.weight", GGML_TYPE_F32, {1}, {}, tensor::Layout::identity(), sizeof(float)},
             bytes({1}));
-        nn::io::LoadResult strict_result = nn::io::load_into(strict_model, source_with_extra, backend);
+        io::LoadResult strict_result = io::load_into(strict_model, source_with_extra, backend);
         require(!strict_result && strict_result.error.find("unexpected parameters") != std::string::npos,
                 "strict loading accepted an unexpected source tensor");
 
         TemporaryFile file = write_test_gguf();
-        nn::io::GGUFSource gguf_source(file.path.string());
+        io::GGUFSource gguf_source(io::path_to_utf8(file.path));
         require(gguf_source.size() == 1, "GGUF source tensor count mismatch");
-        require(gguf_source.info(0).storage_shape == nn::Shape({3, 2}), "GGUF storage shape mismatch");
-        require(gguf_source.info(0).logical_shape == nn::Shape({2, 3}), "GGUF logical shape mismatch");
+        require(gguf_source.info(0).storage_shape == tensor::Shape({3, 2}), "GGUF storage shape mismatch");
+        require(gguf_source.info(0).logical_shape == tensor::Shape({2, 3}), "GGUF logical shape mismatch");
         const int64_t architecture = gguf_find_key(gguf_source.metadata_context(), "general.architecture");
         require(architecture >= 0, "GGUF metadata context is unavailable");
 
         TemporaryFile singleton_file = write_single_row_quantized_gguf();
-        nn::io::GGUFSource singleton_source(singleton_file.path.string());
-        require(singleton_source.info(0).storage_shape == nn::Shape({64, 1}),
+        io::GGUFSource singleton_source(singleton_file.path.string());
+        require(singleton_source.info(0).storage_shape == tensor::Shape({64, 1}),
                 "GGUF source dropped a quantized singleton output row");
-        require(singleton_source.info(0).logical_shape == nn::Shape({1, 1, 64, 1}),
+        require(singleton_source.info(0).logical_shape == tensor::Shape({1, 1, 64, 1}),
                 "GGUF singleton-row logical shape mismatch");
-        const auto native_index = singleton_source.find("native.weight");
+        const std::optional<size_t> native_index = singleton_source.find("native.weight");
         require(native_index && singleton_source.info(*native_index).storage_shape ==
-                    nn::Shape({1, 1, 64, 1}),
+                    tensor::Shape({1, 1, 64, 1}),
                 "GGUF source dropped native singleton convolution dimensions");
 
         Model gguf_model;
-        nn::io::LoadResult gguf_result = nn::io::load_into(gguf_model, gguf_source, backend);
+        io::LoadResult gguf_result = io::load_into(gguf_model, gguf_source, backend);
         require(static_cast<bool>(gguf_result), gguf_result.error.c_str());
         std::vector<float> loaded(6);
         ggml_backend_tensor_get(gguf_model.layer.weight.local_tensor(), loaded.data(), 0, loaded.size() * sizeof(float));
@@ -254,9 +273,9 @@ int main() {
         const size_t quantized_bytes = quantized.size();
         MemorySource quantized_source;
         quantized_source.add({"embedding.weight", GGML_TYPE_Q4_0, {32, 2}, {32, 2},
-                              nn::Layout::identity(), quantized_bytes}, std::move(quantized));
+                              tensor::Layout::identity(), quantized_bytes}, std::move(quantized));
         EmbeddingModel embedding_model;
-        nn::io::LoadResult embedding_result = nn::io::load_into(embedding_model, quantized_source, backend);
+        io::LoadResult embedding_result = io::load_into(embedding_model, quantized_source, backend);
         require(static_cast<bool>(embedding_result), embedding_result.error.c_str());
         require(embedding_model.embedding.weight.storage_type() == GGML_TYPE_Q4_0,
                 "quantized embedding was not preserved for direct execution");
@@ -271,11 +290,11 @@ int main() {
 
             SplitBackendModel split_model;
             MemorySource split_src;
-            split_src.add({"layer.weight", GGML_TYPE_F32, {2, 3}, {2, 3}, nn::Layout::identity(), 6 * sizeof(float)},
+            split_src.add({"layer.weight", GGML_TYPE_F32, {2, 3}, {2, 3}, tensor::Layout::identity(), 6 * sizeof(float)},
                           bytes({10, 20, 30, 40, 50, 60}));
-            split_src.add({"extra", GGML_TYPE_F32, {2}, {2}, nn::Layout::identity(), 2 * sizeof(float)},
+            split_src.add({"extra", GGML_TYPE_F32, {2}, {2}, tensor::Layout::identity(), 2 * sizeof(float)},
                           bytes({7, 8}));
-            nn::io::LoadResult split_res = nn::io::load_into(
+            io::LoadResult split_res = io::load_into(
                 split_model, split_src, [&](std::string_view path) {
                     return path.rfind("layer.", 0) == 0 ? backend : backend2;
                 });

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <thread>
 #include <vector>
+#include "io/fs.h"
 
 int main(int argc, char** argv) {
     const char* config_path = argc > 1
@@ -73,7 +74,7 @@ int main(int argc, char** argv) {
         uint32_t reference_rate = 0;
         std::string media_error;
         if (!domains::audio::load_wav_mono(
-                std::filesystem::u8path(argv[3]), reference, reference_rate, media_error) ||
+                io::utf8_to_path(argv[3]), reference, reference_rate, media_error) ||
             !tts_session_set_reference(first_session, reference.data(), reference.size(), static_cast<int32_t>(reference_rate), "hello", "en") ||
             !tts_session_set_reference(second_session, reference.data(), reference.size(), static_cast<int32_t>(reference_rate), "hello", "en")) {
             std::cerr << "Failed to prepare concurrency reference." << std::endl;

@@ -1,4 +1,5 @@
 #include "providers/moss_tts_nano/provider.h"
+#include "io/fs.h"
 
 #include "domains/audio/transforms/resample.h"
 #include "categories/tts/shared/provider_utils.h"
@@ -6,6 +7,7 @@
 #include "providers/moss_tts_nano/models/audio_tokenizer.h"
 #include "providers/moss_tts_nano/models/moss_lm.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 
 #include <algorithm>
 #include <cctype>
@@ -30,7 +32,7 @@ struct MossTTSNanoSharedState {
     ggml_backend_t lm_backend = nullptr;
     ggml_backend_t codec_backend = nullptr;
     ggml_backend_t codec_enc_backend = nullptr;
-    nn::WorkspacePool workspaces;
+    runtime::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
 
@@ -248,7 +250,7 @@ private:
         std::filesystem::path cache_file;
         if (!cache_dir.empty()) {
             const uint64_t key = tts::shared::fnv1a_hash(ref_audio_48k_.data(), ref_audio_48k_.size(), ref_text_);
-            cache_file = std::filesystem::u8path(cache_dir) / ("moss_nano_ref_" + std::to_string(key) + ".bin");
+            cache_file = io::utf8_to_path(cache_dir) / ("moss_nano_ref_" + std::to_string(key) + ".bin");
             if (std::filesystem::is_regular_file(cache_file)) {
                 std::ifstream in(cache_file, std::ios::binary | std::ios::ate);
                 if (in) {
@@ -373,9 +375,9 @@ std::shared_ptr<ITTSModel> load_model(
 ) {
     auto shared = std::make_shared<MossTTSNanoSharedState>();
 
-    const std::string tok_path = config.resolve_path(config.models.at("tokenizer")).u8string();
-    const std::string lm_path = config.resolve_path(config.models.at("lm")).u8string();
-    const std::string codec_path = config.resolve_path(config.models.at("audio_tokenizer")).u8string();
+    const std::string tok_path = io::path_to_utf8(config.resolve_path(config.models.at("tokenizer")));
+    const std::string lm_path = io::path_to_utf8(config.resolve_path(config.models.at("lm")));
+    const std::string codec_path = io::path_to_utf8(config.resolve_path(config.models.at("audio_tokenizer")));
 
     std::string tok_err;
     if (!shared->tokenizer.load_from_path(tok_path, tok_err)) {

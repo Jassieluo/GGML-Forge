@@ -1,12 +1,17 @@
 #include "providers/indextts/models/semantic_codec.h"
 
 #include "gguf.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
+#include "nn/functional/interpolation.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/policy.h"
 
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <span>
 
 namespace indextts {
 
@@ -15,6 +20,7 @@ IndexSemanticCodecModel::IndexSemanticCodecModel(const SemanticCodecConfig& cfg)
     vq_op.stride = 1; vq_op.padding = 0;
     dec_emb.stride = 1; dec_emb.padding = 3;
     dec_n.eps = 1e-6f;
+    dec_b.reserve(static_cast<size_t>(std::max(0, cfg_.vocos_num_layers)));
     for (int i = 0; i < cfg_.vocos_num_layers; ++i) {
         dec_b.emplace_back(cfg_.vocos_dim, 1e-6f);
     }
@@ -25,14 +31,13 @@ IndexSemanticCodecModel::IndexSemanticCodecModel(const SemanticCodecConfig& cfg)
 bool IndexSemanticCodecModel::load(const std::string& gguf_path, ggml_backend_t backend) {
     if (!backend) return false;
     try {
-        nn::io::GGUFSource source(gguf_path);
-        auto loaded = nn::io::load_into(*this, source, backend);
+        io::GGUFSource source(gguf_path);
+        const io::LoadResult loaded = io::load_into(*this, source, backend);
         if (!loaded) {
             std::cerr << "[IndexTTS Codec] load_into failed: " << loaded.error << std::endl;
             return false;
         }
-        weights_ = loaded.state;
-        this->to(backend);
+        this->set_backend(backend);
         backend_ = backend;
         loaded_ = true;
         return true;
@@ -46,7 +51,7 @@ std::vector<float> IndexSemanticCodecModel::decode(
     const int32_t* codes,
     int n_codes,
     ggml_backend_t backend,
-    nn::Workspace* workspace
+    runtime::Workspace* workspace
 ) const {
     if (!loaded_ || !codes || n_codes <= 0) return {};
     ggml_backend_t target = backend ? backend : backend_;
@@ -56,48 +61,42 @@ std::vector<float> IndexSemanticCodecModel::decode(
         clamped[static_cast<size_t>(i)] = std::clamp(codes[i], 0, cfg_.codebook_size - 1);
     }
 
-    nn::ComputePolicy policy = nn::ComputePolicy::for_backend(target);
+    runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(target);
     policy.activation_type = GGML_TYPE_F32;
-    nn::Context context(32 * 1024 * 1024, target);
-    context.set_compute_policy(policy);
-    ggml_context* ctx = context.native_handle();
+    tensor::Context context(target, policy);
+    tensor::Context::BackendGuard guard = context.use_backend(target);
 
-    auto* self = const_cast<IndexSemanticCodecModel*>(this);
-    ggml_tensor* ids = context.constant<int32_t>(
-        "codec.ids", {n_codes}, nn::data::copy(clamped));
-    ggml_tensor* emb = ggml_get_rows(ctx, self->vq_cb.tensor(), ids); // [8, T]
+    IndexSemanticCodecModel* self = const_cast<IndexSemanticCodecModel*>(this);
+    const tensor::Tensor ids = context.constant<int32_t>(
+        "codec.ids", {n_codes}, std::span<const int32_t>(clamped));
+    ggml_tensor* emb_raw = ggml_get_rows(
+        context.native_handle(), self->vq_cb.tensor(), ids.as_ggml_1d()); // GGML [8, T]
+    const tensor::Tensor emb = tensor::Tensor::from_ggml(
+        context, emb_raw, {n_codes, cfg_.codebook_dim});
 
-    // Transpose [8, T] -> [T, 8] for Conv1d out_project -> [T, 1024]
-    ggml_tensor* emb_lc = ggml_cont(ctx, ggml_transpose(ctx, emb));
-    ggml_tensor* q_lc = self->vq_op.forward_lcn(context, emb_lc); // [T, 1024]
+    // Transpose [T, 8] -> [8, T] for Conv1d out_project -> [1024, T]
+    const tensor::Tensor emb_cl = emb.transpose(0, 1).contiguous();
+    const tensor::Tensor q_cl = self->vq_op.forward(context, emb_cl);    // [1024, T]
 
     // VocosBackbone
-    ggml_tensor* h_lc = self->dec_emb.forward_lcn(context, q_lc); // [T, 384]
-    ggml_tensor* h_cl = ggml_cont(ctx, ggml_transpose(ctx, h_lc)); // [384, T]
-    h_cl = self->dec_n.forward(context, h_cl);
+    tensor::Tensor h_cl = self->dec_emb.forward(context, q_cl);          // [384, T]
+    tensor::Tensor h_td = h_cl.transpose(0, 1).contiguous();             // [T, 384]
+    h_td = self->dec_n.forward(context, h_td);
     for (size_t i = 0; i < self->dec_b.size(); ++i) {
-        h_cl = self->dec_b[i].forward(context, h_cl, target);
+        h_td = self->dec_b[i].forward(context, h_td);
     }
-    h_cl = self->dec_fn.forward(context, h_cl);
-    h_cl = self->dec_proj.forward(context, h_cl); // [1024, T]
+    h_td = self->dec_fn.forward(context, h_td);
+    h_td = self->dec_proj.forward(context, h_td);                        // [T, 1024]
 
-    // 2x nearest upsample along length (ne[1]) + Conv1d(k=3, p=1)
-    ggml_tensor* up_cl = nn::functional::interpolate_nearest_2x(ctx, h_cl); // [1024, 2*T]
-    ggml_tensor* up_lc = self->up.forward_lcn(context, ggml_cont(ctx, ggml_transpose(ctx, up_cl))); // [2*T, 1024]
-    ggml_tensor* out = ggml_cont(ctx, ggml_transpose(ctx, up_lc)); // [1024, 2*T]
+    // 2x nearest upsample along T + Conv1d(k=3, p=1)
+    const tensor::Tensor up_td = nn::functional::interpolate_nearest_2x(context, h_td); // [2*T, 1024]
+    const tensor::Tensor up_cl = self->up.forward(context, up_td.transpose(0, 1).contiguous()); // [1024, 2*T]
+    const tensor::Tensor out = up_cl.transpose(0, 1).contiguous();       // [2*T, 1024]
 
-    ggml_cgraph* graph = context.build(out, 4096);
-    nn::Workspace local_ws(target);
-    nn::Workspace* ws = workspace ? workspace : &local_ws;
-    nn::Executor executor(target, ws, policy);
-    executor.prepare(context, graph);
-    context.materialize();
-    executor.compute(context, graph);
-    executor.synchronize();
-
-    std::vector<float> res(static_cast<size_t>(ggml_nelements(out)));
-    ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
-    return res;
+    runtime::Executor executor(target, workspace, policy);
+    runtime::Graph graph = executor.build(context, out);
+    graph.run();
+    return graph.read_output<float>(out);
 }
 
 } // namespace indextts

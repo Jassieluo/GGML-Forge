@@ -1,9 +1,11 @@
-#pragma once
+﻿#pragma once
 
 #include "providers/fish_speech/models/common.h"
+#include "runtime/workspace.h"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,137 +32,169 @@ struct DACConfig {
     int frame_length = 2048; // hop_length * prod(downsample_factor)
 };
 
-struct DACResidualUnit : public nn::Module<DACResidualUnit> {
-    nn::SnakeBeta* act1 = nullptr;
-    nn::CausalConv1d* conv1 = nullptr;
-    nn::SnakeBeta* act2 = nullptr;
-    nn::CausalConv1d* conv2 = nullptr;
+struct DACResidualUnit : public nn::Module {
+    nn::SnakeBeta act1;
+    nn::CausalConv1d conv1;
+    nn::SnakeBeta act2;
+    nn::CausalConv1d conv2;
+
+    NN_MODULE(act1, conv1, act2, conv2)
 
     void configure(int dilation);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-struct DACWindowTransformer : public nn::Module<DACWindowTransformer> {
-    nn::ModuleList<FishTransformerBlock>* layers = nullptr;
-    nn::RMSNorm* norm = nullptr;
+struct DACWindowTransformer : public nn::Module {
+    std::vector<FishTransformerBlock> layers;
+    nn::RMSNorm norm;
 
     int dim = 1024;
     int n_head = 16;
     int head_dim = 64;
     int window_size = 128;
 
-    void configure(int n_layer, int model_dim, int heads, int hdim, int win_size, float rope_base = 10000.0f, float eps = 1e-5f);
-    // Input & output in LCN layout: [L, C]
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input_lcn, ggml_backend_t selected_backend = nullptr);
+    NN_MODULE(layers, norm)
+
+    void configure(
+        int n_layer, int model_dim, int heads, int hdim, int win_size,
+        float rope_base = 10000.0f, float eps = 1e-5f);
+    // Input & output in [C, L]
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_cl);
 };
 
-struct DACEncoderBlock : public nn::Module<DACEncoderBlock> {
-    DACResidualUnit* res1 = nullptr;
-    DACResidualUnit* res2 = nullptr;
-    DACResidualUnit* res3 = nullptr;
-    nn::SnakeBeta* act = nullptr;
-    nn::CausalConv1d* downconv = nullptr;
-    DACWindowTransformer* transformer = nullptr;
+struct DACEncoderBlock : public nn::Module {
+    DACResidualUnit res1;
+    DACResidualUnit res2;
+    DACResidualUnit res3;
+    nn::SnakeBeta act;
+    nn::CausalConv1d downconv;
+    std::optional<DACWindowTransformer> tr;
+
+    NN_MODULE(res1, res2, res3, act, downconv, tr)
 
     void configure(int stride, int in_dim, int n_t_layer);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-struct DACConvNeXtBlock : public nn::Module<DACConvNeXtBlock> {
-    nn::CausalConv1d* dwconv = nullptr;
-    nn::LayerNorm* norm = nullptr;
-    nn::Linear* pwconv1 = nullptr;
-    nn::Linear* pwconv2 = nullptr;
-    nn::Parameter* gamma = nullptr;
+struct DACConvNeXtBlock : public nn::Module {
+    nn::CausalConv1d dwconv;
+    nn::LayerNorm norm;
+    nn::Linear pwconv1;
+    nn::Linear pwconv2;
+    nn::Parameter gamma = nn::Parameter::optional(
+        std::nullopt, nn::Parameter::Usage::norm_affine);
+
+    NN_MODULE(dwconv, norm, pwconv1, pwconv2, gamma)
 
     void configure(int dim);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input_lcn, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_cl);
 };
 
-struct DACDownsampleStage : public nn::Module<DACDownsampleStage> {
-    nn::CausalConv1d* conv = nullptr;
-    DACConvNeXtBlock* block = nullptr;
+struct DACDownsampleStage : public nn::Module {
+    nn::CausalConv1d conv;
+    DACConvNeXtBlock block;
+
+    NN_MODULE(conv, block)
 
     void configure(int dim, int factor);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input_lcn, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_cl);
 };
 
-struct DACUpsampleStage : public nn::Module<DACUpsampleStage> {
-    nn::CausalConvTranspose1d* conv = nullptr;
-    DACConvNeXtBlock* block = nullptr;
+struct DACUpsampleStage : public nn::Module {
+    nn::CausalConvTranspose1d conv;
+    DACConvNeXtBlock block;
+
+    NN_MODULE(conv, block)
 
     void configure(int dim, int factor);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input_lcn, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input_cl);
 };
 
-struct DACCodebook : public nn::Module<DACCodebook> {
-    nn::Parameter& weight = parameter("weight", nn::Parameter::required(
-        std::nullopt, nn::Parameter::Usage::embedding_weight));
+struct DACCodebook : public nn::Module {
+    nn::Parameter weight = nn::Parameter::required(
+        std::nullopt, nn::Parameter::Usage::embedding_weight);
+
+    NN_MODULE(weight)
 };
 
-struct DACVectorQuantizer : public nn::Module<DACVectorQuantizer> {
-    nn::Conv1d& in_proj = submodule<nn::Conv1d>("in_proj");
-    nn::Conv1d& out_proj = submodule<nn::Conv1d>("out_proj");
-    DACCodebook& codebook = submodule<DACCodebook>("codebook");
+struct DACVectorQuantizer : public nn::Module {
+    nn::Conv1d in_proj;
+    nn::Conv1d out_proj;
+    DACCodebook codebook;
+
+    NN_MODULE(in_proj, out_proj, codebook)
 };
 
-struct DACResidualVQ : public nn::Module<DACResidualVQ> {
-    nn::ModuleList<DACVectorQuantizer>* quantizers = nullptr;
+struct DACResidualVQ : public nn::Module {
+    std::vector<DACVectorQuantizer> quantizers;
+
+    NN_MODULE(quantizers)
+
     void configure(int count);
 };
 
-struct DACDownsampleRVQ : public nn::Module<DACDownsampleRVQ> {
-    DACResidualVQ* semantic_quantizer = nullptr;
-    DACResidualVQ* quantizer = nullptr;
-    nn::ModuleList<DACDownsampleStage>* downsample = nullptr;
-    nn::ModuleList<DACUpsampleStage>* upsample = nullptr;
-    DACWindowTransformer* pre_module = nullptr;
-    DACWindowTransformer* post_module = nullptr;
+struct DACDownsampleRVQ : public nn::Module {
+    DACResidualVQ semantic_quantizer;
+    DACResidualVQ quantizer;
+    std::vector<DACDownsampleStage> downsample;
+    std::vector<DACUpsampleStage> upsample;
+    DACWindowTransformer pre_module;
+    DACWindowTransformer post_module;
+
+    NN_MODULE(semantic_quantizer, quantizer, downsample, upsample, pre_module, post_module)
 
     void configure(const DACConfig& cfg);
 };
 
-struct DACDecoderBlock : public nn::Module<DACDecoderBlock> {
-    nn::SnakeBeta* act = nullptr;
-    nn::CausalConvTranspose1d* upconv = nullptr;
-    DACResidualUnit* res1 = nullptr;
-    DACResidualUnit* res2 = nullptr;
-    DACResidualUnit* res3 = nullptr;
+struct DACDecoderBlock : public nn::Module {
+    nn::SnakeBeta act;
+    nn::CausalConvTranspose1d upconv;
+    DACResidualUnit res1;
+    DACResidualUnit res2;
+    DACResidualUnit res3;
+
+    NN_MODULE(act, upconv, res1, res2, res3)
 
     void configure(int stride);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-struct DACEncoder : public nn::Module<DACEncoder> {
-    nn::CausalConv1d* conv_in = nullptr;
-    nn::ModuleList<DACEncoderBlock>* blocks = nullptr;
-    nn::SnakeBeta* act_out = nullptr;
-    nn::CausalConv1d* conv_out = nullptr;
+struct DACEncoder : public nn::Module {
+    nn::CausalConv1d conv_in;
+    std::vector<DACEncoderBlock> blocks;
+    nn::SnakeBeta act_out;
+    nn::CausalConv1d conv_out;
+
+    NN_MODULE(conv_in, blocks, act_out, conv_out)
 
     void configure(const DACConfig& cfg);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* audio_lcn, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& audio_cl);
 };
 
-struct DACDecoder : public nn::Module<DACDecoder> {
-    nn::CausalConv1d* conv_in = nullptr;
-    nn::ModuleList<DACDecoderBlock>* blocks = nullptr;
-    nn::SnakeBeta* act_out = nullptr;
-    nn::CausalConv1d* conv_out = nullptr;
+struct DACDecoder : public nn::Module {
+    nn::CausalConv1d conv_in;
+    std::vector<DACDecoderBlock> blocks;
+    nn::SnakeBeta act_out;
+    nn::CausalConv1d conv_out;
+
+    NN_MODULE(conv_in, blocks, act_out, conv_out)
 
     void configure(const DACConfig& cfg);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* latents_lcn, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& latents_cl);
 };
 
-class DACCodec : public nn::Module<DACCodec> {
+class DACCodec : public nn::Module {
 public:
     DACConfig config;
-    DACEncoder* encoder = nullptr;
-    DACDownsampleRVQ* quantizer = nullptr;
-    DACDecoder* decoder = nullptr;
+    DACEncoder encoder;
+    DACDownsampleRVQ quantizer;
+    DACDecoder decoder;
 
     DACCodec();
     explicit DACCodec(const DACConfig& cfg);
-    ~DACCodec() override;
+    ~DACCodec();
+
+    NN_MODULE(encoder, quantizer, decoder)
 
     void configure(const DACConfig& cfg);
     bool load(
@@ -169,20 +203,19 @@ public:
         ggml_backend_t encoder_backend = nullptr);
 
     // Encode 44.1 kHz mono waveform -> frame-major codes [out_frames, 1 + n_codebooks]
-    // (code at frame t, codebook cb is out[t * (1 + n_codebooks) + cb]).
     std::vector<int32_t> encode(
         const float* audio_44k,
         size_t sample_count,
         int& out_frames,
         ggml_backend_t selected_backend = nullptr,
-        nn::Workspace* workspace = nullptr);
+        runtime::Workspace* workspace = nullptr);
 
     // Decode frame-major codes [n_frames, 1 + n_codebooks] -> 44.1 kHz mono waveform.
     std::vector<float> decode(
         const int32_t* frame_major_codes,
         int n_frames,
         ggml_backend_t selected_backend = nullptr,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         int chunk_frames = 256,
         int left_context_frames = 64);
 

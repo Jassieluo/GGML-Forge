@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace domains::text {
@@ -21,6 +22,7 @@ public:
         std::string& error);
 
     void add_special_token(const std::string& token, int32_t id);
+    void add_default_special_tokens(const std::vector<std::pair<std::string, int32_t>>& defaults);
 
     bool is_loaded() const noexcept { return loaded_; }
 

@@ -1,5 +1,6 @@
 #include "providers/gpt_sovits/models/vits/vits.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -44,6 +45,10 @@ bool parse_float_strict(const std::string& text, float& out) {
     if (!end || *end != '\0' || !std::isfinite(val)) return false;
     out = val;
     return true;
+}
+
+tensor::Tensor conv1d_tc(nn::Conv1d& conv, tensor::Context& context, const tensor::Tensor& x_tc) {
+    return conv.forward(context, x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
 }
 
 } // namespace
@@ -161,42 +166,40 @@ void DBCacheBranchState::record_miss() {
     cont = 0;
 }
 
-struct ggml_tensor* VITSModelCFM::forward_from_latent(
-    nn::Context& context,
-    struct ggml_tensor* latent,
-    struct ggml_tensor* speaker_embedding,
-    VITSRunState& state,
-    ggml_backend_t backend
+tensor::Tensor VITSModelCFM::forward_from_latent(
+    tensor::Context& context,
+    const tensor::Tensor& latent,
+    const tensor::Tensor& speaker_embedding,
+    VITSRunState& state
 ) {
     (void)state;
-    return generator->forward(context, latent, speaker_embedding, backend);
+    return generator->forward(context, latent, speaker_embedding);
 }
 
-struct ggml_tensor* VITSModelCFM::condition_features(
-    nn::Context& context,
-    ggml_tensor* semantic_features,
-    ggml_tensor* speaker_embedding,
-    ggml_backend_t backend
+tensor::Tensor VITSModelCFM::condition_features(
+    tensor::Context& context,
+    const tensor::Tensor& semantic_features,
+    const tensor::Tensor& speaker_embedding
 ) {
-    if (!semantic_features) return nullptr;
+    if (!semantic_features.defined()) return {};
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* features = bridge_projection.forward(context, semantic_features);
-    features = ggml_leaky_relu(ctx, features, 0.01f, false);
+    tensor::Tensor features = conv1d_tc(bridge_projection, context, semantic_features);
+    ggml_tensor* lrelu = ggml_leaky_relu(ctx, features.as_ggml_2d(), 0.01f, false);
+    features = tensor::Tensor::from_ggml(context, lrelu, features.shape());
     const double scale = profile.feature_rate_scale;
-    const int64_t target_length = static_cast<int64_t>(semantic_features->ne[1] * scale);
+    const int64_t target_length = static_cast<int64_t>(semantic_features.size(0) * scale);
     features = nn::F::interpolate_nearest(context, features, target_length, scale);
-    return wns1.forward(context, features, speaker_embedding, backend);
+    return wns1.forward(context, features, speaker_embedding);
 }
 
 FlowMatchingInputs VITSModelCFM::prepare_inputs(
-    nn::Context& context,
+    tensor::Context& context,
     int T_mel,
     int cur_len,
     int prompt_len,
-    struct ggml_tensor* prompt_mel_tensor,
+    const tensor::Tensor& prompt_mel_tensor,
     std::mt19937& gen
 ) {
-    struct ggml_context* ctx = context.native_handle();
     const int mel_channels = profile.prompt_mel_channels > 0 ? profile.prompt_mel_channels : 100;
     const float temperature = profile.noise_temperature > 0.0f ? profile.noise_temperature : 1.0f;
 
@@ -211,35 +214,31 @@ FlowMatchingInputs VITSModelCFM::prepare_inputs(
             x_host[static_cast<size_t>(t * mel_channels + c)] = 0.0f;
         }
     }
-    struct ggml_tensor* x = context.constant<float>(
-        "vits.cfm.noise", {mel_channels, T_mel}, nn::data::copy(x_host));
+    tensor::Tensor x = context.constant<float>(
+        "vits.cfm.noise", {T_mel, mel_channels}, x_host);
 
     // Construct prompt_x
-    struct ggml_tensor* prompt_x = nullptr;
-    if (prompt_len > 0 && prompt_mel_tensor) {
-        std::vector<float> zero_tail(static_cast<size_t>(mel_channels * cur_len), 0.0f);
-        struct ggml_tensor* tail = context.constant<float>(
-            "vits.cfm.prompt_tail", {mel_channels, cur_len}, nn::data::copy(zero_tail));
-        prompt_x = ggml_concat(ctx, prompt_mel_tensor, tail, 1);
+    tensor::Tensor prompt_x;
+    if (prompt_len > 0 && prompt_mel_tensor.defined()) {
+        tensor::Tensor tail = context.zeros<float>("vits.cfm.prompt_tail", {cur_len, mel_channels});
+        prompt_x = tensor::Tensor::cat({prompt_mel_tensor, tail}, 0);
     } else {
-        std::vector<float> zeros(static_cast<size_t>(mel_channels * T_mel), 0.0f);
-        prompt_x = context.constant<float>(
-            "vits.cfm.prompt", {mel_channels, T_mel}, nn::data::copy(zeros));
+        prompt_x = context.zeros<float>("vits.cfm.prompt", {T_mel, mel_channels});
     }
 
     // Construct prompt_mask
-    std::vector<float> mask_host(T_mel, 1.0f);
+    std::vector<float> mask_host(static_cast<size_t>(T_mel), 1.0f);
     for (int t = 0; t < prompt_len; ++t) {
-        mask_host[t] = 0.0f;
+        mask_host[static_cast<size_t>(t)] = 0.0f;
     }
-    struct ggml_tensor* prompt_mask = context.constant<float>(
-        "vits.cfm.prompt_mask", {1, T_mel}, nn::data::copy(mask_host));
+    tensor::Tensor prompt_mask = context.constant<float>(
+        "vits.cfm.prompt_mask", {T_mel, 1}, mask_host);
 
     // Construct pos_tensor for RoPE
-    std::vector<int32_t> pos_host(T_mel);
-    for (int i = 0; i < T_mel; ++i) pos_host[i] = i;
-    struct ggml_tensor* pos_tensor = context.constant<int32_t>(
-        "vits.cfm.position", {T_mel}, nn::data::copy(pos_host));
+    std::vector<int32_t> pos_host(static_cast<size_t>(T_mel));
+    for (int i = 0; i < T_mel; ++i) pos_host[static_cast<size_t>(i)] = i;
+    tensor::Tensor pos_tensor = context.constant<int32_t>(
+        "vits.cfm.position", {T_mel}, pos_host);
 
     FlowMatchingInputs inputs;
     inputs.x = x;
@@ -249,13 +248,11 @@ FlowMatchingInputs VITSModelCFM::prepare_inputs(
     return inputs;
 }
 
-struct ggml_tensor* VITSModelCFM::integrate(
-    nn::Context& context,
+tensor::Tensor VITSModelCFM::integrate(
+    tensor::Context& context,
     const FlowMatchingInputs& inputs,
-    struct ggml_tensor* text_embed,
-    ggml_backend_t backend
+    const tensor::Tensor& text_embed
 ) {
-    struct ggml_context* ctx = context.native_handle();
     int n_timesteps = this->cfm_steps;
     if (n_timesteps < 1) {
         n_timesteps = profile.default_inference_steps > 0 ? profile.default_inference_steps : 8;
@@ -263,87 +260,83 @@ struct ggml_tensor* VITSModelCFM::integrate(
     const float dt = 1.0f / n_timesteps;
     const float cfg_rate = (this->cfm_cfg_rate >= 0.0f) ? this->cfm_cfg_rate : profile.default_cfg_rate;
     const bool use_cfg = cfg_rate > 1e-5f;
-    struct ggml_tensor* x = inputs.x;
+    tensor::Tensor x = inputs.x;
 
     // Precompute static timestep embeddings (TS optimization)
-    struct ggml_tensor* d_emb = estimator.has_step_embedding()
-        ? estimator.embed_delta(context, dt, backend)
-        : nullptr;
-    std::vector<struct ggml_tensor*> t_cond_list(n_timesteps);
+    tensor::Tensor d_emb = estimator.has_step_embedding()
+        ? estimator.embed_delta(context, dt)
+        : tensor::Tensor{};
+    std::vector<tensor::Tensor> t_cond_list(static_cast<size_t>(n_timesteps));
     for (int j = 0; j < n_timesteps; ++j) {
         const float t_val = std::max(0.0f, std::min(1.0f, static_cast<float>(j) * dt));
-        struct ggml_tensor* t_emb = estimator.embed_time(context, t_val, backend);
-        t_cond_list[j] = d_emb ? ggml_add(ctx, t_emb, d_emb) : t_emb;
+        tensor::Tensor t_emb = estimator.embed_time(context, t_val);
+        t_cond_list[static_cast<size_t>(j)] = d_emb.defined() ? (t_emb + d_emb) : t_emb;
     }
 
-    struct ggml_tensor* zero_prompt = nullptr;
+    tensor::Tensor zero_prompt;
     if (use_cfg) {
-        const size_t n_elems = static_cast<size_t>(x->ne[0] * x->ne[1]);
-        std::vector<float> zeros(n_elems, 0.0f);
-        zero_prompt = context.constant<float>(
-            "vits.cfm.zero_prompt", {x->ne[0], x->ne[1]}, nn::data::copy(zeros));
+        zero_prompt = context.zeros<float>("vits.cfm.zero_prompt", {x.size(0), x.size(1)});
     }
 
     for (int j = 0; j < n_timesteps; ++j) {
-        struct ggml_tensor* v_pred = estimator.velocity(
-            context, x, inputs.prompt_x, t_cond_list[j], text_embed,
-            inputs.pos_tensor, backend);
+        tensor::Tensor v_pred = estimator.velocity(
+            context, x, inputs.prompt_x, t_cond_list[static_cast<size_t>(j)],
+            text_embed, inputs.pos_tensor);
         if (use_cfg) {
-            struct ggml_tensor* v_neg = estimator.velocity(
-                context, x, zero_prompt, t_cond_list[j], text_embed,
-                inputs.pos_tensor, backend);
-            struct ggml_tensor* diff = ggml_sub(ctx, v_pred, v_neg);
-            v_pred = ggml_add(ctx, v_pred, ggml_scale(ctx, diff, cfg_rate));
+            tensor::Tensor v_neg = estimator.velocity(
+                context, x, zero_prompt, t_cond_list[static_cast<size_t>(j)],
+                text_embed, inputs.pos_tensor);
+            v_pred = v_pred + (v_pred - v_neg) * cfg_rate;
         }
-        x = ggml_add(ctx, x, ggml_scale(ctx, v_pred, dt));
-        x = ggml_mul(ctx, x, ggml_repeat(ctx, inputs.prompt_mask, x));
+        x = (x + v_pred * dt) * inputs.prompt_mask;
     }
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-CFM Debug] Completed ODE Euler loop" << std::endl;
     return x;
 }
 
-struct ggml_tensor* VITSModelCFM::forward(
-    nn::Context& context,
-    struct ggml_tensor* phone_ids,
-    struct ggml_tensor* phone_lengths,
-    struct ggml_tensor* word2ph,
-    struct ggml_tensor* bert_features,
-    struct ggml_tensor* prompt_semantics,
-    struct ggml_tensor* refer_audio,
+tensor::Tensor VITSModelCFM::forward(
+    tensor::Context& context,
+    const tensor::Tensor& phone_ids,
+    const tensor::Tensor& phone_lengths,
+    const tensor::Tensor& word2ph,
+    const tensor::Tensor& bert_features,
+    const tensor::Tensor& prompt_semantics,
+    const tensor::Tensor& refer_audio,
     VITSRunState& state,
-    float speed,
-    ggml_backend_t backend
+    float speed
 ) {
-    struct ggml_context* ctx_graph = context.native_handle();
-    EncodeResult res = encode_semantic_base(context, phone_ids, prompt_semantics, refer_audio, backend);
-    struct ggml_tensor* y2 = res.y2;
-    struct ggml_tensor* ge = res.ge;
+    (void)phone_lengths;
+    (void)word2ph;
+    (void)bert_features;
+    EncodeResult res = encode_semantic_base(context, phone_ids, prompt_semantics, refer_audio);
+    tensor::Tensor y2 = res.y2;
+    tensor::Tensor ge = res.ge;
     int T_y = res.T_y;
 
-    if (!y2) {
-        return nullptr;
+    if (!y2.defined()) {
+        return {};
     }
 
     // Bridge projection: 192 -> 512
     if (speed > 0.0f && speed != 1.0f) {
         const int64_t speed_adjusted_len = static_cast<int64_t>(T_y / speed) + 1;
         y2 = nn::F::interpolate_linear(context, y2, speed_adjusted_len);
-        if (!y2) {
-            return nullptr;
+        if (!y2.defined()) {
+            return {};
         }
         T_y = static_cast<int>(speed_adjusted_len);
     }
 
-    struct ggml_tensor* cond_text = condition_features(context, y2, ge, backend);
-    if (!cond_text) return nullptr;
-    const int64_t target_len = cond_text->ne[1];
+    tensor::Tensor cond_text = condition_features(context, y2, ge);
+    if (!cond_text.defined()) return {};
+    const int64_t target_len = cond_text.size(0);
 
     int prompt_len = 0;
     int prompt_start = 0;
     const int mel_channels = profile.prompt_mel_channels > 0 ? profile.prompt_mel_channels : 100;
     int mel_frames = !state.prompt_mel.empty()
         ? static_cast<int>(state.prompt_mel.size() / mel_channels) : 0;
-    int fea_ref_frames = !state.prompt_features.empty() ? (int)(state.prompt_features.size() / 512) : 0;
+    int fea_ref_frames = !state.prompt_features.empty() ? static_cast<int>(state.prompt_features.size() / 512) : 0;
 
     int T_min = 0;
     if (mel_frames > 0 && fea_ref_frames > 0) {
@@ -371,55 +364,50 @@ struct ggml_tensor* VITSModelCFM::forward(
     }
     std::mt19937 gen(seed);
 
-    struct ggml_tensor* orig_fea_ref = nullptr;
-    struct ggml_tensor* orig_prompt_mel = nullptr;
-    struct ggml_tensor* rolling_fea_ref = nullptr;
-    struct ggml_tensor* rolling_prompt_mel = nullptr;
+    tensor::Tensor orig_fea_ref;
+    tensor::Tensor orig_prompt_mel;
+    tensor::Tensor rolling_fea_ref;
+    tensor::Tensor rolling_prompt_mel;
     if (prompt_len > 0) {
         const float* sliced_fea_ptr = state.prompt_features.data() + prompt_start * 512;
         orig_fea_ref = context.constant<float>(
-            "vits.cfm.prompt_features", {512, prompt_len},
-            nn::data::copy(sliced_fea_ptr, static_cast<size_t>(512 * prompt_len)));
+            "vits.cfm.prompt_features", {prompt_len, 512},
+            sliced_fea_ptr, static_cast<size_t>(512 * prompt_len));
         const float* sliced_mel_ptr = state.prompt_mel.data() + prompt_start * mel_channels;
         orig_prompt_mel = context.constant<float>(
-            "vits.cfm.prompt_init", {mel_channels, prompt_len},
-            nn::data::copy(sliced_mel_ptr, static_cast<size_t>(mel_channels * prompt_len)));
+            "vits.cfm.prompt_init", {prompt_len, mel_channels},
+            sliced_mel_ptr, static_cast<size_t>(mel_channels * prompt_len));
         rolling_fea_ref = orig_fea_ref;
         rolling_prompt_mel = orig_prompt_mel;
     }
 
-    struct ggml_tensor* all_chunks = nullptr;
+    tensor::Tensor all_chunks;
     for (int64_t idx = 0; idx < target_len; idx += chunk_len) {
         const int64_t cur_len = std::min<int64_t>(chunk_len, target_len - idx);
-        struct ggml_tensor* cond_chunk = (idx == 0 && cur_len == target_len)
+        tensor::Tensor cond_chunk = (idx == 0 && cur_len == target_len)
             ? cond_text
-            : ggml_cont(ctx_graph, ggml_view_2d(
-                  ctx_graph, cond_text, 512, cur_len, cond_text->nb[1],
-                  static_cast<size_t>(idx) * cond_text->nb[1]));
+            : cond_text.slice(0, idx, idx + cur_len).contiguous();
 
-        struct ggml_tensor* chunk_fea_ref = rolling_fea_ref;
-        struct ggml_tensor* chunk_prompt_mel = rolling_prompt_mel;
-        if (is_v5 && idx > 0 && prompt_len > 0 && orig_fea_ref && orig_prompt_mel && rolling_fea_ref && rolling_prompt_mel) {
+        tensor::Tensor chunk_fea_ref = rolling_fea_ref;
+        tensor::Tensor chunk_prompt_mel = rolling_prompt_mel;
+        if (is_v5 && idx > 0 && prompt_len > 0 && orig_fea_ref.defined() && orig_prompt_mel.defined() &&
+            rolling_fea_ref.defined() && rolling_prompt_mel.defined()) {
             const int tail = std::min({
                 32, prompt_len,
-                static_cast<int>(rolling_prompt_mel->ne[1]),
-                static_cast<int>(rolling_fea_ref->ne[1])
+                static_cast<int>(rolling_prompt_mel.size(0)),
+                static_cast<int>(rolling_fea_ref.size(0))
             });
             const int prefix = prompt_len - tail;
             if (prefix > 0 && tail > 0) {
-                auto* mel_prefix = ggml_cont(ctx_graph, ggml_view_2d(
-                    ctx_graph, orig_prompt_mel, mel_channels, prefix, orig_prompt_mel->nb[1], 0));
-                auto* mel_tail = ggml_cont(ctx_graph, ggml_view_2d(
-                    ctx_graph, rolling_prompt_mel, mel_channels, tail, rolling_prompt_mel->nb[1],
-                    static_cast<size_t>(rolling_prompt_mel->ne[1] - tail) * rolling_prompt_mel->nb[1]));
-                chunk_prompt_mel = ggml_concat(ctx_graph, mel_prefix, mel_tail, 1);
+                tensor::Tensor mel_prefix = orig_prompt_mel.slice(0, 0, prefix).contiguous();
+                const int64_t roll_mel_len = rolling_prompt_mel.size(0);
+                tensor::Tensor mel_tail = rolling_prompt_mel.slice(0, roll_mel_len - tail, roll_mel_len).contiguous();
+                chunk_prompt_mel = tensor::Tensor::cat({mel_prefix, mel_tail}, 0);
 
-                auto* fea_prefix = ggml_cont(ctx_graph, ggml_view_2d(
-                    ctx_graph, orig_fea_ref, 512, prefix, orig_fea_ref->nb[1], 0));
-                auto* fea_tail = ggml_cont(ctx_graph, ggml_view_2d(
-                    ctx_graph, rolling_fea_ref, 512, tail, rolling_fea_ref->nb[1],
-                    static_cast<size_t>(rolling_fea_ref->ne[1] - tail) * rolling_fea_ref->nb[1]));
-                chunk_fea_ref = ggml_concat(ctx_graph, fea_prefix, fea_tail, 1);
+                tensor::Tensor fea_prefix = orig_fea_ref.slice(0, 0, prefix).contiguous();
+                const int64_t roll_fea_len = rolling_fea_ref.size(0);
+                tensor::Tensor fea_tail = rolling_fea_ref.slice(0, roll_fea_len - tail, roll_fea_len).contiguous();
+                chunk_fea_ref = tensor::Tensor::cat({fea_prefix, fea_tail}, 0);
             } else if (prefix == 0 && tail > 0) {
                 chunk_prompt_mel = rolling_prompt_mel;
                 chunk_fea_ref = rolling_fea_ref;
@@ -429,43 +417,35 @@ struct ggml_tensor* VITSModelCFM::forward(
             }
         }
 
-        const int cur_prompt_len = chunk_fea_ref ? static_cast<int>(chunk_fea_ref->ne[1]) : 0;
+        const int cur_prompt_len = chunk_fea_ref.defined() ? static_cast<int>(chunk_fea_ref.size(0)) : 0;
         const int T_mel = cur_prompt_len + static_cast<int>(cur_len);
 
-        struct ggml_tensor* cond_padded = cur_prompt_len > 0
-            ? ggml_concat(ctx_graph, chunk_fea_ref, cond_chunk, 1)
+        tensor::Tensor cond_padded = cur_prompt_len > 0
+            ? tensor::Tensor::cat({chunk_fea_ref, cond_chunk}, 0)
             : cond_chunk;
-        struct ggml_tensor* text_embed = estimator.encode_text(
-            context, cond_padded, T_mel, backend);
+        tensor::Tensor text_embed = estimator.encode_text(context, cond_padded, T_mel);
         FlowMatchingInputs inputs = prepare_inputs(
             context, T_mel, static_cast<int>(cur_len), cur_prompt_len, chunk_prompt_mel, gen);
-        struct ggml_tensor* x_chunk = integrate(context, inputs, text_embed, backend);
-        struct ggml_tensor* res_chunk = cur_prompt_len > 0
-            ? ggml_cont(ctx_graph, ggml_view_2d(
-                  ctx_graph, x_chunk, mel_channels, cur_len, x_chunk->nb[1],
-                  static_cast<size_t>(cur_prompt_len) * x_chunk->nb[1]))
+        tensor::Tensor x_chunk = integrate(context, inputs, text_embed);
+        tensor::Tensor res_chunk = cur_prompt_len > 0
+            ? x_chunk.slice(0, cur_prompt_len, cur_prompt_len + cur_len).contiguous()
             : x_chunk;
 
-        all_chunks = all_chunks ? ggml_concat(ctx_graph, all_chunks, res_chunk, 1) : res_chunk;
+        all_chunks = all_chunks.defined() ? tensor::Tensor::cat({all_chunks, res_chunk}, 0) : res_chunk;
 
         if (idx + cur_len < target_len && prompt_len > 0) {
             const int next_prompt_len = std::min(prompt_len, static_cast<int>(cur_len));
-            const size_t mel_offset = static_cast<size_t>(cur_len - next_prompt_len) * res_chunk->nb[1];
-            rolling_prompt_mel = ggml_cont(ctx_graph, ggml_view_2d(
-                ctx_graph, res_chunk, mel_channels, next_prompt_len, res_chunk->nb[1], mel_offset));
-            const size_t fea_offset = static_cast<size_t>(cur_len - next_prompt_len) * cond_chunk->nb[1];
-            rolling_fea_ref = ggml_cont(ctx_graph, ggml_view_2d(
-                ctx_graph, cond_chunk, 512, next_prompt_len, cond_chunk->nb[1], fea_offset));
+            rolling_prompt_mel = res_chunk.slice(0, cur_len - next_prompt_len, cur_len).contiguous();
+            rolling_fea_ref = cond_chunk.slice(0, cur_len - next_prompt_len, cur_len).contiguous();
         }
     }
 
     // Denormalize Mel spectrogram back to linear range: (x + 1)/2 * 14 - 12
-    struct ggml_tensor* target_mel = nn::F::add_scalar(
-        ctx_graph, ggml_scale(ctx_graph, nn::F::add_scalar(ctx_graph, all_chunks, 1.0f), 7.0f), -12.0f);
+    tensor::Tensor target_mel = (all_chunks + 1.0f) * 7.0f - 12.0f;
 
     // Feed to final BigVGAN / HiFi-GAN generator vocoder
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-CFM Debug] Running Final Generator Vocoder" << std::endl;
-    return generator->forward(context, target_mel, ge, backend);
+    return generator->forward(context, target_mel, ge);
 }
 
 bool VITSModelCFM::synthesize_staged(
@@ -475,14 +455,14 @@ bool VITSModelCFM::synthesize_staged(
     VITSRunState& state,
     float speed,
     ggml_backend_t backend,
-    nn::Workspace* workspace,
+    runtime::Workspace* workspace,
     std::vector<float>& out_audio
 ) {
     if (!backend || target_phone_ids.empty() || pred_semantics.empty() || speaker_embedding.empty()) {
         return false;
     }
 
-    const nn::ComputePolicy compute_policy = nn::ComputePolicy::for_backend(backend);
+    const runtime::ComputePolicy compute_policy = runtime::ComputePolicy::for_backend(backend);
 
     // Stage 1: Semantic encoding, optional speed resampling, and wns1 conditioning.
     std::vector<float> cond_text_host;
@@ -492,50 +472,44 @@ bool VITSModelCFM::synthesize_staged(
     int64_t ge_ne0 = 0;
     int64_t ge_ne1 = 0;
     {
-        nn::Context stage1_ctx(32 * 1024 * 1024, backend);
-        stage1_ctx.set_compute_policy(compute_policy);
-        auto* phone_tensor = stage1_ctx.input<int32_t>(
-            "target_phone_ids", {static_cast<int64_t>(target_phone_ids.size())},
-            nn::data::borrow(target_phone_ids));
-        auto* sem_tensor = stage1_ctx.input<int32_t>(
-            "pred_semantics", {static_cast<int64_t>(pred_semantics.size())},
-            nn::data::borrow(pred_semantics));
-        auto* ge_in_tensor = stage1_ctx.input<float>(
-            "speaker_embedding", {static_cast<int64_t>(speaker_embedding.size()), 1},
-            nn::data::borrow(speaker_embedding));
+        tensor::Context stage1_ctx(backend, compute_policy);
+        tensor::Tensor phone_tensor = stage1_ctx.input<int32_t>(
+            "target_phone_ids", {static_cast<int64_t>(target_phone_ids.size())});
+        tensor::Tensor sem_tensor = stage1_ctx.input<int32_t>(
+            "pred_semantics", {static_cast<int64_t>(pred_semantics.size())});
+        tensor::Tensor ge_in_tensor = stage1_ctx.input<float>(
+            "speaker_embedding", {1, static_cast<int64_t>(speaker_embedding.size())});
 
-        EncodeResult res = encode_semantic_base(stage1_ctx, phone_tensor, sem_tensor, ge_in_tensor, backend);
-        struct ggml_tensor* y2 = res.y2;
-        struct ggml_tensor* ge = res.ge;
-        if (!y2 || !ge) return false;
+        EncodeResult res = encode_semantic_base(stage1_ctx, phone_tensor, sem_tensor, ge_in_tensor);
+        tensor::Tensor y2 = res.y2;
+        tensor::Tensor ge = res.ge;
+        if (!y2.defined() || !ge.defined()) return false;
 
         if (speed > 0.0f && speed != 1.0f) {
             const int64_t speed_adjusted_len = static_cast<int64_t>(res.T_y / speed) + 1;
             y2 = nn::F::interpolate_linear(stage1_ctx, y2, speed_adjusted_len);
-            if (!y2) return false;
+            if (!y2.defined()) return false;
         }
 
-        struct ggml_tensor* cond_text = condition_features(stage1_ctx, y2, ge, backend);
-        if (!cond_text) return false;
+        tensor::Tensor cond_text = condition_features(stage1_ctx, y2, ge);
+        if (!cond_text.defined()) return false;
 
-        ggml_set_output(cond_text);
-        ggml_set_output(ge);
-        struct ggml_cgraph* gf1 = ggml_new_graph_custom(stage1_ctx.native_handle(), 65536, false);
-        ggml_build_forward_expand(gf1, cond_text);
-        ggml_build_forward_expand(gf1, ge);
+        runtime::Executor exec1(backend, workspace, compute_policy);
+        runtime::Graph gf1 = exec1.build(
+            stage1_ctx, std::vector<tensor::Tensor>{cond_text, ge});
+        gf1.set_input<int32_t>(phone_tensor, target_phone_ids);
+        gf1.set_input<int32_t>(sem_tensor, pred_semantics);
+        gf1.set_input<float>(ge_in_tensor, speaker_embedding);
+        gf1.run();
 
-        nn::Executor exec1(backend, workspace, compute_policy);
-        exec1.prepare(stage1_ctx, gf1);
-        exec1.compute(stage1_ctx, gf1);
-
-        cond_dim = cond_text->ne[0];
-        target_len = cond_text->ne[1];
-        ge_ne0 = ge->ne[0];
-        ge_ne1 = ge->ne[1];
+        target_len = cond_text.size(0);
+        cond_dim = cond_text.size(1);
+        ge_ne1 = ge.size(0);
+        ge_ne0 = ge.size(1);
         cond_text_host.resize(static_cast<size_t>(cond_dim * target_len));
         ge_host.resize(static_cast<size_t>(ge_ne0 * ge_ne1));
-        ggml_backend_tensor_get(cond_text, cond_text_host.data(), 0, cond_text_host.size() * sizeof(float));
-        ggml_backend_tensor_get(ge, ge_host.data(), 0, ge_host.size() * sizeof(float));
+        gf1.read_output<float>(cond_text, cond_text_host.data(), cond_text_host.size());
+        gf1.read_output<float>(ge, ge_host.data(), ge_host.size());
     }
 
     // Stage 2: Chunked Flow Matching ODE integration with a single reusable 1-step graph.
@@ -660,49 +634,47 @@ bool VITSModelCFM::synthesize_staged(
         std::vector<float> text_embed_host;
         int64_t te_ne0 = 0;
         int64_t te_ne1 = 0;
-        std::vector<std::vector<float>> t_cond_hosts(n_timesteps);
+        std::vector<std::vector<float>> t_cond_hosts(static_cast<size_t>(n_timesteps));
         int64_t tc_ne0 = 0;
-        int64_t tc_ne1 = 0;
         {
-            nn::Context prep_ctx(16 * 1024 * 1024, backend);
-            prep_ctx.set_compute_policy(compute_policy);
-            auto* cond_in = prep_ctx.input<float>(
-                "vits.cfm.cond_padded", {cond_dim, T_mel}, nn::data::borrow(cond_padded_host));
-            struct ggml_tensor* text_embed = estimator.encode_text(prep_ctx, cond_in, T_mel, backend);
-            struct ggml_tensor* d_emb = estimator.has_step_embedding()
-                ? estimator.embed_delta(prep_ctx, dt, backend)
-                : nullptr;
-            std::vector<struct ggml_tensor*> t_cond_list(n_timesteps);
+            tensor::Context prep_ctx(backend, compute_policy);
+            tensor::Tensor cond_in = prep_ctx.input<float>(
+                "vits.cfm.cond_padded", {T_mel, cond_dim});
+            tensor::Tensor text_embed = estimator.encode_text(prep_ctx, cond_in, T_mel);
+            tensor::Tensor d_emb = estimator.has_step_embedding()
+                ? estimator.embed_delta(prep_ctx, dt)
+                : tensor::Tensor{};
+            std::vector<tensor::Tensor> t_cond_list(static_cast<size_t>(n_timesteps));
             for (int j = 0; j < n_timesteps; ++j) {
                 const float t_val = std::max(0.0f, std::min(1.0f, static_cast<float>(j) * dt));
-                struct ggml_tensor* t_emb = estimator.embed_time(prep_ctx, t_val, backend);
-                t_cond_list[j] = d_emb ? ggml_add(prep_ctx.native_handle(), t_emb, d_emb) : t_emb;
+                tensor::Tensor t_emb = estimator.embed_time(prep_ctx, t_val);
+                t_cond_list[static_cast<size_t>(j)] = d_emb.defined() ? (t_emb + d_emb) : t_emb;
             }
 
-            ggml_set_output(text_embed);
-            for (auto* tc : t_cond_list) {
-                ggml_set_output(tc);
-            }
-            struct ggml_cgraph* gf_prep = ggml_new_graph_custom(prep_ctx.native_handle(), 16384, false);
-            ggml_build_forward_expand(gf_prep, text_embed);
-            for (auto* tc : t_cond_list) {
-                ggml_build_forward_expand(gf_prep, tc);
+            std::vector<tensor::Tensor> prep_outputs;
+            prep_outputs.reserve(static_cast<size_t>(n_timesteps) + 1);
+            prep_outputs.push_back(text_embed);
+            for (const tensor::Tensor& tc : t_cond_list) {
+                prep_outputs.push_back(tc);
             }
 
-            nn::Executor prep_exec(backend, workspace, compute_policy);
-            prep_exec.prepare(prep_ctx, gf_prep);
-            prep_exec.compute(prep_ctx, gf_prep);
+            runtime::Executor prep_exec(backend, workspace, compute_policy);
+            runtime::Graph gf_prep = prep_exec.build(prep_ctx, prep_outputs);
+            gf_prep.set_input<float>(cond_in, cond_padded_host);
+            gf_prep.run();
 
-            te_ne0 = text_embed->ne[0];
-            te_ne1 = text_embed->ne[1];
+            te_ne1 = text_embed.size(0);
+            te_ne0 = text_embed.size(1);
             text_embed_host.resize(static_cast<size_t>(te_ne0 * te_ne1));
-            ggml_backend_tensor_get(text_embed, text_embed_host.data(), 0, text_embed_host.size() * sizeof(float));
+            gf_prep.read_output<float>(text_embed, text_embed_host.data(), text_embed_host.size());
 
-            tc_ne0 = t_cond_list[0]->ne[0];
-            tc_ne1 = t_cond_list[0]->ne[1];
+            tc_ne0 = t_cond_list[0].numel();
             for (int j = 0; j < n_timesteps; ++j) {
-                t_cond_hosts[j].resize(static_cast<size_t>(tc_ne0 * tc_ne1));
-                ggml_backend_tensor_get(t_cond_list[j], t_cond_hosts[j].data(), 0, t_cond_hosts[j].size() * sizeof(float));
+                t_cond_hosts[static_cast<size_t>(j)].resize(static_cast<size_t>(tc_ne0));
+                gf_prep.read_output<float>(
+                    t_cond_list[static_cast<size_t>(j)],
+                    t_cond_hosts[static_cast<size_t>(j)].data(),
+                    t_cond_hosts[static_cast<size_t>(j)].size());
             }
         }
 
@@ -748,7 +720,7 @@ bool VITSModelCFM::synthesize_staged(
         ggml_set_name(pos_in, "vits.cfm.step_pos");
         ggml_tensor* text_embed_in = ggml_new_tensor_2d(input_ctx.get(), GGML_TYPE_F32, te_ne0, te_ne1);
         ggml_set_name(text_embed_in, "vits.cfm.step_text_embed");
-        ggml_tensor* t_cond_in = ggml_new_tensor_2d(input_ctx.get(), GGML_TYPE_F32, tc_ne0, tc_ne1);
+        ggml_tensor* t_cond_in = ggml_new_tensor_1d(input_ctx.get(), GGML_TYPE_F32, tc_ne0);
         ggml_set_name(t_cond_in, "vits.cfm.step_t_cond");
 
         const int ds = (dbcache_fn > 0 && eff_dbcache.downsample >= 1 && (T_mel % eff_dbcache.downsample) == 0)
@@ -856,81 +828,80 @@ bool VITSModelCFM::synthesize_staged(
             else ggml_backend_tensor_get_async(backend, src, dst, 0, nbytes);
         };
 
+        const runtime::BuildOptions persistent_opts{.persistent = true, .enable_pinned_staging = false};
+
         if (dbcache_fn == 0 && !use_cfg) {
             // Fast path A: 1-step graph replayed across all steps.
-            nn::Context step_ctx(24 * 1024 * 1024, backend);
-            step_ctx.set_compute_policy(compute_policy);
-            ggml_context* ctx_step = step_ctx.native_handle();
-            ggml_tensor* v_pred = estimator.velocity(
-                step_ctx, x_in, prompt_x_in, t_cond_in, text_embed_in, pos_in, backend);
-            if (!v_pred) return false;
-            ggml_tensor* x_next = ggml_add(ctx_step, x_in, ggml_scale(ctx_step, v_pred, dt));
-            x_next = ggml_mul(ctx_step, x_next, ggml_repeat(ctx_step, prompt_mask_in, x_next));
-            ggml_set_output(x_next);
+            tensor::Context step_ctx(backend, compute_policy);
+            tensor::Tensor v_pred = estimator.velocity(
+                step_ctx,
+                step_ctx.wrap(x_in, {T_mel, mel_channels}),
+                step_ctx.wrap(prompt_x_in, {T_mel, mel_channels}),
+                step_ctx.wrap(t_cond_in, {tc_ne0}),
+                step_ctx.wrap(text_embed_in, {T_mel, te_ne0}),
+                step_ctx.wrap(pos_in, {T_mel}));
+            if (!v_pred.defined()) return false;
+            tensor::Tensor x_next = ((step_ctx.wrap(x_in, {T_mel, mel_channels}) + v_pred * dt) *
+                step_ctx.wrap(prompt_mask_in, {T_mel, 1})).contiguous();
 
-            struct ggml_cgraph* gf_step = ggml_new_graph_custom(ctx_step, 32768, false);
-            ggml_build_forward_expand(gf_step, x_next);
-            ggml_ops_ext::assign_graph_uid(gf_step);
-
-            nn::Executor step_exec(backend, workspace, compute_policy);
-            step_exec.prepare(step_ctx, gf_step);
-            step_ctx.materialize();
+            runtime::Executor step_exec(backend, nullptr, compute_policy);
+            runtime::Graph gf_step = step_exec.build(step_ctx, x_next, persistent_opts);
 
             {
                 ggml_ops_ext::ops_backend_lane_guard lane_guard(backend);
                 for (int j = 0; j < n_timesteps; ++j) {
-                    set_tensor(t_cond_in, t_cond_hosts[j].data(), t_cond_hosts[j].size() * sizeof(float));
-                    if (!run_graph(gf_step)) return false;
-                    copy_tensor(x_next, x_in);
+                    set_tensor(
+                        t_cond_in,
+                        t_cond_hosts[static_cast<size_t>(j)].data(),
+                        t_cond_hosts[static_cast<size_t>(j)].size() * sizeof(float));
+                    if (!run_graph(gf_step.raw_graph())) return false;
+                    copy_tensor(x_next.raw(), x_in);
                 }
                 get_tensor(x_in, x_chunk_host.data(), x_chunk_host.size() * sizeof(float));
                 if (!is_cpu) ggml_backend_synchronize(backend);
             }
         } else if (dbcache_fn == 0 && use_cfg) {
             // Path B: CFG velocity graph + Euler update graph (disjoint allocators for CUDA Graph reuse).
-            nn::Context vel_ctx(24 * 1024 * 1024, backend);
-            vel_ctx.set_compute_policy(compute_policy);
-            ggml_tensor* vel_out = estimator.velocity(
-                vel_ctx, x_in, cond_mel_in, t_cond_in, text_embed_in, pos_in, backend);
-            if (!vel_out) return false;
-            ggml_set_output(vel_out);
-            struct ggml_cgraph* gf_vel = ggml_new_graph_custom(vel_ctx.native_handle(), 32768, false);
-            ggml_build_forward_expand(gf_vel, vel_out);
-            ggml_ops_ext::assign_graph_uid(gf_vel);
-            nn::Executor vel_exec(backend, workspace, compute_policy);
-            vel_exec.prepare(vel_ctx, gf_vel);
-            vel_ctx.materialize();
+            tensor::Context vel_ctx(backend, compute_policy);
+            tensor::Tensor vel_out = estimator.velocity(
+                vel_ctx,
+                vel_ctx.wrap(x_in, {T_mel, mel_channels}),
+                vel_ctx.wrap(cond_mel_in, {T_mel, mel_channels}),
+                vel_ctx.wrap(t_cond_in, {tc_ne0}),
+                vel_ctx.wrap(text_embed_in, {T_mel, te_ne0}),
+                vel_ctx.wrap(pos_in, {T_mel}));
+            if (!vel_out.defined()) return false;
+            runtime::Executor vel_exec(backend, nullptr, compute_policy);
+            runtime::Graph gf_vel = vel_exec.build(vel_ctx, vel_out, persistent_opts);
 
-            nn::Context euler_ctx(4 * 1024 * 1024, backend);
-            euler_ctx.set_compute_policy(compute_policy);
-            ggml_context* ctx_euler = euler_ctx.native_handle();
-            ggml_tensor* v_diff = ggml_sub(ctx_euler, v_pos_in, v_neg_in);
-            ggml_tensor* v_cfg = ggml_add(ctx_euler, v_pos_in, ggml_scale(ctx_euler, v_diff, cfg_rate));
-            ggml_tensor* x_next = ggml_add(ctx_euler, x_in, ggml_scale(ctx_euler, v_cfg, dt));
-            x_next = ggml_mul(ctx_euler, x_next, ggml_repeat(ctx_euler, prompt_mask_in, x_next));
-            ggml_set_output(x_next);
-            struct ggml_cgraph* gf_euler = ggml_new_graph_custom(ctx_euler, 4096, false);
-            ggml_build_forward_expand(gf_euler, x_next);
-            ggml_ops_ext::assign_graph_uid(gf_euler);
-            nn::Executor euler_exec(backend, nullptr, compute_policy);
-            euler_exec.prepare(euler_ctx, gf_euler);
-            euler_ctx.materialize();
+            tensor::Context euler_ctx(backend, compute_policy);
+            tensor::Tensor v_pos_t = euler_ctx.wrap(v_pos_in, {T_mel, mel_channels});
+            tensor::Tensor v_neg_t = euler_ctx.wrap(v_neg_in, {T_mel, mel_channels});
+            tensor::Tensor x_in_t = euler_ctx.wrap(x_in, {T_mel, mel_channels});
+            tensor::Tensor mask_t = euler_ctx.wrap(prompt_mask_in, {T_mel, 1});
+            tensor::Tensor v_cfg = v_pos_t + (v_pos_t - v_neg_t) * cfg_rate;
+            tensor::Tensor x_next = ((x_in_t + v_cfg * dt) * mask_t).contiguous();
+            runtime::Executor euler_exec(backend, nullptr, compute_policy);
+            runtime::Graph gf_euler = euler_exec.build(euler_ctx, x_next, persistent_opts);
 
             {
                 ggml_ops_ext::ops_backend_lane_guard lane_guard(backend);
                 for (int j = 0; j < n_timesteps; ++j) {
-                    set_tensor(t_cond_in, t_cond_hosts[j].data(), t_cond_hosts[j].size() * sizeof(float));
+                    set_tensor(
+                        t_cond_in,
+                        t_cond_hosts[static_cast<size_t>(j)].data(),
+                        t_cond_hosts[static_cast<size_t>(j)].size() * sizeof(float));
 
                     copy_tensor(prompt_x_in, cond_mel_in);
-                    if (!run_graph(gf_vel)) return false;
-                    copy_tensor(vel_out, v_pos_in);
+                    if (!run_graph(gf_vel.raw_graph())) return false;
+                    copy_tensor(vel_out.raw(), v_pos_in);
 
                     copy_tensor(zeros_mel_buf, cond_mel_in);
-                    if (!run_graph(gf_vel)) return false;
-                    copy_tensor(vel_out, v_neg_in);
+                    if (!run_graph(gf_vel.raw_graph())) return false;
+                    copy_tensor(vel_out.raw(), v_neg_in);
 
-                    if (!run_graph(gf_euler)) return false;
-                    copy_tensor(x_next, x_in);
+                    if (!run_graph(gf_euler.raw_graph())) return false;
+                    copy_tensor(x_next.raw(), x_in);
                 }
                 get_tensor(x_in, x_chunk_host.data(), x_chunk_host.size() * sizeof(float));
                 if (!is_cpu) ggml_backend_synchronize(backend);
@@ -939,21 +910,28 @@ bool VITSModelCFM::synthesize_staged(
             // Path C: cache-dit (DBCache) 3-segment DiT graphs with separate CFG branch states.
             const int depth = estimator.num_blocks();
 
-            nn::Context front_ctx(16 * 1024 * 1024, backend);
-            front_ctx.set_compute_policy(compute_policy);
+            tensor::Context front_ctx(backend, compute_policy);
             ggml_context* ctx_front = front_ctx.native_handle();
-            ggml_tensor* trunk_out = estimator.trunk(
-                front_ctx, x_in, cond_mel_in, text_embed_in, backend);
-            ggml_tensor* x_f = estimator.run_blocks(
-                front_ctx, trunk_out, t_cond_in, pos_in, 0, dbcache_fn, backend);
-            if (!trunk_out || !x_f) return false;
-            ggml_tensor* r_full = ggml_sub(ctx_front, x_f, trunk_out);
-            ggml_tensor* r_sub = (ds > 1)
+            tensor::Tensor trunk_out = estimator.trunk(
+                front_ctx,
+                front_ctx.wrap(x_in, {T_mel, mel_channels}),
+                front_ctx.wrap(cond_mel_in, {T_mel, mel_channels}),
+                front_ctx.wrap(text_embed_in, {T_mel, te_ne0}));
+            tensor::Tensor x_f = estimator.run_blocks(
+                front_ctx,
+                trunk_out,
+                front_ctx.wrap(t_cond_in, {tc_ne0}),
+                front_ctx.wrap(pos_in, {T_mel}),
+                0, dbcache_fn);
+            if (!trunk_out.defined() || !x_f.defined()) return false;
+            tensor::Tensor r_full = x_f - trunk_out;
+            ggml_tensor* r_full_raw = r_full.as_ggml_2d();
+            ggml_tensor* r_sub_raw = (ds > 1)
                 ? ggml_cont(ctx_front, ggml_view_2d(
-                      ctx_front, r_full, 1024, n_fd_frames,
-                      r_full->nb[1] * static_cast<size_t>(ds), 0))
-                : r_full;
-            ggml_tensor* diff = ggml_abs(ctx_front, ggml_sub(ctx_front, r_sub, r_prev_in));
+                      ctx_front, r_full_raw, 1024, n_fd_frames,
+                      r_full_raw->nb[1] * static_cast<size_t>(ds), 0))
+                : r_full_raw;
+            ggml_tensor* diff = ggml_abs(ctx_front, ggml_sub(ctx_front, r_sub_raw, r_prev_in));
             ggml_tensor* prev_abs = ggml_abs(ctx_front, r_prev_in);
             if (fd_mask_in) {
                 diff = ggml_mul(ctx_front, diff, ggml_repeat(ctx_front, fd_mask_in, diff));
@@ -961,68 +939,47 @@ bool VITSModelCFM::synthesize_staged(
             }
             ggml_tensor* num_out = ggml_sum(ctx_front, diff);
             ggml_tensor* den_out = ggml_sum(ctx_front, prev_abs);
-            ggml_set_output(x_f);
-            ggml_set_output(r_sub);
-            ggml_set_output(num_out);
-            ggml_set_output(den_out);
-            struct ggml_cgraph* gf_front = ggml_new_graph_custom(ctx_front, 16384, false);
-            ggml_build_forward_expand(gf_front, x_f);
-            ggml_build_forward_expand(gf_front, r_sub);
-            ggml_build_forward_expand(gf_front, num_out);
-            ggml_build_forward_expand(gf_front, den_out);
-            ggml_ops_ext::assign_graph_uid(gf_front);
-            nn::Executor front_exec(backend, workspace, compute_policy);
-            front_exec.prepare(front_ctx, gf_front);
-            front_ctx.materialize();
+            tensor::Tensor r_sub_t = tensor::Tensor::from_ggml(front_ctx, r_sub_raw, {n_fd_frames, 1024});
+            tensor::Tensor num_out_t = tensor::Tensor::from_ggml(front_ctx, num_out, {1});
+            tensor::Tensor den_out_t = tensor::Tensor::from_ggml(front_ctx, den_out, {1});
+            runtime::Executor front_exec(backend, nullptr, compute_policy);
+            runtime::Graph gf_front = front_exec.build(
+                front_ctx,
+                std::vector<tensor::Tensor>{x_f, r_sub_t, num_out_t, den_out_t},
+                persistent_opts);
 
-            nn::Context mid_ctx(20 * 1024 * 1024, backend);
-            mid_ctx.set_compute_policy(compute_policy);
-            ggml_context* ctx_mid = mid_ctx.native_handle();
-            ggml_tensor* x_m = estimator.run_blocks(
-                mid_ctx, x_f_in, t_cond_in, pos_in, dbcache_fn, depth, backend);
-            if (!x_m) return false;
-            ggml_tensor* m_res_out = ggml_sub(ctx_mid, x_m, x_f_in);
-            ggml_tensor* mid_vel_out = estimator.head(mid_ctx, x_m, t_cond_in, backend);
-            if (!mid_vel_out) return false;
-            ggml_set_output(m_res_out);
-            ggml_set_output(mid_vel_out);
-            struct ggml_cgraph* gf_mid = ggml_new_graph_custom(ctx_mid, 24576, false);
-            ggml_build_forward_expand(gf_mid, m_res_out);
-            ggml_build_forward_expand(gf_mid, mid_vel_out);
-            ggml_ops_ext::assign_graph_uid(gf_mid);
-            nn::Executor mid_exec(backend, nullptr, compute_policy);
-            mid_exec.prepare(mid_ctx, gf_mid);
-            mid_ctx.materialize();
+            tensor::Context mid_ctx(backend, compute_policy);
+            tensor::Tensor mid_x_f_t = mid_ctx.wrap(x_f_in, {T_mel, 1024});
+            tensor::Tensor mid_t_cond_t = mid_ctx.wrap(t_cond_in, {tc_ne0});
+            tensor::Tensor x_m = estimator.run_blocks(
+                mid_ctx, mid_x_f_t, mid_t_cond_t, mid_ctx.wrap(pos_in, {T_mel}), dbcache_fn, depth);
+            if (!x_m.defined()) return false;
+            tensor::Tensor m_res_out = (x_m - mid_x_f_t).contiguous();
+            tensor::Tensor mid_vel_out = estimator.head(mid_ctx, x_m, mid_t_cond_t);
+            if (!mid_vel_out.defined()) return false;
+            runtime::Executor mid_exec(backend, nullptr, compute_policy);
+            runtime::Graph gf_mid = mid_exec.build(
+                mid_ctx,
+                std::vector<tensor::Tensor>{m_res_out, mid_vel_out},
+                persistent_opts);
 
-            nn::Context hit_ctx(4 * 1024 * 1024, backend);
-            hit_ctx.set_compute_policy(compute_policy);
-            ggml_context* ctx_hit = hit_ctx.native_handle();
-            ggml_tensor* x_mid = ggml_add(ctx_hit, x_f_in, m_res_in);
-            ggml_tensor* hit_vel_out = estimator.head(hit_ctx, x_mid, t_cond_in, backend);
-            if (!hit_vel_out) return false;
-            ggml_set_output(hit_vel_out);
-            struct ggml_cgraph* gf_hit = ggml_new_graph_custom(ctx_hit, 4096, false);
-            ggml_build_forward_expand(gf_hit, hit_vel_out);
-            ggml_ops_ext::assign_graph_uid(gf_hit);
-            nn::Executor hit_exec(backend, nullptr, compute_policy);
-            hit_exec.prepare(hit_ctx, gf_hit);
-            hit_ctx.materialize();
+            tensor::Context hit_ctx(backend, compute_policy);
+            tensor::Tensor x_mid = hit_ctx.wrap(x_f_in, {T_mel, 1024}) + hit_ctx.wrap(m_res_in, {T_mel, 1024});
+            tensor::Tensor hit_vel_out = estimator.head(
+                hit_ctx, x_mid, hit_ctx.wrap(t_cond_in, {tc_ne0}));
+            if (!hit_vel_out.defined()) return false;
+            runtime::Executor hit_exec(backend, nullptr, compute_policy);
+            runtime::Graph gf_hit = hit_exec.build(hit_ctx, hit_vel_out, persistent_opts);
 
-            nn::Context euler_ctx(4 * 1024 * 1024, backend);
-            euler_ctx.set_compute_policy(compute_policy);
-            ggml_context* ctx_euler = euler_ctx.native_handle();
-            ggml_tensor* v_final = use_cfg
-                ? ggml_add(ctx_euler, v_pos_in, ggml_scale(ctx_euler, ggml_sub(ctx_euler, v_pos_in, v_neg_in), cfg_rate))
-                : v_pos_in;
-            ggml_tensor* x_next = ggml_add(ctx_euler, x_in, ggml_scale(ctx_euler, v_final, dt));
-            x_next = ggml_mul(ctx_euler, x_next, ggml_repeat(ctx_euler, prompt_mask_in, x_next));
-            ggml_set_output(x_next);
-            struct ggml_cgraph* gf_euler = ggml_new_graph_custom(ctx_euler, 4096, false);
-            ggml_build_forward_expand(gf_euler, x_next);
-            ggml_ops_ext::assign_graph_uid(gf_euler);
-            nn::Executor euler_exec(backend, nullptr, compute_policy);
-            euler_exec.prepare(euler_ctx, gf_euler);
-            euler_ctx.materialize();
+            tensor::Context euler_ctx(backend, compute_policy);
+            tensor::Tensor v_pos_t = euler_ctx.wrap(v_pos_in, {T_mel, mel_channels});
+            tensor::Tensor v_final = use_cfg
+                ? (v_pos_t + (v_pos_t - euler_ctx.wrap(v_neg_in, {T_mel, mel_channels})) * cfg_rate)
+                : v_pos_t;
+            tensor::Tensor x_next = ((euler_ctx.wrap(x_in, {T_mel, mel_channels}) + v_final * dt) *
+                euler_ctx.wrap(prompt_mask_in, {T_mel, 1})).contiguous();
+            runtime::Executor euler_exec(backend, nullptr, compute_policy);
+            runtime::Graph gf_euler = euler_exec.build(euler_ctx, x_next, persistent_opts);
 
             DBCacheBranchState branches[2];
             {
@@ -1031,12 +988,15 @@ bool VITSModelCFM::synthesize_staged(
                 ggml_tensor* vel_dst[2] = {v_pos_in, v_neg_in};
 
                 for (int j = 0; j < n_timesteps; ++j) {
-                    set_tensor(t_cond_in, t_cond_hosts[j].data(), t_cond_hosts[j].size() * sizeof(float));
+                    set_tensor(
+                        t_cond_in,
+                        t_cond_hosts[static_cast<size_t>(j)].data(),
+                        t_cond_hosts[static_cast<size_t>(j)].size() * sizeof(float));
 
                     for (int b = 0; b < n_branches; ++b) {
                         copy_tensor(cond_src[b], cond_mel_in);
                         copy_tensor(r_prev_buf[b], r_prev_in);
-                        if (!run_graph(gf_front)) return false;
+                        if (!run_graph(gf_front.raw_graph())) return false;
 
                         float num_val = 0.0f;
                         float den_val = 0.0f;
@@ -1045,23 +1005,23 @@ bool VITSModelCFM::synthesize_staged(
                         if (!is_cpu) ggml_backend_synchronize(backend);
 
                         const float fd = branches[b].valid ? (num_val / (den_val + 1e-6f)) : -1.0f;
-                        copy_tensor(x_f, x_f_in);
+                        copy_tensor(x_f.raw(), x_f_in);
 
                         if (branches[b].can_cache(j, fd, eff_dbcache)) {
                             copy_tensor(m_res_buf[b], m_res_in);
-                            if (!run_graph(gf_hit)) return false;
-                            copy_tensor(hit_vel_out, vel_dst[b]);
+                            if (!run_graph(gf_hit.raw_graph())) return false;
+                            copy_tensor(hit_vel_out.raw(), vel_dst[b]);
                         } else {
-                            copy_tensor(r_sub, r_prev_buf[b]);
-                            if (!run_graph(gf_mid)) return false;
-                            copy_tensor(m_res_out, m_res_buf[b]);
-                            copy_tensor(mid_vel_out, vel_dst[b]);
+                            copy_tensor(r_sub_raw, r_prev_buf[b]);
+                            if (!run_graph(gf_mid.raw_graph())) return false;
+                            copy_tensor(m_res_out.raw(), m_res_buf[b]);
+                            copy_tensor(mid_vel_out.raw(), vel_dst[b]);
                             branches[b].record_miss();
                         }
                     }
 
-                    if (!run_graph(gf_euler)) return false;
-                    copy_tensor(x_next, x_in);
+                    if (!run_graph(gf_euler.raw_graph())) return false;
+                    copy_tensor(x_next.raw(), x_in);
                 }
                 get_tensor(x_in, x_chunk_host.data(), x_chunk_host.size() * sizeof(float));
                 if (!is_cpu) ggml_backend_synchronize(backend);
@@ -1103,28 +1063,24 @@ bool VITSModelCFM::synthesize_staged(
 
     // Stage 3: Denormalize target Mel and run BigVGAN / HiFi-GAN vocoder.
     {
-        nn::Context stage3_ctx(32 * 1024 * 1024, backend);
-        stage3_ctx.set_compute_policy(compute_policy);
-        ggml_context* ctx3 = stage3_ctx.native_handle();
-        auto* chunks_in = stage3_ctx.input<float>(
-            "vits.cfm.all_chunks", {mel_channels, target_len}, nn::data::borrow(all_chunks_host));
-        auto* ge_in = stage3_ctx.input<float>(
-            "vits.cfm.ge", {ge_ne0, ge_ne1}, nn::data::borrow(ge_host));
-        struct ggml_tensor* target_mel = nn::F::add_scalar(
-            ctx3, ggml_scale(ctx3, nn::F::add_scalar(ctx3, chunks_in, 1.0f), 7.0f), -12.0f);
-        struct ggml_tensor* synth_audio = generator->forward(stage3_ctx, target_mel, ge_in, backend);
-        if (!synth_audio) return false;
+        tensor::Context stage3_ctx(backend, compute_policy);
+        tensor::Tensor chunks_in = stage3_ctx.input<float>(
+            "vits.cfm.all_chunks", {target_len, mel_channels});
+        tensor::Tensor ge_in = stage3_ctx.input<float>(
+            "vits.cfm.ge", {1, ge_ne0});
+        tensor::Tensor target_mel = (chunks_in + 1.0f) * 7.0f - 12.0f;
+        tensor::Tensor synth_audio = generator->forward(stage3_ctx, target_mel, ge_in);
+        if (!synth_audio.defined()) return false;
 
-        struct ggml_cgraph* gf3 = ggml_new_graph_custom(ctx3, 65536, false);
-        ggml_build_forward_expand(gf3, synth_audio);
+        runtime::Executor exec3(backend, workspace, compute_policy);
+        runtime::Graph gf3 = exec3.build(stage3_ctx, synth_audio);
+        gf3.set_input<float>(chunks_in, all_chunks_host);
+        gf3.set_input<float>(ge_in, ge_host);
+        gf3.run();
 
-        nn::Executor exec3(backend, workspace, compute_policy);
-        exec3.prepare(stage3_ctx, gf3);
-        exec3.compute(stage3_ctx, gf3);
-
-        const int64_t out_samples = ggml_nelements(synth_audio);
+        const int64_t out_samples = synth_audio.numel();
         out_audio.resize(static_cast<size_t>(out_samples));
-        ggml_backend_tensor_get(synth_audio, out_audio.data(), 0, out_audio.size() * sizeof(float));
+        gf3.read_output<float>(synth_audio, out_audio.data(), out_audio.size());
     }
     return true;
 }

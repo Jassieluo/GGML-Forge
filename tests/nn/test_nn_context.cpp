@@ -1,11 +1,11 @@
-#include "nn/core/context.h"
-#include "nn/core/executor.h"
-#include "nn/layers/convolution.h"
+#include "nn/nn.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
-#include "ggml-alloc.h"
 #include "ggml-backend.h"
-
 #include "harness/backend_fixture.h"
 
 #include <array>
@@ -35,8 +35,8 @@ void require_equal(const std::vector<float>& actual, const std::vector<float>& e
 } // namespace
 
 int main() {
-    static_assert(!std::is_copy_constructible_v<nn::Context>);
-    static_assert(std::is_move_constructible_v<nn::Context>);
+    static_assert(!std::is_copy_constructible_v<tensor::Context>);
+    static_assert(std::is_move_constructible_v<tensor::Context>);
 
     testing::init_ops_backends();
     ggml_ops_ext::acquire_ops_hook();
@@ -44,120 +44,93 @@ int main() {
     require(backend != nullptr, "failed to create CPU backend");
 
     try {
-        nn::Context context(4 * 1024 * 1024);
-
-        std::vector<float> input_data{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
-        std::array<int32_t, 3> ids{7, 8, 9};
-
-        ggml_tensor* input = context.input<float>("input", {2, 3}, nn::data::borrow(input_data));
-        ggml_tensor* constant = context.constant<int32_t>("ids", {3}, nn::data::copy(ids));
-        ggml_tensor* zeros = context.zeros<float>("zeros", {2, 3});
-        ggml_tensor* filled = context.full<float>("filled", {2, 3}, 2.5f);
-        ggml_tensor* slice = context.view(input, {2, 2}, 2, "slice");
-        ggml_tensor* sum = ggml_add(context.native_handle(), input, zeros);
-        ggml_set_name(sum, "sum");
-
-        // Raw ggml nodes remain valid escape-hatch outputs.
-        ggml_cgraph* graph = context.build(sum);
-        context.expand(graph, slice);
-
-        ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context.native_handle(), backend);
-        require(buffer != nullptr, "failed to allocate context tensors");
-
-        context.materialize();
-
-        std::vector<float> actual_input(6);
-        std::vector<float> actual_zeros(6);
-        std::vector<float> actual_filled(6);
-        std::array<int32_t, 3> actual_ids{};
-        context.read(input, actual_input.data(), actual_input.size());
-        context.read(zeros, actual_zeros.data(), actual_zeros.size());
-        context.read(filled, actual_filled.data(), actual_filled.size());
-        context.read(constant, actual_ids.data(), actual_ids.size());
-
-        require_equal(actual_input, input_data);
-        require_equal(actual_zeros, std::vector<float>(6, 0.0f));
-        require_equal(actual_filled, std::vector<float>(6, 2.5f));
-        require(actual_ids == ids, "constant copy mismatch");
-
-        std::vector<float> rebound{6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f};
-        context.bind(input, nn::data::borrow(rebound));
-        context.materialize();
-        context.read(input, actual_input.data(), actual_input.size());
-        require_equal(actual_input, rebound);
-
-        std::vector<float> replacement{10.0f, 11.0f};
-        context.write(input, replacement.data(), replacement.size(), 2);
-        context.read(input, actual_input.data(), actual_input.size());
-        require_equal(actual_input, {6.0f, 5.0f, 10.0f, 11.0f, 2.0f, 1.0f});
-
-        bool rejected_bad_count = false;
-        try {
-            context.bind(input, nn::data::borrow(rebound.data(), rebound.size() - 1));
-        } catch (const std::invalid_argument&) {
-            rejected_bad_count = true;
-        }
-        require(rejected_bad_count, "mismatched input size was not rejected");
-
-        ggml_backend_buffer_free(buffer);
-
-        context.reset();
-        ggml_tensor* reset_input = context.input<float>(
-            "reset_input", {2}, nn::data::borrow(replacement));
-        require(reset_input != nullptr && ggml_nelements(reset_input) == 2,
-                "context reset did not allow a fresh graph declaration");
-
-        ggml_context* native = ggml_init({1024 * 1024, nullptr, false});
-        require(native != nullptr, "failed to create native context");
+        // 1. Symbolic constants, zeros, fill, input + Graph execution + persistent rebinding
         {
-            nn::Context borrowed = nn::Context::borrow(native);
-            require(borrowed.empty<float>("borrowed", {2}) != nullptr,
-                    "borrowed context could not create a tensor");
+            tensor::Context ctx(backend);
+            std::vector<float> input_data{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+            std::array<int32_t, 3> ids{7, 8, 9};
+
+            tensor::Tensor x = ctx.input<float>("input", {3, 2});
+            tensor::Tensor c = ctx.constant<int32_t>("ids", {3}, tensor::data::copy(ids));
+            tensor::Tensor zeros = ctx.zeros<float>("zeros", {3, 2});
+            tensor::Tensor filled = ctx.full<float>("filled", {3, 2}, 2.5f);
+
+            ggml_tensor* sum_raw = ggml_add(ctx.native_handle(), x.raw(), zeros.raw());
+            tensor::Tensor sum = ctx.wrap(sum_raw);
+            tensor::Tensor combined = sum + filled;
+
+            runtime::Executor exec(backend);
+            runtime::Graph graph = exec.build(ctx, {combined, c}, {.persistent = true});
+            graph.set_input(x, input_data);
+            graph.run();
+
+            const std::vector<float> actual = graph.read_output<float>(combined);
+            require_equal(actual, {3.5f, 4.5f, 5.5f, 6.5f, 7.5f, 8.5f});
+
+            const std::vector<int32_t> actual_ids = graph.read_output<int32_t>(c);
+            require(actual_ids == std::vector<int32_t>{7, 8, 9}, "constant copy mismatch");
+
+            std::vector<float> rebound{6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f};
+            graph.set_input(x, rebound);
+            graph.run();
+            require_equal(graph.read_output<float>(combined),
+                          {8.5f, 7.5f, 6.5f, 5.5f, 4.5f, 3.5f});
+
+            bool rejected_bad_count = false;
+            try {
+                graph.set_input(x, rebound.data(), rebound.size() - 1);
+            } catch (const std::invalid_argument&) {
+                rejected_bad_count = true;
+            }
+            require(rejected_bad_count, "mismatched input size was not rejected");
+
+            ctx.reset();
+            tensor::Tensor after_reset = ctx.input<float>("after_reset", {2});
+            require(after_reset.defined() && after_reset.numel() == 2,
+                    "context reset did not allow a fresh graph declaration");
         }
-        require(ggml_new_tensor_1d(native, GGML_TYPE_F32, 2) != nullptr,
-                "borrowed context incorrectly released its native context");
-        ggml_free(native);
 
-        nn::Context execution_context(4 * 1024 * 1024);
-        std::vector<float> lhs_data{1.0f, 2.0f, 3.0f, 4.0f};
-        std::vector<float> rhs_data{4.0f, 3.0f, 2.0f, 1.0f};
-        ggml_tensor* lhs = execution_context.input<float>("lhs", {4}, nn::data::borrow(lhs_data));
-        ggml_tensor* rhs = execution_context.input<float>("rhs", {4}, nn::data::borrow(rhs_data));
-        ggml_tensor* output = ggml_add(execution_context.native_handle(), lhs, rhs);
-        ggml_cgraph* execution_graph = execution_context.build(output);
+        // 2. One-shot constant add execution
+        {
+            tensor::Context execution_context(backend);
+            std::vector<float> lhs_data{1.0f, 2.0f, 3.0f, 4.0f};
+            std::vector<float> rhs_data{4.0f, 3.0f, 2.0f, 1.0f};
+            tensor::Tensor lhs = execution_context.input<float>("lhs", {4});
+            tensor::Tensor rhs = execution_context.input<float>("rhs", {4});
+            tensor::Tensor output = lhs + rhs;
 
-        nn::Executor executor(backend);
-        executor.prepare(execution_context, execution_graph);
-        require(executor.is_prepared(), "executor was not prepared");
-        require(executor.buffer_size() > 0, "executor did not allocate a graph buffer");
-        executor.compute(execution_context, execution_graph);
+            runtime::Executor executor(backend);
+            runtime::Graph graph = executor.build(execution_context, output);
+            graph.set_input(lhs, lhs_data);
+            graph.set_input(rhs, rhs_data);
+            require(graph.is_valid() && graph.node_count() > 0, "graph did not build execution graph");
+            graph.run();
+            require_equal(graph.read_output<float>(output), {5.0f, 5.0f, 5.0f, 5.0f});
+        }
 
-        std::vector<float> output_data(4);
-        execution_context.read(output, output_data.data(), output_data.size());
-        require_equal(output_data, {5.0f, 5.0f, 5.0f, 5.0f});
+        // 3. Depthwise nn::Conv2d with PyTorch [B, C, H, W] Tensor
+        {
+            tensor::Context conv_context(backend);
+            std::vector<float> conv_input_data{1.0f, 2.0f, 3.0f, 4.0f};
+            std::vector<float> conv_weight_data{2.0f, 3.0f};
+            tensor::Tensor conv_input = conv_context.constant<float>(
+                "conv.input", {1, 2, 1, 2}, conv_input_data);
+            tensor::Tensor conv_weight = conv_context.constant<float>(
+                "conv.weight", {2, 1, 1, 1}, conv_weight_data);
 
-        nn::Context conv_context(4 * 1024 * 1024, backend, true);
-        std::vector<float> conv_input_data{1.0f, 2.0f, 3.0f, 4.0f};
-        std::vector<float> conv_weight_data{2.0f, 3.0f};
-        ggml_tensor* conv_input = conv_context.input<float>(
-            "conv.input", {2, 1, 2, 1}, nn::data::borrow(conv_input_data));
-        ggml_tensor* conv_weight = conv_context.input<float>(
-            "conv.weight", {1, 1, 1, 2}, nn::data::borrow(conv_weight_data));
-        nn::Conv2d depthwise;
-        depthwise.groups = 2;
-        depthwise.weight.bind(conv_weight);
-        ggml_tensor* conv_output = depthwise.forward(conv_context, conv_input);
-        require(conv_output != nullptr, "nn::Conv2d rejected depthwise weights");
-        ggml_cgraph* conv_graph = conv_context.build(conv_output);
-        nn::Executor conv_executor(backend);
-        conv_executor.prepare(conv_context, conv_graph);
-        conv_executor.compute(conv_context, conv_graph);
-        std::vector<float> conv_values(4);
-        conv_context.read(conv_output, conv_values.data(), conv_values.size());
-        require_equal(conv_values, {2.0f, 4.0f, 9.0f, 12.0f});
+            nn::Conv2d depthwise;
+            depthwise.groups = 2;
+            depthwise.weight.bind(conv_weight);
+            tensor::Tensor conv_output = depthwise(conv_context, conv_input);
+            require(conv_output.defined(), "nn::Conv2d rejected depthwise weights");
+            require((conv_output.shape() == tensor::Shape{1, 2, 1, 2}), "nn::Conv2d output shape mismatch");
+
+            runtime::Executor conv_executor(backend);
+            runtime::Graph conv_graph = conv_executor.build(conv_context, conv_output);
+            conv_graph.run();
+            require_equal(conv_graph.read_output<float>(conv_output), {2.0f, 4.0f, 9.0f, 12.0f});
+        }
     } catch (const std::exception& error) {
-        // Rethrowing would hit std::terminate (0xC0000409 on MSVC) and swallow
-        // the message; report and fail explicitly instead.
         std::cerr << "FAILED: " << error.what() << std::endl;
         ggml_backend_free(backend);
         ggml_ops_ext::release_ops_hook();
@@ -171,6 +144,6 @@ int main() {
 
     ggml_backend_free(backend);
     ggml_ops_ext::release_ops_hook();
-    std::cout << "nn::Context tests passed\n";
+    std::cout << "tensor::Context + nn::Conv2d tests passed\n";
     return 0;
 }

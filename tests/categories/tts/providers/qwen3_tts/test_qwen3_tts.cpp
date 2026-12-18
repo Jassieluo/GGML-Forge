@@ -1,9 +1,12 @@
 #include "frontend/bpe_tokenizer.h"
+#include "io/fs.h"
+#include "io/model_schema.h"
 #include "models/speaker_encoder.h"
 #include "models/speech_tokenizer.h"
 #include "models/talker.h"
 #include "categories/tts/tts.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 #include "domains/audio/io/audio_io.h"
 #include "domains/audio/transforms/resample.h"
 
@@ -35,7 +38,7 @@ int run_parity(const std::vector<std::string>& args) {
         qwen3_tts::ByteLevelBPETokenizer tok;
         std::string err;
         if (!tok.load_from_dir(args[3], err)) { std::cerr << err << "\n"; return 1; }
-        std::ifstream in(std::filesystem::u8path(args[4]), std::ios::binary);
+        std::ifstream in(io::utf8_to_path(args[4]), std::ios::binary);
         std::string line;
         while (std::getline(in, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -66,12 +69,12 @@ int run_parity(const std::vector<std::string>& args) {
         int n_frames = 0;
         const auto mel = qwen3_tts::compute_speaker_mel(audio.data(), audio.size(), n_frames);
         std::vector<float> emb;
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         if (!talker.extract_speaker_embedding(audio.data(), audio.size(), b, &ws, emb)) return 1;
-        const auto out_dir = std::filesystem::u8path(args[5]);
+        const std::filesystem::path out_dir = io::utf8_to_path(args[5]);
         std::filesystem::create_directories(out_dir);
-        write_bin_file((out_dir / "mel.f32").u8string(), mel);
-        write_bin_file((out_dir / "emb.f32").u8string(), emb);
+        write_bin_file(io::path_to_utf8(out_dir / "mel.f32"), mel);
+        write_bin_file(io::path_to_utf8(out_dir / "emb.f32"), emb);
         std::cout << "frames=" << n_frames << " emb_dim=" << emb.size() << "\n";
         ggml_backend_free(b);
         ggml_ops_ext::release_ops_hook();
@@ -86,7 +89,7 @@ int run_parity(const std::vector<std::string>& args) {
         if (!st.load(args[3], b)) return 1;
         const auto codes = read_bin_file<int32_t>(args[4]);
         const int n_frames = static_cast<int>(codes.size() / 16);
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         const auto wav = st.decode(codes.data(), n_frames, b, &ws);
         if (!write_bin_file(args[5], wav)) return 1;
         std::cout << "samples=" << wav.size() << "\n";
@@ -103,7 +106,7 @@ int run_parity(const std::vector<std::string>& args) {
         if (!st.load(args[3], b)) return 1;
         const auto audio = read_bin_file<float>(args[4]);
         int n_frames = 0;
-        nn::Workspace ws(b);
+        runtime::Workspace ws(b);
         const auto codes = st.encode(audio.data(), audio.size(), n_frames, b, &ws);
         if (!write_bin_file(args[5], codes)) return 1;
         std::cout << "frames=" << n_frames << "\n";
@@ -139,7 +142,7 @@ int main(int argc, char** argv) {
 
         qwen3_tts::ByteLevelBPETokenizer tok;
         std::string err;
-        check(tok.load_from_dir(tok_dir.u8string(), err), "BPE load_from_dir failed: " + err);
+        check(tok.load_from_dir(io::path_to_utf8(tok_dir), err), "BPE load_from_dir failed: " + err);
         check(tok.token_to_id("<|im_start|>") == 151644, "im_start id");
         check(tok.token_to_id("<|im_end|>") == 151645, "im_end id");
 
@@ -154,26 +157,26 @@ int main(int argc, char** argv) {
     // 2. Test schema generation for Talker & SpeechTokenizer
     {
         qwen3_tts::Qwen3TTSTalkerModel talker;
-        const auto talker_schema = talker.schema();
-        const auto schema_json = talker_schema.to_json();
+        const io::ModelSchema talker_schema = io::ModelSchema::from(talker);
+        const std::string schema_json = talker_schema.to_json();
         check(schema_json.find("talker.model.text_embedding.weight") != std::string::npos,
               "talker schema missing text_embedding");
         check(schema_json.find("talker.cp.mtp_proj.weight") != std::string::npos,
               "1.7B talker schema missing mtp_proj");
         check(schema_json.find("speaker_encoder.fc.weight") != std::string::npos,
               "base talker schema missing speaker_encoder");
-        for (const auto& p : talker_schema.parameters()) {
+        for (const io::ParameterSchema& p : talker_schema.parameters()) {
             check(p.path.size() <= 63, "talker param exceeds 63 bytes: " + p.path);
         }
 
         qwen3_tts::Qwen3TTSSpeechTokenizer12Hz st;
-        const auto st_schema = st.schema();
-        const auto st_json = st_schema.to_json();
+        const io::ModelSchema st_schema = io::ModelSchema::from(st);
+        const std::string st_json = st_schema.to_json();
         check(st_json.find("decoder.pre_transformer.layers.0.self_attn.q_proj.weight") != std::string::npos,
               "speech_tokenizer schema missing pre_transformer");
         check(st_json.find("encoder.quantizer.acoustic_rvq.layers.14.codebook.weight") != std::string::npos,
               "speech_tokenizer schema missing acoustic quantizer 14");
-        for (const auto& p : st_schema.parameters()) {
+        for (const io::ParameterSchema& p : st_schema.parameters()) {
             check(p.path.size() <= 63, "speech_tokenizer param exceeds 63 bytes: " + p.path);
         }
     }
@@ -191,7 +194,7 @@ int main(int argc, char** argv) {
         ggml_runtime_ptr rt = ggml_runtime_create(rparams);
         check(rt != nullptr, "cpu runtime creation failed");
         if (rt) {
-            tts_model_ptr m = tts_load_model(rt, bad_json.u8string().c_str());
+            tts_model_ptr m = tts_load_model(rt, io::path_to_utf8(bad_json).c_str());
             check(m == nullptr, "invalid qwen3-tts composition must fail validation");
             if (m) tts_free_model(m);
             ggml_runtime_free(rt);

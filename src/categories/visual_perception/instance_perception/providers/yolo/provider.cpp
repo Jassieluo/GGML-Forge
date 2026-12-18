@@ -5,10 +5,13 @@
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
 #include "gguf.h"
-#include "nn/core/executor.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <algorithm>
 #include <array>
@@ -205,29 +208,31 @@ public:
         if (!request.image || !make_letterbox(
                 *request.image, config_.input_width, config_.input_height, letterbox)) return false;
         try {
-            nn::Context context(64 * 1024 * 1024, true);
-            ggml_tensor* input = context.input<float>(
-                "yolo.input", {config_.input_width, config_.input_height, 3, 1},
-                nn::data::borrow(letterbox.pixels));
-            family_v8::Outputs outputs = network_->forward_outputs(context, input, backend_);
-            if (!outputs.predictions ||
-                (request.task == INSTANCE_TASK_MASKS && !outputs.prototypes)) return false;
-            ggml_cgraph* graph = request.task == INSTANCE_TASK_MASKS
-                ? context.build({outputs.predictions, outputs.prototypes}, 65536)
-                : context.build(outputs.predictions, 65536);
-            nn::Executor executor(backend_);
-            executor.prepare(context, graph);
-            executor.compute(context, graph);
-            const size_t count = static_cast<size_t>(ggml_nelements(outputs.predictions));
-            std::vector<float> values(count);
-            context.read(outputs.predictions, values.data(), values.size());
+            tensor::Context context(backend_);
+            tensor::Tensor input = context.input<float>(
+                "yolo.input",
+                {1, 3, static_cast<int64_t>(config_.input_height),
+                 static_cast<int64_t>(config_.input_width)});
+            family_v8::Outputs outputs = network_->forward_outputs(context, input);
+            if (!outputs.predictions.defined() ||
+                (request.task == INSTANCE_TASK_MASKS && !outputs.prototypes.defined())) {
+                return false;
+            }
+            runtime::Executor executor(backend_);
+            runtime::Graph graph = request.task == INSTANCE_TASK_MASKS
+                ? executor.build(context, {outputs.predictions, outputs.prototypes})
+                : executor.build(context, outputs.predictions);
+            graph.set_input(input, letterbox.pixels);
+            graph.run();
+            std::vector<float> values = graph.read_output<float>(outputs.predictions);
             if (request.task == INSTANCE_TASK_MASKS) {
-                const uint32_t prototype_width = static_cast<uint32_t>(outputs.prototypes->ne[0]);
-                const uint32_t prototype_height = static_cast<uint32_t>(outputs.prototypes->ne[1]);
-                if (outputs.prototypes->ne[2] != config_.mask_count) return false;
-                std::vector<float> prototypes(
-                    static_cast<size_t>(ggml_nelements(outputs.prototypes)));
-                context.read(outputs.prototypes, prototypes.data(), prototypes.size());
+                if (outputs.prototypes.ndim() != 4 ||
+                    outputs.prototypes.size(1) != static_cast<int64_t>(config_.mask_count)) {
+                    return false;
+                }
+                const uint32_t prototype_width = static_cast<uint32_t>(outputs.prototypes.size(3));
+                const uint32_t prototype_height = static_cast<uint32_t>(outputs.prototypes.size(2));
+                std::vector<float> prototypes = graph.read_output<float>(outputs.prototypes);
                 return decode_instance_masks(
                     values.data(), values.size(), prototypes.data(), prototypes.size(),
                     prototype_width, prototype_height, config_, letterbox,
@@ -270,7 +275,7 @@ public:
         }
 
         try {
-            nn::io::GGUFSource source(path);
+            io::GGUFSource source(path);
             ModelConfig common_config;
             std::string error;
             if (!read_model_config(source.metadata_context(), common_config, error)) {
@@ -297,7 +302,7 @@ public:
                 return nullptr;
             }
             auto network = std::make_unique<family_v8::Model>(version_config);
-            nn::io::LoadResult loaded = nn::io::load_into(*network, source, backend);
+            io::LoadResult loaded = io::load_into(*network, source, backend);
             if (!loaded) {
                 std::cerr << "[YOLO] " << loaded.error << '\n';
                 ggml_backend_free(backend);

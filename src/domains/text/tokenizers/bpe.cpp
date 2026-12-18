@@ -1,10 +1,10 @@
 #include "domains/text/tokenizers/bpe.h"
+#include "io/fs.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -106,15 +106,7 @@ void append_utf8(std::string& dst, uint32_t cp) {
 }
 
 bool read_file_bytes(const std::string& path, std::string& out, std::string& error) {
-    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
-    if (!in) {
-        error = "failed to open file: " + path;
-        return false;
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    out = ss.str();
-    return true;
+    return io::read_file_text(path, out, &error);
 }
 
 class SimpleJsonParser {
@@ -482,12 +474,29 @@ void ByteLevelBPETokenizer::add_special_token(const std::string& token, int32_t 
     rebuild_sorted_special_tokens();
 }
 
+void ByteLevelBPETokenizer::add_default_special_tokens(
+    const std::vector<std::pair<std::string, int32_t>>& defaults
+) {
+    bool changed = false;
+    for (const auto& [tok, id] : defaults) {
+        if (special_token_to_id_.find(tok) == special_token_to_id_.end()) {
+            special_token_to_id_[tok] = id;
+            token_to_id_[tok] = id;
+            id_to_token_[id] = tok;
+            changed = true;
+        }
+    }
+    if (changed) {
+        rebuild_sorted_special_tokens();
+    }
+}
+
 bool ByteLevelBPETokenizer::load_from_dir(const std::string& dir_path, std::string& error) {
-    const std::filesystem::path dir = std::filesystem::u8path(dir_path);
-    const std::string vocab_path = (dir / "vocab.json").u8string();
-    const std::string merges_path = (dir / "merges.txt").u8string();
+    const std::filesystem::path dir = io::utf8_to_path(dir_path);
+    const std::string vocab_path = io::path_to_utf8(dir / "vocab.json");
+    const std::string merges_path = io::path_to_utf8(dir / "merges.txt");
     const std::filesystem::path cfg = dir / "tokenizer_config.json";
-    const std::string cfg_path = std::filesystem::exists(cfg) ? cfg.u8string() : "";
+    const std::string cfg_path = std::filesystem::exists(cfg) ? io::path_to_utf8(cfg) : "";
     return load(vocab_path, merges_path, cfg_path, error);
 }
 

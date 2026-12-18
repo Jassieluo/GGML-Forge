@@ -7,46 +7,52 @@
 #include <vector>
 
 namespace gpt_sovits {
+namespace {
 
-struct ggml_tensor* VITSModelClassic::forward_from_latent(
-    nn::Context& context,
-    struct ggml_tensor* latent,
-    struct ggml_tensor* speaker_embedding,
-    VITSRunState& state,
-    ggml_backend_t backend
-) {
-    (void)state;
-    struct ggml_context* ctx_graph = context.native_handle();
-    struct ggml_tensor* ge = speaker_embedding;
-    if (ge) {
-        int64_t ge_size = ggml_nelements(ge);
-        ge = ggml_reshape_2d(ctx_graph, ge, ge_size, 1);
-    }
-    return generator->forward(context, latent, ge, backend);
+tensor::Tensor conv1d_tc(nn::Conv1d& conv, tensor::Context& context, const tensor::Tensor& x_tc) {
+    return conv.forward(context, x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
 }
 
-struct ggml_tensor* VITSModelClassic::forward(
-    nn::Context& context,
-    struct ggml_tensor* phone_ids,
-    struct ggml_tensor* phone_lengths,
-    struct ggml_tensor* word2ph,
-    struct ggml_tensor* bert_features,
-    struct ggml_tensor* prompt_semantics,
-    struct ggml_tensor* refer_audio,
-    VITSRunState& state,
-    float speed,
-    ggml_backend_t backend
+} // namespace
+
+tensor::Tensor VITSModelClassic::forward_from_latent(
+    tensor::Context& context,
+    const tensor::Tensor& latent,
+    const tensor::Tensor& speaker_embedding,
+    VITSRunState& state
 ) {
-    struct ggml_context* ctx_graph = context.native_handle();
+    (void)state;
+    tensor::Tensor ge = speaker_embedding.defined()
+        ? speaker_embedding.reshape({1, speaker_embedding.numel()})
+        : tensor::Tensor{};
+    return generator->forward(context, latent, ge);
+}
+
+tensor::Tensor VITSModelClassic::forward(
+    tensor::Context& context,
+    const tensor::Tensor& phone_ids,
+    const tensor::Tensor& phone_lengths,
+    const tensor::Tensor& word2ph,
+    const tensor::Tensor& bert_features,
+    const tensor::Tensor& prompt_semantics,
+    const tensor::Tensor& refer_audio,
+    VITSRunState& state,
+    float speed
+) {
+    (void)phone_lengths;
+    (void)word2ph;
+    (void)bert_features;
+    (void)state;
+    ggml_context* ctx_graph = context.native_handle();
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Entering forward..." << std::endl;
-    EncodeResult res = encode_semantic_base(context, phone_ids, prompt_semantics, refer_audio, backend);
+    EncodeResult res = encode_semantic_base(context, phone_ids, prompt_semantics, refer_audio);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] encode_semantic_base completed successfully." << std::endl;
-    struct ggml_tensor* y2 = res.y2;
-    struct ggml_tensor* ge = res.ge;
+    tensor::Tensor y2 = res.y2;
+    tensor::Tensor ge = res.ge;
     int T_y = res.T_y;
 
-    if (!y2) {
-        return nullptr;
+    if (!y2.defined()) {
+        return {};
     }
 
     // Step 9: Speed scaling
@@ -54,21 +60,20 @@ struct ggml_tensor* VITSModelClassic::forward(
         int target_frames = static_cast<int>(T_y / speed) + 1;
         if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Speed scaling: " << T_y << " -> " << target_frames << " frames" << std::endl;
         y2 = nn::F::interpolate_linear(context, y2, target_frames);
-        if (!y2) {
-            return nullptr;
+        if (!y2.defined()) {
+            return {};
         }
         T_y = target_frames;
     }
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Step 9 speed scaling done." << std::endl;
 
     // Step 10: proj - Conv1d(192, 384, 1) -> split to m_p (192) and logs (192)
-    struct ggml_tensor* stats = semantic.output_projection.forward(context, y2);
-    struct ggml_tensor* m_p = ggml_view_2d(ctx_graph, stats, 192, stats->ne[1], stats->nb[1], 0);
-    m_p = ggml_cont(ctx_graph, m_p);
-    struct ggml_tensor* logs_p = ggml_view_2d(
-        ctx_graph, stats, 192, stats->ne[1], stats->nb[1], 192 * sizeof(float));
-    logs_p = ggml_cont(ctx_graph, logs_p);
+    tensor::Tensor stats = conv1d_tc(semantic.output_projection, context, y2);
+    std::vector<tensor::Tensor> parts = stats.chunk(2, -1);
+    tensor::Tensor m_p = parts[0].contiguous();
+    tensor::Tensor logs_p = parts[1].contiguous();
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Step 10 proj done." << std::endl;
+
     // Step 11: Flow reverse (ResidualCouplingBlock)
     static const std::array<float, 192 * 192> flip_data = [] {
         std::array<float, 192 * 192> values{};
@@ -76,10 +81,11 @@ struct ggml_tensor* VITSModelClassic::forward(
         return values;
     }();
 
-    auto flip_ch = [&](struct ggml_tensor* t) -> struct ggml_tensor* {
-        struct ggml_tensor* P = context.constant<float>(
-            "vits.flow.flip", {192, 192}, nn::data::copy(flip_data));
-        return ggml_cont(ctx_graph, ggml_mul_mat(ctx_graph, P, t));
+    auto flip_ch = [&](const tensor::Tensor& t) -> tensor::Tensor {
+        tensor::Tensor P = context.constant<float>(
+            "vits.flow.flip", {192, 192}, flip_data.data(), flip_data.size());
+        ggml_tensor* out = ggml_cont(ctx_graph, ggml_mul_mat(ctx_graph, P.raw(), t.as_ggml_2d()));
+        return tensor::Tensor::from_ggml(context, out, {T_y, 192});
     };
 
     float scale = noise_scale;
@@ -93,28 +99,25 @@ struct ggml_tensor* VITSModelClassic::forward(
     }
     std::mt19937 noise_generator(seed);
     std::normal_distribution<float> normal(0.0f, 1.0f);
-    std::vector<float> noise_host(192 * T_y);
+    std::vector<float> noise_host(static_cast<size_t>(192) * T_y);
     for (float& value : noise_host) {
         value = normal(noise_generator) * scale;
     }
-    struct ggml_tensor* noise = context.constant<float>(
-        "vits.flow.noise", {192, T_y}, nn::data::copy(noise_host));
+    tensor::Tensor noise = context.constant<float>(
+        "vits.flow.noise", {T_y, 192}, noise_host);
 
-    struct ggml_tensor* z = ggml_add(
-        ctx_graph,
-        m_p,
-        ggml_mul(ctx_graph, noise, ggml_exp(ctx_graph, logs_p)));
+    tensor::Tensor z = m_p + noise * logs_p.exp();
     for (int fi : {6, 4, 2, 0}) {
         z = flip_ch(z);
         if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Flow " << fi << " starting..." << std::endl;
-        z = flow.flows.at(std::to_string(fi)).forward(context, z, nullptr, ge, backend);
+        z = flow.flows.at(std::to_string(fi)).forward(context, z, tensor::Tensor{}, ge);
         if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Flow " << fi << " done." << std::endl;
     }
-    z = ggml_cont(ctx_graph, z);
-    if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Flow done. z: [" << z->ne[0] << ", " << z->ne[1] << "]" << std::endl;
+    z = z.contiguous();
+    if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Flow done. z: [" << z.size(1) << ", " << z.size(0) << "]" << std::endl;
 
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Running generator..." << std::endl;
-    struct ggml_tensor* synth = generator->forward(context, z, ge, backend);
+    tensor::Tensor synth = generator->forward(context, z, ge);
     if (GPT_SOVITS_DEBUG_ENABLED()) std::cout << "[VITS-Classic] Generator completed." << std::endl;
     return synth;
 }

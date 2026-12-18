@@ -1,4 +1,5 @@
 #include "model_registry.h"
+#include "io/fs.h"
 #include "protocols/chat.h"
 #include "domains/audio/io/audio_io.h"
 
@@ -110,7 +111,7 @@ bool ModelRegistry::initialize(const ServerConfig& config, std::string& error) {
         speech_pending_limit_ = config.tts_max_pending;
         for (const auto& directory : config.tts_voices) {
             std::map<std::string, SpeechVoice> catalog;
-            if (!load_speech_voices(std::filesystem::u8path(directory), catalog, error)) return false;
+            if (!load_speech_voices(io::utf8_to_path(directory), catalog, error)) return false;
             for (auto& entry : catalog) {
                 if (!speech_voices_.emplace(entry.first, std::move(entry.second)).second) {
                     error = "duplicate speech voice across catalogs: " + entry.first;
@@ -336,7 +337,7 @@ std::shared_ptr<tts_session> ModelRegistry::get_speech_voice_locked(
     std::shared_ptr<tts_session> session(tts_create_session(tts_model_), tts_free_session);
     if (!session || !tts_session_set_reference(session.get(), audio.data(), audio.size(),
             static_cast<int32_t>(sample_rate), reference.text.c_str(), reference.language.c_str()) ||
-        !tts_session_prepare_reference(session.get(), reference.cache_directory.u8string().c_str())) {
+        !tts_session_prepare_reference(session.get(), io::path_to_utf8(reference.cache_directory).c_str())) {
         error = "failed to prepare speech voice reference"; return {};
     }
     cached_voices_.emplace(voice, CachedVoice{session, ++voice_clock_});

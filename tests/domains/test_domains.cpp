@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -183,7 +184,7 @@ void test_text() {
 
     // 2. Real MOSS-TTS-Nano tokenizer.model check when workspace weights are present
     const std::string nano_spm = "models/tts/moss_tts_nano/resources/tokenizer.model";
-    if (std::filesystem::is_regular_file(std::filesystem::u8path(nano_spm))) {
+    if (std::filesystem::is_regular_file(io::utf8_to_path(nano_spm))) {
         domains::text::SentencePieceTokenizer real_spm;
         expect(real_spm.load_from_path(nano_spm, err), "load MOSS-TTS-Nano tokenizer.model via domains::text");
         const auto ids = real_spm.encode("<user_inst>");

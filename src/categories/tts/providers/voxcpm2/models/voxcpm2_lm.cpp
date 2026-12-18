@@ -1,28 +1,32 @@
 #include "providers/voxcpm2/models/voxcpm2_lm.h"
 
-#include "ggml-alloc.h"
 #include "gguf.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/fs.h"
+#include "io/gguf.h"
+#include "io/gguf_metadata.h"
+#include "io/load.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/policy.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <span>
 #include <unordered_map>
 
 namespace voxcpm2 {
 namespace {
 
-class FilteredSource final : public nn::io::Source {
+class FilteredSource final : public io::Source {
 public:
-    FilteredSource(nn::io::Source& inner, size_t excluded_index)
+    FilteredSource(io::Source& inner, size_t excluded_index)
         : inner_(inner), excluded_(excluded_index) {
         const size_t n = inner_.size();
         map_.reserve(n > 0 ? n - 1 : 0);
@@ -35,7 +39,7 @@ public:
     }
 
     size_t size() const override { return map_.size(); }
-    const nn::io::TensorInfo& info(size_t index) const override {
+    const io::TensorInfo& info(size_t index) const override {
         return inner_.info(map_.at(index));
     }
     std::optional<size_t> find(std::string_view name) const override {
@@ -48,69 +52,21 @@ public:
     }
 
 private:
-    nn::io::Source& inner_;
+    io::Source& inner_;
     size_t excluded_ = 0;
     std::vector<size_t> map_;
     std::unordered_map<std::string, size_t> by_name_;
 };
 
-bool read_gguf_u32(const gguf_context* ctx, const char* key, int& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0) return false;
-    const gguf_type t = gguf_get_kv_type(ctx, idx);
-    if (t == GGUF_TYPE_UINT32) {
-        out = static_cast<int>(gguf_get_val_u32(ctx, idx));
-        return true;
-    }
-    if (t == GGUF_TYPE_INT32) {
-        out = gguf_get_val_i32(ctx, idx);
-        return true;
-    }
-    return false;
-}
-
-bool read_gguf_f32(const gguf_context* ctx, const char* key, float& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0) return false;
-    const gguf_type t = gguf_get_kv_type(ctx, idx);
-    if (t == GGUF_TYPE_FLOAT32) {
-        out = gguf_get_val_f32(ctx, idx);
-        return true;
-    }
-    if (t == GGUF_TYPE_FLOAT64) {
-        out = static_cast<float>(gguf_get_val_f64(ctx, idx));
-        return true;
-    }
-    return false;
-}
-
-bool read_gguf_bool(const gguf_context* ctx, const char* key, bool& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_BOOL) return false;
-    out = gguf_get_val_bool(ctx, idx);
-    return true;
-}
-
-void read_gguf_f32_array(const gguf_context* ctx, const char* key, std::vector<float>& out) {
-    out.clear();
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_ARRAY) return;
-    if (gguf_get_arr_type(ctx, idx) != GGUF_TYPE_FLOAT32) return;
-    const size_t n = gguf_get_arr_n(ctx, idx);
-    const void* data = gguf_get_arr_data(ctx, idx);
-    out.resize(n);
-    std::memcpy(out.data(), data, n * sizeof(float));
-}
-
 void dump_f32(const std::string& dir, const std::string& name, const float* data, size_t n) {
     if (dir.empty() || !data || n == 0) return;
-    std::filesystem::create_directories(std::filesystem::u8path(dir));
-    std::ofstream f(std::filesystem::u8path(dir) / name, std::ios::binary);
+    std::filesystem::create_directories(io::utf8_to_path(dir));
+    std::ofstream f(io::utf8_to_path(dir) / name, std::ios::binary);
     if (f) f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n * sizeof(float)));
 }
 
 bool load_f32_bin(const std::string& path, std::vector<float>& out, size_t expected) {
-    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    std::ifstream f(io::utf8_to_path(path), std::ios::binary);
     if (!f) return false;
     out.resize(expected);
     f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(expected * sizeof(float)));
@@ -135,6 +91,17 @@ float compute_rope_attn_factor(const VoxCPM2LMConfig& cfg) {
     return static_cast<float>(std::sqrt(1.0 + std::log(scale) / std::log(static_cast<double>(cfg.orig_max_position_embeddings))));
 }
 
+void read_gguf_f32_array(const gguf_context* ctx, const char* key, std::vector<float>& out) {
+    out.clear();
+    const int64_t idx = gguf_find_key(ctx, key);
+    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_ARRAY) return;
+    if (gguf_get_arr_type(ctx, idx) != GGUF_TYPE_FLOAT32) return;
+    const size_t n = gguf_get_arr_n(ctx, idx);
+    const void* data = gguf_get_arr_data(ctx, idx);
+    out.resize(n);
+    std::memcpy(out.data(), data, n * sizeof(float));
+}
+
 } // namespace
 
 void VoxCPMLocEnc::configure(const VoxCPM2LMConfig& cfg) {
@@ -156,25 +123,23 @@ void VoxCPMLocEnc::configure(const VoxCPM2LMConfig& cfg) {
         cfg.scale_depth);
 }
 
-ggml_tensor* VoxCPMLocEnc::forward(
-    nn::Context& context,
-    ggml_tensor* audio_feats,
-    ggml_tensor* pos_enc,
-    ggml_tensor* freq_factors,
-    ggml_backend_t selected_backend
+tensor::Tensor VoxCPMLocEnc::forward(
+    tensor::Context& context,
+    const tensor::Tensor& audio_feats,
+    const tensor::Tensor& pos_enc,
+    const tensor::Tensor& freq_factors
 ) {
     ggml_context* ctx = context.native_handle();
-    const int64_t T = audio_feats->ne[2];
-    ggml_tensor* x = in_proj.forward(context, audio_feats); // [enc_hidden, P, T]
+    const int64_t T = audio_feats.size(0);
+    const tensor::Tensor x = in_proj.forward(context, audio_feats); // [T, P, enc_hidden]
     ggml_tensor* sp = ggml_reshape_3d(ctx, special_token.tensor(), hidden_dim, 1, 1);
-    ggml_tensor* sp_rep = ggml_repeat_4d(ctx, sp, hidden_dim, 1, T, 1);
-    ggml_tensor* seq = ggml_concat(ctx, sp_rep, x, 1);      // [enc_hidden, P + 1, T]
+    ggml_tensor* sp_rep_raw = ggml_repeat_4d(ctx, sp, hidden_dim, 1, T, 1);
+    const tensor::Tensor sp_rep = tensor::Tensor::from_ggml(context, sp_rep_raw, {T, 1, hidden_dim});
+    const tensor::Tensor seq = tensor::Tensor::cat({sp_rep, x}, 1);  // [T, P + 1, enc_hidden]
 
-    ggml_tensor* out = encoder.forward_full(
-        context, seq, pos_enc, freq_factors, nullptr, nullptr, selected_backend);
-    ggml_tensor* cls = ggml_cont(
-        ctx, ggml_view_3d(ctx, out, hidden_dim, 1, T, out->nb[1], out->nb[2], 0));
-    return ggml_reshape_2d(ctx, cls, hidden_dim, T);
+    const tensor::Tensor out = encoder.forward_full(
+        context, seq, pos_enc, freq_factors, {}, nullptr);
+    return out.slice(1, 0, 1).contiguous().reshape({T, hidden_dim});
 }
 
 void VoxCPMLocDiTV2::configure(const VoxCPM2LMConfig& cfg) {
@@ -197,45 +162,39 @@ void VoxCPMLocDiTV2::configure(const VoxCPM2LMConfig& cfg) {
         cfg.scale_depth);
 }
 
-ggml_tensor* VoxCPMLocDiTV2::forward(
-    nn::Context& context,
-    ggml_tensor* x_in,
-    ggml_tensor* mu_in,
-    ggml_tensor* cond_in,
-    ggml_tensor* t_sin,
-    ggml_tensor* dt_sin,
-    ggml_tensor* pos_seq,
-    ggml_tensor* freq_factors,
-    ggml_backend_t selected_backend
+tensor::Tensor VoxCPMLocDiTV2::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x_in,
+    const tensor::Tensor& mu_in,
+    const tensor::Tensor& cond_in,
+    const tensor::Tensor& t_sin,
+    const tensor::Tensor& dt_sin,
+    const tensor::Tensor& pos_seq,
+    const tensor::Tensor& freq_factors
 ) {
     ggml_context* ctx = context.native_handle();
-    const int64_t B = x_in->ne[2];
-    const int64_t mu_len = mu_in->ne[1];
-    const int64_t prefix = cond_in->ne[1];
+    const int64_t B = x_in.size(0);
+    const int64_t mu_len = mu_in.size(1);
+    const int64_t prefix = cond_in.size(1);
 
-    ggml_tensor* x_h = in_proj.forward(context, x_in);       // [H, P, B]
-    ggml_tensor* c_h = cond_proj.forward(context, cond_in);  // [H, prefix, B]
-    ggml_tensor* t_h = ggml_add(
-        ctx, time_mlp.forward(context, t_sin), delta_time_mlp.forward(context, dt_sin)); // [H]
-    ggml_tensor* t_tok = ggml_repeat_4d(
-        ctx, ggml_reshape_3d(ctx, t_h, hidden_dim, 1, 1), hidden_dim, 1, B, 1);
+    const tensor::Tensor x_h = in_proj.forward(context, x_in);       // [B, P, H]
+    const tensor::Tensor c_h = cond_proj.forward(context, cond_in);  // [B, prefix, H]
+    const tensor::Tensor t_h = time_mlp.forward(context, t_sin) + delta_time_mlp.forward(context, dt_sin); // [H]
+    ggml_tensor* t_tok_raw = ggml_repeat_4d(
+        ctx, ggml_reshape_3d(ctx, t_h.as_ggml_1d(), hidden_dim, 1, 1), hidden_dim, 1, B, 1);
+    const tensor::Tensor t_tok = tensor::Tensor::from_ggml(context, t_tok_raw, {B, 1, hidden_dim});
 
-    ggml_tensor* seq = ggml_concat(ctx, mu_in, t_tok, 1);
-    seq = ggml_concat(ctx, seq, c_h, 1);
-    seq = ggml_concat(ctx, seq, x_h, 1);
+    const tensor::Tensor seq = tensor::Tensor::cat({mu_in, t_tok, c_h, x_h}, 1);
+    const tensor::Tensor hidden = decoder.forward_full(
+        context, seq, pos_seq, freq_factors, {}, nullptr);
 
-    ggml_tensor* hidden = decoder.forward_full(
-        context, seq, pos_seq, freq_factors, nullptr, nullptr, selected_backend);
-
-    const size_t x_offset = static_cast<size_t>(mu_len + 1 + prefix) * hidden->nb[1];
-    ggml_tensor* h_out = ggml_cont(
-        ctx, ggml_view_3d(ctx, hidden, hidden_dim, patch_size, B, hidden->nb[1], hidden->nb[2], x_offset));
+    const int64_t x_start = mu_len + 1 + prefix;
+    const tensor::Tensor h_out = hidden.slice(1, x_start, x_start + patch_size).contiguous();
     return out_proj.forward(context, h_out);
 }
 
 struct VoxCPM2LMModel::DecodeScratch {
     ggml_backend_t backend = nullptr;
-    bool is_cpu = true;
     int kv_capacity = 0;
     int hidden = 2048;
     int dit_hidden = 1024;
@@ -247,27 +206,23 @@ struct VoxCPM2LMModel::DecodeScratch {
     std::unique_ptr<nn::KVCache> base_kv;
     std::unique_ptr<nn::KVCache> residual_kv;
 
-    // Persistent graphs & input handles
-    nn::StaticGraph dit_graph;
-    nn::StaticGraph ar_graph;
-
-    ggml_tensor* freq_factors_lm = nullptr;   // F32 [head_dim/2]
-    ggml_tensor* freq_factors_enc = nullptr;  // F32 [enc_head_dim/2]
-    ggml_tensor* freq_factors_dit = nullptr;  // F32 [dit_head_dim/2]
-    ggml_tensor* pos_enc = nullptr;           // I32 [patch_size + 1] = {0..4}
-    ggml_tensor* pos_dit = nullptr;           // I32 [dit_seq_len] = {0..10}
+    // Persistent graphs & input/output handles
+    runtime::Graph dit_graph;
+    runtime::Graph ar_graph;
 
     // DiT step buffers (x_in is single-batch and broadcast to B=2 inside dit_graph)
-    ggml_tensor* dit_x_in = nullptr;          // F32 [feat_dim, patch_size, 1]
-    ggml_tensor* dit_mu_in = nullptr;         // F32 [dit_hidden, 2, 2]
-    ggml_tensor* dit_cond_in = nullptr;       // F32 [feat_dim, patch_size, 2]
-    ggml_tensor* dit_t_sin = nullptr;         // F32 [dit_hidden]
-    ggml_tensor* dit_dt_sin = nullptr;        // F32 [dit_hidden]
-    ggml_tensor* dit_ode_cfg = nullptr;       // F32 [4]: {dt, cfg, zstar_on, zstar_off}
+    tensor::Tensor dit_x_in;          // F32 [1, patch_size, feat_dim]
+    tensor::Tensor dit_mu_in;         // F32 [2, 2, dit_hidden]
+    tensor::Tensor dit_cond_in;       // F32 [2, patch_size, feat_dim]
+    tensor::Tensor dit_t_sin;         // F32 [dit_hidden]
+    tensor::Tensor dit_dt_sin;        // F32 [dit_hidden]
+    tensor::Tensor dit_ode_cfg;       // F32 [4]: {dt, cfg, zstar_on, zstar_off}
+    tensor::Tensor dit_x_next;        // F32 [1, patch_size, feat_dim]
 
     // AR step buffers (single-patch)
-    ggml_tensor* ar_pred_feat = nullptr;      // F32 [feat_dim, patch_size, 1]
-    ggml_tensor* ar_ctrl = nullptr;           // I32 [2]: pos_id, valid_len
+    tensor::Tensor ar_pred_feat;      // F32 [1, patch_size, feat_dim]
+    tensor::Tensor ar_ctrl;           // I32 [2]: pos_id, valid_len
+    tensor::Tensor ar_out;            // F32 [1, 2*dit_hidden + 2]
 
     ~DecodeScratch() {
         dit_graph.reset();
@@ -278,8 +233,6 @@ struct VoxCPM2LMModel::DecodeScratch {
 
     bool init(VoxCPM2LMModel& owner, ggml_backend_t b, int needed_cap) {
         backend = b;
-        const char* bname = ggml_backend_name(b);
-        is_cpu = (!bname || std::strcmp(bname, "CPU") == 0);
         kv_capacity = std::min(owner.config.max_length, std::max(512, needed_cap));
         hidden = owner.config.hidden_size;
         dit_hidden = owner.config.dit_hidden_dim;
@@ -308,109 +261,119 @@ struct VoxCPM2LMModel::DecodeScratch {
     }
 
     bool build_dit_graph(VoxCPM2LMModel& owner) {
-        const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        if (!dit_graph.init(backend, policy, 16 * 1024 * 1024)) return false;
+        const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(backend);
+        tensor::Context ctx(backend, policy);
 
-        freq_factors_dit = dit_graph.add_input<float>(
-            "dit.freq_factors", {std::max(1, owner.config.dit_head_dim / 2)});
-        pos_dit = dit_graph.add_input<int32_t>("dit.pos", {dit_seq_len});
-        dit_x_in = dit_graph.add_input<float>("dit.x_in", {feat_dim, patch_size, 1});
-        dit_mu_in = dit_graph.add_input<float>("dit.mu_in", {dit_hidden, 2, 2});
-        dit_cond_in = dit_graph.add_input<float>("dit.cond_in", {feat_dim, patch_size, 2});
-        dit_t_sin = dit_graph.add_input<float>("dit.t_sin", {dit_hidden});
-        dit_dt_sin = dit_graph.add_input<float>("dit.dt_sin", {dit_hidden});
-        dit_ode_cfg = dit_graph.add_input<float>("dit.ode_cfg", {4});
-        if (!dit_graph.allocate_inputs()) return false;
-
-        const auto ff_dit = make_short_factors(owner.config, owner.config.dit_head_dim);
+        const std::vector<float> ff_dit = make_short_factors(owner.config, owner.config.dit_head_dim);
         std::vector<int32_t> p_dit(static_cast<size_t>(dit_seq_len));
         std::iota(p_dit.begin(), p_dit.end(), 0);
-        dit_graph.set_input(freq_factors_dit, ff_dit.data(), ff_dit.size());
-        dit_graph.set_input(pos_dit, p_dit.data(), p_dit.size());
 
-        nn::Context& ctx_ref = dit_graph.context();
-        ggml_context* ctx = ctx_ref.native_handle();
-        ggml_tensor* x_in_b2 = ggml_repeat(ctx, dit_x_in, dit_cond_in);
-        ggml_tensor* dit_out = owner.feat_decoder->forward(
-            ctx_ref, x_in_b2, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
-            pos_dit, freq_factors_dit, backend);
-        ggml_tensor* dit_out_f32 = (dit_out->type == GGML_TYPE_F32)
+        const tensor::Tensor freq_factors_dit = ctx.constant<float>(
+            "dit.freq_factors", {std::max(1, owner.config.dit_head_dim / 2)},
+            std::span<const float>(ff_dit));
+        const tensor::Tensor pos_dit = ctx.constant<int32_t>(
+            "dit.pos", {dit_seq_len}, std::span<const int32_t>(p_dit));
+
+        dit_x_in = ctx.input<float>("dit.x_in", {1, patch_size, feat_dim});
+        dit_mu_in = ctx.input<float>("dit.mu_in", {2, 2, dit_hidden});
+        dit_cond_in = ctx.input<float>("dit.cond_in", {2, patch_size, feat_dim});
+        dit_t_sin = ctx.input<float>("dit.t_sin", {dit_hidden});
+        dit_dt_sin = ctx.input<float>("dit.dt_sin", {dit_hidden});
+        dit_ode_cfg = ctx.input<float>("dit.ode_cfg", {4});
+
+        ggml_context* gctx = ctx.native_handle();
+        ggml_tensor* x_in_b2_raw = ggml_repeat(gctx, dit_x_in.as_ggml_3d(), dit_cond_in.as_ggml_3d());
+        const tensor::Tensor x_in_b2 = tensor::Tensor::from_ggml(
+            ctx, x_in_b2_raw, {2, patch_size, feat_dim});
+
+        const tensor::Tensor dit_out = owner.feat_decoder.forward(
+            ctx, x_in_b2, dit_mu_in, dit_cond_in, dit_t_sin, dit_dt_sin,
+            pos_dit, freq_factors_dit);
+        const tensor::Tensor dit_out_f32 = (dit_out.dtype() == GGML_TYPE_F32)
             ? dit_out
-            : ggml_cast(ctx, dit_out, GGML_TYPE_F32);
+            : dit_out.cast(GGML_TYPE_F32);
 
         const int64_t patch_elems = static_cast<int64_t>(feat_dim) * patch_size;
-        ggml_tensor* v_pos = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_3d(
-            ctx, dit_out_f32, feat_dim, patch_size, 1, dit_out_f32->nb[1], dit_out_f32->nb[2], 0)), patch_elems);
-        ggml_tensor* v_neg = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_3d(
-            ctx, dit_out_f32, feat_dim, patch_size, 1, dit_out_f32->nb[1], dit_out_f32->nb[2], dit_out_f32->nb[2])), patch_elems);
+        const tensor::Tensor v_pos = dit_out_f32.slice(0, 0, 1).contiguous().reshape({patch_elems});
+        const tensor::Tensor v_neg = dit_out_f32.slice(0, 1, 2).contiguous().reshape({patch_elems});
 
-        ggml_tensor* dt_t = ggml_view_1d(ctx, dit_ode_cfg, 1, 0);
-        ggml_tensor* cfg_t = ggml_view_1d(ctx, dit_ode_cfg, 1, sizeof(float));
-        ggml_tensor* zstar_on = ggml_view_1d(ctx, dit_ode_cfg, 1, 2 * sizeof(float));
-        ggml_tensor* zstar_off = ggml_view_1d(ctx, dit_ode_cfg, 1, 3 * sizeof(float));
+        const tensor::Tensor dt_t = dit_ode_cfg.slice(0, 0, 1);
+        const tensor::Tensor cfg_t = dit_ode_cfg.slice(0, 1, 2);
+        const tensor::Tensor zstar_on = dit_ode_cfg.slice(0, 2, 3);
+        const tensor::Tensor zstar_off = dit_ode_cfg.slice(0, 3, 4);
 
-        ggml_tensor* dot_pn = ggml_sum(ctx, ggml_mul(ctx, v_pos, v_neg));
-        ggml_tensor* norm_nn = ggml_sum(ctx, ggml_mul(ctx, v_neg, v_neg));
-        ggml_tensor* st_raw = ggml_div(ctx, dot_pn, nn::functional::add_scalar(ctx, norm_nn, 1e-8f));
-        ggml_tensor* st_star = ggml_add(ctx, ggml_mul(ctx, st_raw, zstar_on), zstar_off);
-        ggml_tensor* vn_scaled = ggml_mul(ctx, v_neg, ggml_repeat(ctx, st_star, v_neg));
+        ggml_tensor* v_pos_raw = v_pos.as_ggml_1d();
+        ggml_tensor* v_neg_raw = v_neg.as_ggml_1d();
+        ggml_tensor* dot_pn = ggml_sum(gctx, ggml_mul(gctx, v_pos_raw, v_neg_raw));
+        ggml_tensor* norm_nn = ggml_sum(gctx, ggml_mul(gctx, v_neg_raw, v_neg_raw));
+        const tensor::Tensor norm_nn_eps = tensor::Tensor::from_ggml(ctx, norm_nn, {1}) + 1e-8f;
+        ggml_tensor* st_raw = ggml_div(gctx, dot_pn, norm_nn_eps.as_ggml_1d());
+        ggml_tensor* st_star = ggml_add(
+            gctx,
+            ggml_mul(gctx, st_raw, zstar_on.as_ggml_1d()),
+            zstar_off.as_ggml_1d());
+        ggml_tensor* vn_scaled = ggml_mul(gctx, v_neg_raw, ggml_repeat(gctx, st_star, v_neg_raw));
         ggml_tensor* dphi = ggml_add(
-            ctx, vn_scaled, ggml_mul(ctx, ggml_sub(ctx, v_pos, vn_scaled), ggml_repeat(ctx, cfg_t, v_pos)));
+            gctx, vn_scaled,
+            ggml_mul(gctx, ggml_sub(gctx, v_pos_raw, vn_scaled), ggml_repeat(gctx, cfg_t.as_ggml_1d(), v_pos_raw)));
 
-        ggml_tensor* x_flat = ggml_reshape_1d(ctx, dit_x_in, patch_elems);
-        ggml_tensor* x_next_flat = ggml_sub(ctx, x_flat, ggml_mul(ctx, dphi, ggml_repeat(ctx, dt_t, dphi)));
-        ggml_tensor* x_next = ggml_reshape_3d(ctx, x_next_flat, feat_dim, patch_size, 1);
-        return dit_graph.compile(x_next, 4096, nullptr, true);
+        ggml_tensor* x_flat = ggml_reshape_1d(gctx, dit_x_in.as_ggml_3d(), patch_elems);
+        ggml_tensor* x_next_flat = ggml_sub(gctx, x_flat, ggml_mul(gctx, dphi, ggml_repeat(gctx, dt_t.as_ggml_1d(), dphi)));
+        dit_x_next = tensor::Tensor::from_ggml(ctx, x_next_flat, {patch_elems})
+                         .reshape({1, patch_size, feat_dim});
+
+        runtime::Executor executor(backend, nullptr, policy);
+        dit_graph = executor.build(ctx, dit_x_next, {.persistent = true});
+        return dit_graph.is_valid();
     }
 
     bool build_ar_graph(VoxCPM2LMModel& owner) {
-        const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(backend);
-        if (!ar_graph.init(backend, policy, 32 * 1024 * 1024)) return false;
+        const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(backend);
+        tensor::Context ctx(backend, policy);
 
-        freq_factors_lm = ar_graph.add_input<float>(
-            "ar.freq_lm", {std::max(1, owner.config.head_dim / 2)});
-        freq_factors_enc = ar_graph.add_input<float>(
-            "ar.freq_enc", {std::max(1, owner.config.enc_head_dim / 2)});
-        pos_enc = ar_graph.add_input<int32_t>("ar.pos_enc", {enc_pos_len});
-        ar_pred_feat = ar_graph.add_input<float>("ar.pred_feat", {feat_dim, patch_size, 1});
-        ar_ctrl = ar_graph.add_input<int32_t>("ar.ctrl", {2});
-        if (!ar_graph.allocate_inputs()) return false;
-
-        const auto ff_lm = make_short_factors(owner.config, owner.config.head_dim);
-        const auto ff_enc = make_short_factors(owner.config, owner.config.enc_head_dim);
+        const std::vector<float> ff_lm = make_short_factors(owner.config, owner.config.head_dim);
+        const std::vector<float> ff_enc = make_short_factors(owner.config, owner.config.enc_head_dim);
         std::vector<int32_t> p_enc(static_cast<size_t>(enc_pos_len));
         std::iota(p_enc.begin(), p_enc.end(), 0);
-        ar_graph.set_input(freq_factors_lm, ff_lm.data(), ff_lm.size());
-        ar_graph.set_input(freq_factors_enc, ff_enc.data(), ff_enc.size());
-        ar_graph.set_input(pos_enc, p_enc.data(), p_enc.size());
 
-        nn::Context& ctx_ref = ar_graph.context();
-        ggml_context* ctx = ctx_ref.native_handle();
-        ggml_tensor* pos_view = ggml_view_1d(ctx, ar_ctrl, 1, 0);
-        ggml_tensor* len_view = ggml_view_1d(ctx, ar_ctrl, 1, sizeof(int32_t));
+        const tensor::Tensor freq_factors_lm = ctx.constant<float>(
+            "ar.freq_lm", {std::max(1, owner.config.head_dim / 2)},
+            std::span<const float>(ff_lm));
+        const tensor::Tensor freq_factors_enc = ctx.constant<float>(
+            "ar.freq_enc", {std::max(1, owner.config.enc_head_dim / 2)},
+            std::span<const float>(ff_enc));
+        const tensor::Tensor pos_enc = ctx.constant<int32_t>(
+            "ar.pos_enc", {enc_pos_len}, std::span<const int32_t>(p_enc));
 
-        ggml_tensor* enc_h = owner.feat_encoder->forward(
-            ctx_ref, ar_pred_feat, pos_enc, freq_factors_enc, backend); // [enc_hidden, 1]
-        ggml_tensor* curr_emb = owner.enc_to_lm_proj->forward(ctx_ref, enc_h); // [hidden, 1]
+        ar_pred_feat = ctx.input<float>("ar.pred_feat", {1, patch_size, feat_dim});
+        ar_ctrl = ctx.input<int32_t>("ar.ctrl", {2});
 
-        ggml_tensor* lm_h = owner.base_lm->forward_decode(
-            ctx_ref, curr_emb, *base_kv, pos_view, len_view, freq_factors_lm, backend);
-        lm_h = owner.fsq_layer->forward(ctx_ref, lm_h); // [hidden, 1]
+        const tensor::Tensor pos_view = ar_ctrl.slice(0, 0, 1);
+        const tensor::Tensor len_view = ar_ctrl.slice(0, 1, 2);
 
-        ggml_tensor* res_cat = ggml_concat(ctx, lm_h, curr_emb, 0); // [2*hidden, 1]
-        ggml_tensor* res_in = owner.fusion_concat_proj->forward(ctx_ref, res_cat); // [hidden, 1]
-        ggml_tensor* res_h = owner.residual_lm->forward_decode(
-            ctx_ref, res_in, *residual_kv, pos_view, len_view, nullptr, backend);
+        const tensor::Tensor enc_h = owner.feat_encoder.forward(
+            ctx, ar_pred_feat, pos_enc, freq_factors_enc);              // [1, enc_hidden]
+        const tensor::Tensor curr_emb = owner.enc_to_lm_proj.forward(ctx, enc_h); // [1, hidden]
 
-        ggml_tensor* dit_h1 = owner.lm_to_dit_proj->forward(ctx_ref, lm_h);  // [dit_hidden, 1]
-        ggml_tensor* dit_h2 = owner.res_to_dit_proj->forward(ctx_ref, res_h); // [dit_hidden, 1]
-        ggml_tensor* stop_logits = owner.stop_head->forward(
-            ctx_ref, ggml_silu(ctx, owner.stop_proj->forward(ctx_ref, lm_h))); // [2, 1]
+        tensor::Tensor lm_h = owner.base_lm.forward_decode(
+            ctx, curr_emb, *base_kv, pos_view, len_view, freq_factors_lm);
+        lm_h = owner.fsq_layer.forward(ctx, lm_h);                        // [1, hidden]
 
-        ggml_tensor* packed = ggml_concat(ctx, dit_h1, dit_h2, 0);
-        ggml_tensor* ar_out = ggml_concat(ctx, packed, stop_logits, 0); // [2*dit_hidden + 2, 1]
+        const tensor::Tensor res_cat = tensor::Tensor::cat({lm_h, curr_emb}, 1); // [1, 2*hidden]
+        const tensor::Tensor res_in = owner.fusion_concat_proj.forward(ctx, res_cat); // [1, hidden]
+        const tensor::Tensor res_h = owner.residual_lm.forward_decode(
+            ctx, res_in, *residual_kv, pos_view, len_view, tensor::Tensor{});
 
-        return ar_graph.compile(ar_out, 8192, nullptr, true);
+        const tensor::Tensor dit_h1 = owner.lm_to_dit_proj.forward(ctx, lm_h);  // [1, dit_hidden]
+        const tensor::Tensor dit_h2 = owner.res_to_dit_proj.forward(ctx, res_h); // [1, dit_hidden]
+        const tensor::Tensor stop_logits = owner.stop_head.forward(
+            ctx, owner.stop_proj.forward(ctx, lm_h).silu());              // [1, 2]
+
+        ar_out = tensor::Tensor::cat({dit_h1, dit_h2, stop_logits}, 1);   // [1, 2*dit_hidden + 2]
+
+        runtime::Executor executor(backend, nullptr, policy);
+        ar_graph = executor.build(ctx, ar_out, {.persistent = true});
+        return ar_graph.is_valid();
     }
 };
 
@@ -426,37 +389,21 @@ VoxCPM2LMModel::~VoxCPM2LMModel() = default;
 
 void VoxCPM2LMModel::configure(const VoxCPM2LMConfig& cfg) {
     config = cfg;
-    clear_submodules();
-
     const float attn_factor = compute_rope_attn_factor(cfg);
 
-    base_lm = &submodule<MiniCPMBackbone>("base_lm");
-    base_lm->configure_backbone(
+    base_lm.configure_backbone(
         cfg.num_layers, cfg.hidden_size, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim,
         cfg.rms_norm_eps, cfg.rope_theta, cfg.orig_max_position_embeddings, attn_factor,
         false, true, cfg.use_mup, cfg.scale_depth);
 
-    residual_lm = &submodule<MiniCPMBackbone>("residual_lm");
-    residual_lm->configure_backbone(
+    residual_lm.configure_backbone(
         cfg.residual_num_layers, cfg.hidden_size, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim,
         cfg.rms_norm_eps, cfg.rope_theta, cfg.orig_max_position_embeddings, attn_factor,
         cfg.residual_no_rope, false, cfg.use_mup, cfg.scale_depth);
 
-    feat_encoder = &submodule<VoxCPMLocEnc>("feat_encoder");
-    feat_encoder->configure(cfg);
-
-    feat_decoder = &submodule<VoxCPMLocDiTV2>("feat_decoder");
-    feat_decoder->configure(cfg);
-
-    fsq_layer = &submodule<ScalarQuantizationLayer>("fsq_layer");
-    fsq_layer->scale = cfg.fsq_scale;
-
-    enc_to_lm_proj = &submodule<nn::Linear>("enc_to_lm_proj");
-    lm_to_dit_proj = &submodule<nn::Linear>("lm_to_dit_proj");
-    res_to_dit_proj = &submodule<nn::Linear>("res_to_dit_proj");
-    fusion_concat_proj = &submodule<nn::Linear>("fusion_concat_proj");
-    stop_proj = &submodule<nn::Linear>("stop_proj");
-    stop_head = &submodule<nn::Linear>("stop_head");
+    feat_encoder.configure(cfg);
+    feat_decoder.configure(cfg);
+    fsq_layer.scale = cfg.fsq_scale;
 }
 
 bool VoxCPM2LMModel::load(const std::string& path, ggml_backend_t target_backend) {
@@ -465,9 +412,9 @@ bool VoxCPM2LMModel::load(const std::string& path, ggml_backend_t target_backend
     host_text_emb_.clear();
 
     try {
-        std::unique_ptr<nn::io::GGUFSource> source;
+        std::unique_ptr<io::GGUFSource> source;
         try {
-            source = std::make_unique<nn::io::GGUFSource>(path);
+            source = std::make_unique<io::GGUFSource>(path);
         } catch (const std::exception& error) {
             std::cerr << "[VoxCPM2 LM] " << error.what() << std::endl;
             return false;
@@ -476,45 +423,45 @@ bool VoxCPM2LMModel::load(const std::string& path, ggml_backend_t target_backend
         const gguf_context* gctx = source->metadata_context();
         if (gctx) {
             VoxCPM2LMConfig cfg = config;
-            read_gguf_u32(gctx, "voxcpm2.lm.hidden_size", cfg.hidden_size);
-            read_gguf_u32(gctx, "voxcpm2.lm.intermediate_size", cfg.intermediate_size);
-            read_gguf_u32(gctx, "voxcpm2.lm.num_hidden_layers", cfg.num_layers);
-            read_gguf_u32(gctx, "voxcpm2.lm.num_attention_heads", cfg.num_heads);
-            read_gguf_u32(gctx, "voxcpm2.lm.num_key_value_heads", cfg.num_kv_heads);
-            read_gguf_u32(gctx, "voxcpm2.lm.head_dim", cfg.head_dim);
-            read_gguf_u32(gctx, "voxcpm2.lm.vocab_size", cfg.vocab_size);
-            read_gguf_u32(gctx, "voxcpm2.lm.max_position_embeddings", cfg.max_position_embeddings);
-            read_gguf_u32(gctx, "voxcpm2.lm.orig_max_position_embeddings", cfg.orig_max_position_embeddings);
-            read_gguf_f32(gctx, "voxcpm2.lm.rms_norm_eps", cfg.rms_norm_eps);
-            read_gguf_f32(gctx, "voxcpm2.lm.rope_theta", cfg.rope_theta);
+            io::read_u32(gctx, "voxcpm2.lm.hidden_size", cfg.hidden_size);
+            io::read_u32(gctx, "voxcpm2.lm.intermediate_size", cfg.intermediate_size);
+            io::read_u32(gctx, "voxcpm2.lm.num_hidden_layers", cfg.num_layers);
+            io::read_u32(gctx, "voxcpm2.lm.num_attention_heads", cfg.num_heads);
+            io::read_u32(gctx, "voxcpm2.lm.num_key_value_heads", cfg.num_kv_heads);
+            io::read_u32(gctx, "voxcpm2.lm.head_dim", cfg.head_dim);
+            io::read_u32(gctx, "voxcpm2.lm.vocab_size", cfg.vocab_size);
+            io::read_u32(gctx, "voxcpm2.lm.max_position_embeddings", cfg.max_position_embeddings);
+            io::read_u32(gctx, "voxcpm2.lm.orig_max_position_embeddings", cfg.orig_max_position_embeddings);
+            io::read_f32(gctx, "voxcpm2.lm.rms_norm_eps", cfg.rms_norm_eps);
+            io::read_f32(gctx, "voxcpm2.lm.rope_theta", cfg.rope_theta);
             read_gguf_f32_array(gctx, "voxcpm2.lm.rope_short_factor", cfg.rope_short_factor);
-            read_gguf_bool(gctx, "voxcpm2.lm.use_mup", cfg.use_mup);
-            read_gguf_f32(gctx, "voxcpm2.lm.scale_emb", cfg.scale_emb);
-            read_gguf_f32(gctx, "voxcpm2.lm.scale_depth", cfg.scale_depth);
+            io::read_bool(gctx, "voxcpm2.lm.use_mup", cfg.use_mup);
+            io::read_f32(gctx, "voxcpm2.lm.scale_emb", cfg.scale_emb);
+            io::read_f32(gctx, "voxcpm2.lm.scale_depth", cfg.scale_depth);
 
-            read_gguf_u32(gctx, "voxcpm2.residual_lm_num_layers", cfg.residual_num_layers);
-            read_gguf_bool(gctx, "voxcpm2.residual_lm_no_rope", cfg.residual_no_rope);
+            io::read_u32(gctx, "voxcpm2.residual_lm_num_layers", cfg.residual_num_layers);
+            io::read_bool(gctx, "voxcpm2.residual_lm_no_rope", cfg.residual_no_rope);
 
-            read_gguf_u32(gctx, "voxcpm2.patch_size", cfg.patch_size);
-            read_gguf_u32(gctx, "voxcpm2.feat_dim", cfg.feat_dim);
-            read_gguf_u32(gctx, "voxcpm2.fsq_latent_dim", cfg.fsq_latent_dim);
-            read_gguf_f32(gctx, "voxcpm2.fsq_scale", cfg.fsq_scale);
-            read_gguf_u32(gctx, "voxcpm2.max_length", cfg.max_length);
+            io::read_u32(gctx, "voxcpm2.patch_size", cfg.patch_size);
+            io::read_u32(gctx, "voxcpm2.feat_dim", cfg.feat_dim);
+            io::read_u32(gctx, "voxcpm2.fsq_latent_dim", cfg.fsq_latent_dim);
+            io::read_f32(gctx, "voxcpm2.fsq_scale", cfg.fsq_scale);
+            io::read_u32(gctx, "voxcpm2.max_length", cfg.max_length);
 
-            read_gguf_u32(gctx, "voxcpm2.enc.hidden_dim", cfg.enc_hidden_dim);
-            read_gguf_u32(gctx, "voxcpm2.enc.ffn_dim", cfg.enc_ffn_dim);
-            read_gguf_u32(gctx, "voxcpm2.enc.num_heads", cfg.enc_num_heads);
-            read_gguf_u32(gctx, "voxcpm2.enc.num_layers", cfg.enc_num_layers);
-            read_gguf_u32(gctx, "voxcpm2.enc.head_dim", cfg.enc_head_dim);
+            io::read_u32(gctx, "voxcpm2.enc.hidden_dim", cfg.enc_hidden_dim);
+            io::read_u32(gctx, "voxcpm2.enc.ffn_dim", cfg.enc_ffn_dim);
+            io::read_u32(gctx, "voxcpm2.enc.num_heads", cfg.enc_num_heads);
+            io::read_u32(gctx, "voxcpm2.enc.num_layers", cfg.enc_num_layers);
+            io::read_u32(gctx, "voxcpm2.enc.head_dim", cfg.enc_head_dim);
 
-            read_gguf_u32(gctx, "voxcpm2.dit.hidden_dim", cfg.dit_hidden_dim);
-            read_gguf_u32(gctx, "voxcpm2.dit.ffn_dim", cfg.dit_ffn_dim);
-            read_gguf_u32(gctx, "voxcpm2.dit.num_heads", cfg.dit_num_heads);
-            read_gguf_u32(gctx, "voxcpm2.dit.num_layers", cfg.dit_num_layers);
-            read_gguf_u32(gctx, "voxcpm2.dit.head_dim", cfg.dit_head_dim);
-            read_gguf_bool(gctx, "voxcpm2.dit.mean_mode", cfg.dit_mean_mode);
-            read_gguf_f32(gctx, "voxcpm2.cfm.sigma_min", cfg.cfm_sigma_min);
-            read_gguf_f32(gctx, "voxcpm2.cfm.inference_cfg_rate", cfg.cfm_inference_cfg_rate);
+            io::read_u32(gctx, "voxcpm2.dit.hidden_dim", cfg.dit_hidden_dim);
+            io::read_u32(gctx, "voxcpm2.dit.ffn_dim", cfg.dit_ffn_dim);
+            io::read_u32(gctx, "voxcpm2.dit.num_heads", cfg.dit_num_heads);
+            io::read_u32(gctx, "voxcpm2.dit.num_layers", cfg.dit_num_layers);
+            io::read_u32(gctx, "voxcpm2.dit.head_dim", cfg.dit_head_dim);
+            io::read_bool(gctx, "voxcpm2.dit.mean_mode", cfg.dit_mean_mode);
+            io::read_f32(gctx, "voxcpm2.cfm.sigma_min", cfg.cfm_sigma_min);
+            io::read_f32(gctx, "voxcpm2.cfm.inference_cfg_rate", cfg.cfm_inference_cfg_rate);
 
             configure(cfg);
         }
@@ -529,13 +476,13 @@ bool VoxCPM2LMModel::load(const std::string& path, ggml_backend_t target_backend
         }
 
         FilteredSource filtered(*source, *text_emb_idx);
-        nn::io::LoadResult loaded = nn::io::load_into(*this, filtered, target_backend);
+        const io::LoadResult loaded = io::load_into(*this, filtered, target_backend);
         if (!loaded) {
             std::cerr << "[VoxCPM2 LM] failed to load model parameters: " << loaded.error << std::endl;
             host_text_emb_.clear();
             return false;
         }
-        this->to(target_backend);
+        this->set_backend(target_backend);
         return true;
     } catch (const std::exception& e) {
         std::cerr << "[VoxCPM2 LM] exception: " << e.what() << std::endl;
@@ -581,11 +528,11 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
     const VoxCPM2GenerationParams& params,
     ggml_backend_t target_backend,
     std::mt19937_64& rng,
-    nn::Workspace* workspace,
+    runtime::Workspace* workspace,
     const std::function<void(const float*, int, int)>& on_patch
 ) {
     VoxCPM2GenerateResult res;
-    ggml_backend_t b = target_backend ? target_backend : backend;
+    ggml_backend_t b = target_backend ? target_backend : backend();
     if (!b || prompt.seq_len <= 0) return res;
 
     try {
@@ -655,70 +602,73 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
     // 3. Prefill graph -> fills base_kv + residual_kv, outputs initial dit_h1, dit_h2, stop_logits
     std::vector<float> init_out(static_cast<size_t>(2 * DH + 2));
     {
-        const nn::ComputePolicy policy = nn::ComputePolicy::for_backend(b);
-        nn::Context ctx(32 * 1024 * 1024, b);
-        ctx.set_compute_policy(policy);
+        const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(b);
+        tensor::Context ctx(b, policy);
         ggml_context* gctx = ctx.native_handle();
 
-        ggml_tensor* t_emb_t = ctx.constant<float>(
-            "prefill.text_emb", {H, T}, nn::data::copy(text_emb_host.data(), text_emb_host.size()));
-        ggml_tensor* a_feat_t = ctx.constant<float>(
-            "prefill.audio_feats", {D, P, T},
-            nn::data::copy(prompt.audio_feats.data(), static_cast<size_t>(T) * patch_elems));
-        ggml_tensor* t_mask_1d = ctx.constant<float>(
-            "prefill.text_mask", {1, T}, nn::data::copy(prompt.text_mask.data(), T));
-        ggml_tensor* a_mask_1d = ctx.constant<float>(
-            "prefill.audio_mask", {1, T}, nn::data::copy(prompt.audio_mask.data(), T));
+        const tensor::Tensor t_emb_t = ctx.constant<float>(
+            "prefill.text_emb", {T, H}, std::span<const float>(text_emb_host));
+        const tensor::Tensor a_feat_t = ctx.constant<float>(
+            "prefill.audio_feats", {T, P, D},
+            std::span<const float>(prompt.audio_feats.data(), static_cast<size_t>(T) * patch_elems));
+        const tensor::Tensor t_mask_1d = ctx.constant<float>(
+            "prefill.text_mask", {T, 1}, std::span<const float>(prompt.text_mask));
+        const tensor::Tensor a_mask_1d = ctx.constant<float>(
+            "prefill.audio_mask", {T, 1}, std::span<const float>(prompt.audio_mask));
 
-        ggml_tensor* t_mask_2d = ggml_repeat_4d(gctx, t_mask_1d, H, T, 1, 1);
-        ggml_tensor* a_mask_2d = ggml_repeat_4d(gctx, a_mask_1d, H, T, 1, 1);
+        const std::vector<float> ff_lm = make_short_factors(config, config.head_dim);
+        const std::vector<float> ff_enc = make_short_factors(config, config.enc_head_dim);
+        std::vector<int32_t> p_enc(static_cast<size_t>(scratch_->enc_pos_len));
+        std::iota(p_enc.begin(), p_enc.end(), 0);
 
-        ggml_tensor* f_enc = feat_encoder->forward(
-            ctx, a_feat_t, scratch_->pos_enc, scratch_->freq_factors_enc, b); // [enc_hidden, T]
-        ggml_tensor* f_emb = enc_to_lm_proj->forward(ctx, f_enc);                // [H, T]
-        ggml_tensor* f_masked = ggml_mul(gctx, f_emb, a_mask_2d);
-        ggml_tensor* combined = ggml_add(gctx, t_emb_t, f_masked);               // [H, T]
+        const tensor::Tensor freq_lm_t = ctx.constant<float>(
+            "prefill.freq_lm", {std::max(1, config.head_dim / 2)}, std::span<const float>(ff_lm));
+        const tensor::Tensor freq_enc_t = ctx.constant<float>(
+            "prefill.freq_enc", {std::max(1, config.enc_head_dim / 2)}, std::span<const float>(ff_enc));
+        const tensor::Tensor pos_enc_t = ctx.constant<int32_t>(
+            "prefill.pos_enc", {scratch_->enc_pos_len}, std::span<const int32_t>(p_enc));
+
+        const tensor::Tensor t_mask_2d = tensor::Tensor::from_ggml(
+            ctx, ggml_repeat_4d(gctx, t_mask_1d.as_ggml_2d(), H, T, 1, 1), {T, H});
+        const tensor::Tensor a_mask_2d = tensor::Tensor::from_ggml(
+            ctx, ggml_repeat_4d(gctx, a_mask_1d.as_ggml_2d(), H, T, 1, 1), {T, H});
+
+        const tensor::Tensor f_enc = feat_encoder.forward(ctx, a_feat_t, pos_enc_t, freq_enc_t); // [T, enc_hidden]
+        const tensor::Tensor f_emb = enc_to_lm_proj.forward(ctx, f_enc);                          // [T, H]
+        const tensor::Tensor f_masked = f_emb * a_mask_2d;
+        const tensor::Tensor combined = t_emb_t + f_masked;                                       // [T, H]
 
         std::vector<int32_t> pos_vals(static_cast<size_t>(T));
         std::iota(pos_vals.begin(), pos_vals.end(), 0);
-        ggml_tensor* pos_t = ctx.constant<int32_t>(
-            "prefill.pos", {T}, nn::data::copy(pos_vals.data(), T));
-        const auto mask_vec = nn::functional::causal_mask(T, config.num_heads);
-        ggml_tensor* mask_t = ctx.constant<float>(
-            "prefill.mask", {T, T, config.num_heads}, nn::data::copy(mask_vec.data(), mask_vec.size()));
+        const tensor::Tensor pos_t = ctx.constant<int32_t>(
+            "prefill.pos", {T}, std::span<const int32_t>(pos_vals));
+        const std::vector<float> mask_vec = nn::functional::causal_mask(T, config.num_heads);
+        const tensor::Tensor mask_t = ctx.constant<float>(
+            "prefill.mask", {config.num_heads, T, T}, std::span<const float>(mask_vec));
 
-        ggml_tensor* enc_out = base_lm->forward_full(
-            ctx, combined, pos_t, scratch_->freq_factors_lm, mask_t, scratch_->base_kv.get(), b);
-        ggml_tensor* enc_fsq = fsq_layer->forward(ctx, enc_out);
-        ggml_tensor* enc_blended = ggml_add(
-            gctx, ggml_mul(gctx, enc_fsq, a_mask_2d), ggml_mul(gctx, enc_out, t_mask_2d));
+        const tensor::Tensor enc_out = base_lm.forward_full(
+            ctx, combined, pos_t, freq_lm_t, mask_t, scratch_->base_kv.get());
+        const tensor::Tensor enc_fsq = fsq_layer.forward(ctx, enc_out);
+        const tensor::Tensor enc_blended = enc_fsq * a_mask_2d + enc_out * t_mask_2d;
 
-        ggml_tensor* res_in = fusion_concat_proj->forward(
-            ctx, ggml_concat(gctx, enc_blended, f_masked, 0));
-        ggml_tensor* res_out = residual_lm->forward_full(
-            ctx, res_in, nullptr, nullptr, mask_t, scratch_->residual_kv.get(), b);
+        const tensor::Tensor res_in = fusion_concat_proj.forward(
+            ctx, tensor::Tensor::cat({enc_blended, f_masked}, 1));
+        const tensor::Tensor res_out = residual_lm.forward_full(
+            ctx, res_in, {}, {}, mask_t, scratch_->residual_kv.get());
 
-        const size_t last_off = static_cast<size_t>(T - 1) * enc_blended->nb[1];
-        ggml_tensor* lm_h_last = ggml_cont(
-            gctx, ggml_view_2d(gctx, enc_blended, H, 1, enc_blended->nb[1], last_off));
-        ggml_tensor* res_h_last = ggml_cont(
-            gctx, ggml_view_2d(gctx, res_out, H, 1, res_out->nb[1], static_cast<size_t>(T - 1) * res_out->nb[1]));
+        const tensor::Tensor lm_h_last = enc_blended.slice(0, T - 1, T).contiguous();
+        const tensor::Tensor res_h_last = res_out.slice(0, T - 1, T).contiguous();
 
-        ggml_tensor* dit_h1 = lm_to_dit_proj->forward(ctx, lm_h_last);
-        ggml_tensor* dit_h2 = res_to_dit_proj->forward(ctx, res_h_last);
-        ggml_tensor* stop_logits = stop_head->forward(
-            ctx, ggml_silu(gctx, stop_proj->forward(ctx, lm_h_last)));
+        const tensor::Tensor dit_h1 = lm_to_dit_proj.forward(ctx, lm_h_last);
+        const tensor::Tensor dit_h2 = res_to_dit_proj.forward(ctx, res_h_last);
+        const tensor::Tensor stop_logits = stop_head.forward(
+            ctx, stop_proj.forward(ctx, lm_h_last).silu());
 
-        ggml_tensor* packed = ggml_concat(gctx, ggml_concat(gctx, dit_h1, dit_h2, 0), stop_logits, 0);
-        ggml_cgraph* graph = ctx.build(packed, 8192);
-
-        nn::Executor executor(b, workspace, policy);
-        executor.prepare(ctx, graph);
-        ctx.materialize();
-        executor.compute(ctx, graph);
-        executor.synchronize();
-
-        ggml_backend_tensor_get(packed, init_out.data(), 0, init_out.size() * sizeof(float));
+        const tensor::Tensor packed = tensor::Tensor::cat({dit_h1, dit_h2, stop_logits}, 1);
+        runtime::Executor executor(b, workspace, policy);
+        runtime::Graph graph = executor.build(ctx, packed);
+        graph.run();
+        graph.read_output(packed, init_out.data(), init_out.size());
     }
 
     if (!params.dump_dir.empty()) {
@@ -793,7 +743,7 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
         // Sample initial noise z ~ N(0, I) * temperature (with optional z0.bin override on step 0)
         bool loaded_z0 = false;
         if (step_idx == 0 && !params.dump_dir.empty()) {
-            const auto z0_path = (std::filesystem::u8path(params.dump_dir) / "z0.bin").string();
+            const std::string z0_path = io::path_to_utf8(io::utf8_to_path(params.dump_dir) / "z0.bin");
             loaded_z0 = load_f32_bin(z0_path, x_cur, static_cast<size_t>(patch_elems));
         }
         if (!loaded_z0) {
@@ -802,22 +752,21 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
             }
         }
 
-        // Solve Euler ODE on GPU (zero intermediate D2H syncs)
+        // Solve Euler ODE on GPU (zero intermediate D2H transfers)
         if (!active_euler_steps.empty()) {
             scratch_->dit_graph.set_input(scratch_->dit_x_in, x_cur.data(), x_cur.size());
             const size_t n_act = active_euler_steps.size();
             for (size_t si = 0; si < n_act; ++si) {
-                const auto& st = active_euler_steps[si];
+                const ActiveEulerStep& st = active_euler_steps[si];
                 scratch_->dit_graph.set_input(scratch_->dit_t_sin, st.t_sin.data(), st.t_sin.size());
                 scratch_->dit_graph.set_input(scratch_->dit_dt_sin, st.dt_sin.data(), st.dt_sin.size());
                 scratch_->dit_graph.set_input(scratch_->dit_ode_cfg, st.ode_cfg.data(), st.ode_cfg.size());
-                scratch_->dit_graph.compute();
+                scratch_->dit_graph.run();
                 if (si + 1 < n_act) {
-                    ggml_backend_tensor_copy_async(b, b, scratch_->dit_graph.output(), scratch_->dit_x_in);
+                    ggml_backend_tensor_copy(scratch_->dit_x_next.raw(), scratch_->dit_x_in.raw());
                 }
             }
-            scratch_->dit_graph.synchronize();
-            scratch_->dit_graph.read_output(x_cur.data(), x_cur.size());
+            scratch_->dit_graph.read_output(scratch_->dit_x_next, x_cur.data(), x_cur.size());
         }
 
         if (step_idx == 0 && !params.dump_dir.empty()) {
@@ -846,7 +795,8 @@ VoxCPM2GenerateResult VoxCPM2LMModel::generate(
         const int32_t ctrl[2] = {pos_id, valid_len};
         scratch_->ar_graph.set_input(scratch_->ar_pred_feat, x_cur.data(), static_cast<size_t>(patch_elems));
         scratch_->ar_graph.set_input(scratch_->ar_ctrl, ctrl, 2);
-        scratch_->ar_graph.compute_and_read(step_state.data(), step_state.size());
+        scratch_->ar_graph.run();
+        scratch_->ar_graph.read_output(scratch_->ar_out, step_state.data(), step_state.size());
     }
 
     res.out_frames = static_cast<int>(pred_latents.size()) / D;

@@ -3,11 +3,15 @@
 #include "providers/gpt_sovits/models/t2s/gpt_t2s.h"
 #include "ggml-backend.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -34,21 +38,25 @@ int main(int argc, char** argv) {
             const int split = std::stoi(argv[3]);
             if (split <= 0 || static_cast<size_t>(split) >= phones.size() || bert.size() != phones.size()*1024 || expected.size() != 1025)
                 throw std::runtime_error("fixture dimensions disagree");
-            nn::Context inputs_context(4*1024*1024);
-            ggml_tensor* bert_tensor = inputs_context.empty<float>("source.bert", {1024, static_cast<int64_t>(phones.size())});
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> inputs_ctx(
+                ggml_init({ggml_tensor_overhead() * 4, nullptr, true}), ggml_free);
+            ggml_tensor* bert_tensor = ggml_new_tensor_2d(
+                inputs_ctx.get(), GGML_TYPE_F32, 1024, static_cast<int64_t>(phones.size()));
+            ggml_set_name(bert_tensor, "source.bert");
             // Host-owned input for the public prefill helper.
             bert_tensor->data = bert.data();
-            nn::Context graph_context(8*1024*1024);
+            tensor::Context graph_context(backend);
             gpt_sovits::T2SInputs inputs(backend);
             nn::KVCache cache;
             if (!cache.allocate(backend, model.head_dim, 512, model.n_heads, model.n_layers, model.attention_cache_config)) throw std::runtime_error("cache allocation failed");
-            auto* graph = graph_context.create_graph();
             std::vector<float> temp, text_pe, audio_pe, mask;
-            auto* logits = model.prefill(graph_context, inputs, cache, graph, static_cast<int>(phones.size()), static_cast<int>(semantic.size()),
-                                        phones, semantic, temp, text_pe, audio_pe, mask, bert_tensor, backend);
-            nn::Executor executor(backend); executor.prepare(graph_context, graph); executor.compute(graph_context, graph);
+            tensor::Tensor logits = model.prefill(graph_context, inputs, cache, static_cast<int>(phones.size()), static_cast<int>(semantic.size()),
+                                                  phones, semantic, temp, text_pe, audio_pe, mask, bert_tensor);
+            runtime::Executor executor(backend);
+            runtime::Graph graph = executor.build(graph_context, logits);
+            graph.run();
             std::vector<float> actual(1025);
-            ggml_backend_tensor_get(logits, actual.data(), 0, actual.size()*sizeof(float));
+            graph.read_output<float>(logits, actual.data(), actual.size());
             double dot=0, actual_norm=0, expected_norm=0, squared_error=0, maximum=0;
             for (size_t i=0;i<actual.size();++i) {
                 if (!std::isfinite(actual[i])) throw std::runtime_error("non-finite logits");

@@ -1,9 +1,11 @@
-#pragma once
+﻿#pragma once
 
 #include "providers/voxcpm2/models/common.h"
+#include "runtime/workspace.h"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,77 +25,93 @@ struct AudioVAEV2Config {
     int decode_hop_length = 1920;  // prod(decoder_rates)
 };
 
-struct CausalResidualUnit : public nn::Module<CausalResidualUnit> {
-    nn::SnakeBeta& act1 = submodule<nn::SnakeBeta>("act1");
-    nn::CausalConv1d& conv1 = submodule<nn::CausalConv1d>("conv1", nn::CausalConv1d::fixed_pad, 1);
-    nn::SnakeBeta& act2 = submodule<nn::SnakeBeta>("act2");
-    nn::CausalConv1d& conv2 = submodule<nn::CausalConv1d>("conv2", nn::CausalConv1d::fixed_pad, 1);
+struct CausalResidualUnit : public nn::Module {
+    nn::SnakeBeta act1;
+    nn::CausalConv1d conv1{nn::CausalConv1d::fixed_pad, 1};
+    nn::SnakeBeta act2;
+    nn::CausalConv1d conv2{nn::CausalConv1d::fixed_pad, 1};
+
+    NN_MODULE(act1, conv1, act2, conv2)
 
     void configure(int dilation, int groups);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-struct CausalEncoderBlock : public nn::Module<CausalEncoderBlock> {
-    CausalResidualUnit& res1 = submodule<CausalResidualUnit>("res1");
-    CausalResidualUnit& res2 = submodule<CausalResidualUnit>("res2");
-    CausalResidualUnit& res3 = submodule<CausalResidualUnit>("res3");
-    nn::SnakeBeta& act = submodule<nn::SnakeBeta>("act");
-    nn::CausalConv1d& downconv = submodule<nn::CausalConv1d>("downconv", nn::CausalConv1d::fixed_pad, 1);
+struct CausalEncoderBlock : public nn::Module {
+    CausalResidualUnit res1;
+    CausalResidualUnit res2;
+    CausalResidualUnit res3;
+    nn::SnakeBeta act;
+    nn::CausalConv1d downconv{nn::CausalConv1d::fixed_pad, 1};
+
+    NN_MODULE(res1, res2, res3, act, downconv)
 
     void configure(int stride, int in_dim, bool depthwise);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-struct AudioVAECausalEncoder : public nn::Module<AudioVAECausalEncoder> {
-    nn::CausalConv1d& conv_in = submodule<nn::CausalConv1d>("conv_in", nn::CausalConv1d::fixed_pad, 1);
-    nn::ModuleList<CausalEncoderBlock>& blocks = submodule<nn::ModuleList<CausalEncoderBlock>>("blocks");
-    nn::CausalConv1d& fc_mu = submodule<nn::CausalConv1d>("fc_mu", nn::CausalConv1d::fixed_pad, 1);
+struct AudioVAECausalEncoder : public nn::Module {
+    nn::CausalConv1d conv_in{nn::CausalConv1d::fixed_pad, 1};
+    std::vector<CausalEncoderBlock> blocks;
+    nn::CausalConv1d fc_mu{nn::CausalConv1d::fixed_pad, 1};
+
+    NN_MODULE(conv_in, blocks, fc_mu)
 
     void configure(const AudioVAEV2Config& cfg);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* audio_lcn, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& audio_c_l);
 };
 
-struct SampleRateCondLayer : public nn::Module<SampleRateCondLayer> {
-    nn::Embedding& scale_embed = submodule<nn::Embedding>("scale_embed");
-    nn::Embedding& bias_embed = submodule<nn::Embedding>("bias_embed");
+struct SampleRateCondLayer : public nn::Module {
+    nn::Embedding scale_embed;
+    nn::Embedding bias_embed;
     int in_dim = 0;
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_tensor* sr_idx_tensor);
+    NN_MODULE(scale_embed, bias_embed)
+
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& input,
+        const tensor::Tensor& sr_idx_tensor);
 };
 
-struct CausalDecoderBlock : public nn::Module<CausalDecoderBlock> {
-    nn::SnakeBeta& act = submodule<nn::SnakeBeta>("act");
-    nn::CausalConvTranspose1d& upconv = submodule<nn::CausalConvTranspose1d>("upconv");
-    CausalResidualUnit& res1 = submodule<CausalResidualUnit>("res1");
-    CausalResidualUnit& res2 = submodule<CausalResidualUnit>("res2");
-    CausalResidualUnit& res3 = submodule<CausalResidualUnit>("res3");
+struct CausalDecoderBlock : public nn::Module {
+    nn::SnakeBeta act;
+    nn::CausalConvTranspose1d upconv;
+    CausalResidualUnit res1;
+    CausalResidualUnit res2;
+    CausalResidualUnit res3;
+
+    NN_MODULE(act, upconv, res1, res2, res3)
 
     void configure(int stride, int out_dim, bool depthwise);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
 };
 
-struct AudioVAECausalDecoder : public nn::Module<AudioVAECausalDecoder> {
-    nn::CausalConv1d* conv_in = nullptr;
-    nn::CausalConv1d* conv_in_dw = nullptr;
-    nn::CausalConv1d* conv_in_pw = nullptr;
-    nn::ModuleList<CausalDecoderBlock>* blocks = nullptr;
-    nn::ModuleList<SampleRateCondLayer>* sr_cond = nullptr;
-    nn::SnakeBeta* snake_out = nullptr;
-    nn::CausalConv1d* conv_out = nullptr;
+struct AudioVAECausalDecoder : public nn::Module {
+    std::optional<nn::CausalConv1d> conv_in;
+    std::optional<nn::CausalConv1d> conv_in_dw;
+    std::optional<nn::CausalConv1d> conv_in_pw;
+    std::vector<CausalDecoderBlock> blocks;
+    std::vector<SampleRateCondLayer> sr_cond;
+    nn::SnakeBeta snake_out;
+    nn::CausalConv1d conv_out{nn::CausalConv1d::fixed_pad, 1, 1, 1, 6};
+
+    NN_MODULE(conv_in, conv_in_dw, conv_in_pw, blocks, sr_cond, snake_out, conv_out)
 
     void configure(const AudioVAEV2Config& cfg);
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* latents_lcn,
-        ggml_tensor* sr_idx_tensor,
-        ggml_backend_t selected_backend = nullptr);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& latents_c_l,
+        const tensor::Tensor& sr_idx_tensor);
 };
 
-class AudioVAEV2 : public nn::Module<AudioVAEV2> {
+class AudioVAEV2 : public nn::Module {
 public:
     AudioVAEV2Config config;
-    AudioVAECausalEncoder* encoder = nullptr;
-    AudioVAECausalDecoder* decoder = nullptr;
+    AudioVAECausalEncoder encoder;
+    AudioVAECausalDecoder decoder;
+
+    NN_MODULE(encoder, decoder)
 
     AudioVAEV2();
     explicit AudioVAEV2(const AudioVAEV2Config& cfg);
@@ -114,7 +132,7 @@ public:
         int& out_frames,
         int align_samples = 640,
         ggml_backend_t selected_backend = nullptr,
-        nn::Workspace* workspace = nullptr);
+        runtime::Workspace* workspace = nullptr);
 
     // Decode row-major [n_frames, latent_dim] F32 latents -> 48 kHz mono audio in [-1, 1].
     // Uses causal chunking with left context to bound peak VRAM on arbitrary lengths.
@@ -123,7 +141,7 @@ public:
         int n_frames,
         int out_sample_rate = 0,
         ggml_backend_t selected_backend = nullptr,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         int chunk_frames = 64,
         int left_context_frames = 24);
 };

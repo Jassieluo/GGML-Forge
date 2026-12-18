@@ -3,6 +3,11 @@
 #endif
 #include "models/speaker_encoder.h"
 
+#include "nn/functional/padding.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/policy.h"
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -62,16 +67,15 @@ double slaney_mel_to_hz(double mel) {
     return f_sp * mel;
 }
 
-ggml_tensor* reflect_pad_1d_symmetric(
-    nn::Context& context,
-    ggml_tensor* input,
-    int pad,
-    ggml_backend_t target
+tensor::Tensor reflect_pad_1d_symmetric(
+    tensor::Context& context,
+    const tensor::Tensor& input,
+    int pad
 ) {
     if (pad <= 0) return input;
-    const int64_t len = input->ne[0];
+    const int64_t len = input.size(-1);
     // ops_pad_mode::reflect requires pad < input_size; zero-pad first if extremely short.
-    ggml_tensor* cur = input;
+    tensor::Tensor cur = input;
     int64_t cur_len = len;
     if (cur_len <= pad) {
         ggml_ops_ext::ops_pad_nd_config zcfg;
@@ -80,8 +84,8 @@ ggml_tensor* reflect_pad_1d_symmetric(
         zcfg.padding_before[0] = 0;
         zcfg.padding_after[0] = static_cast<int32_t>(pad - cur_len + 1);
         zcfg.mode = ggml_ops_ext::ops_pad_mode::constant;
-        cur = nn::functional::pad1d(context.native_handle(), cur, zcfg, target);
-        cur_len = cur->ne[0];
+        cur = nn::functional::pad1d(context, cur, zcfg);
+        cur_len = cur.size(-1);
     }
     ggml_ops_ext::ops_pad_nd_config rcfg;
     rcfg.spatial_dims = 1;
@@ -89,7 +93,7 @@ ggml_tensor* reflect_pad_1d_symmetric(
     rcfg.padding_before[0] = pad;
     rcfg.padding_after[0] = pad;
     rcfg.mode = ggml_ops_ext::ops_pad_mode::reflect;
-    return nn::functional::pad1d(context.native_handle(), cur, rcfg, target);
+    return nn::functional::pad1d(context, cur, rcfg);
 }
 
 } // namespace
@@ -154,7 +158,7 @@ std::vector<float> compute_speaker_mel(
         }
     }
 
-    // Output stored as GGML [n_frames, num_mels] so ne[0] = n_frames (L), ne[1] = 128 (C).
+    // Output stored row-major [num_mels, n_frames] (PyTorch [C, L] for Conv1d).
     std::vector<float> mel_out(static_cast<size_t>(num_mels) * n_frames);
     std::vector<std::complex<float>> fft_buf(n_fft);
     std::vector<float> mag(n_bins);
@@ -185,67 +189,62 @@ std::vector<float> compute_speaker_mel(
     return mel_out;
 }
 
-ggml_tensor* TimeDelayNetBlock::forward(
-    nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
+tensor::Tensor TimeDelayNetBlock::forward(
+    tensor::Context& context, const tensor::Tensor& input
 ) {
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    tensor::Context::BackendGuard guard = enter_backend(context);
     const int pad = ((kernel_size - 1) * dilation) / 2;
-    ggml_tensor* padded = reflect_pad_1d_symmetric(context, input, pad, target);
-    ggml_tensor* out = conv.forward_lcn(context, padded);
-    return ggml_relu(context.native_handle(), out);
+    const tensor::Tensor padded = reflect_pad_1d_symmetric(context, input, pad);
+    return conv.forward(context, padded).relu();
 }
 
 Res2NetBlock::Res2NetBlock(int scale_val, int kernel_size, int dilation) : scale(scale_val) {
+    blocks.reserve(static_cast<size_t>(std::max(0, scale_val - 1)));
     for (int i = 0; i < scale_val - 1; ++i) {
         blocks.emplace_back(kernel_size, dilation);
     }
 }
 
-ggml_tensor* Res2NetBlock::forward(
-    nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
+tensor::Tensor Res2NetBlock::forward(
+    tensor::Context& context, const tensor::Tensor& input
 ) {
-    ggml_context* ctx = context.native_handle();
-    const int64_t len = input->ne[0];
-    const int64_t channels = input->ne[1];
+    const int channel_dim = input.ndim() - 2;
+    const int64_t channels = input.size(channel_dim);
     const int64_t chunk_ch = channels / scale;
 
-    std::vector<ggml_tensor*> chunks;
-    chunks.reserve(scale);
+    std::vector<tensor::Tensor> chunks;
+    chunks.reserve(static_cast<size_t>(scale));
     for (int i = 0; i < scale; ++i) {
-        ggml_tensor* part = ggml_view_3d(
-            ctx, input, len, chunk_ch, input->ne[2],
-            input->nb[1], input->nb[2], static_cast<size_t>(i) * chunk_ch * input->nb[1]);
-        part = ggml_cont(ctx, part);
+        const tensor::Tensor part = input.slice(
+            channel_dim, static_cast<int64_t>(i) * chunk_ch, static_cast<int64_t>(i + 1) * chunk_ch
+        ).contiguous();
         if (i == 0) {
             chunks.push_back(part);
         } else if (i == 1) {
-            chunks.push_back(blocks[0].forward(context, part, selected_backend));
+            chunks.push_back(blocks[0].forward(context, part));
         } else {
-            ggml_tensor* added = ggml_add(ctx, part, chunks.back());
-            chunks.push_back(blocks[i - 1].forward(context, added, selected_backend));
+            const tensor::Tensor added = part + chunks.back();
+            chunks.push_back(blocks[static_cast<size_t>(i - 1)].forward(context, added));
         }
     }
 
-    ggml_tensor* out = chunks[0];
-    for (int i = 1; i < scale; ++i) {
-        out = ggml_concat(ctx, out, chunks[i], 1);
-    }
-    return out;
+    return tensor::Tensor::cat(chunks, channel_dim);
 }
 
-ggml_tensor* SqueezeExcitationBlock::forward(
-    nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
+tensor::Tensor SqueezeExcitationBlock::forward(
+    tensor::Context& context, const tensor::Tensor& input
 ) {
-    (void)selected_backend;
     ggml_context* ctx = context.native_handle();
-
-    // Mean over time (ne[0]): [L, C, N] -> [1, C, N]
-    ggml_tensor* s = ggml_mean(ctx, input);
-    s = conv1.forward_lcn(context, s);
-    s = ggml_relu(ctx, s);
-    s = conv2.forward_lcn(context, s);
-    s = ggml_sigmoid(ctx, s);
-    return ggml_mul(ctx, input, s);
+    ggml_tensor* in_raw = input.as_ggml_nd();
+    // Mean over time (ne[0]): GGML [L, C] -> [1, C] (PyTorch [C, 1])
+    ggml_tensor* mean_raw = ggml_mean(ctx, in_raw);
+    tensor::Shape mean_shape = input.shape();
+    mean_shape.back() = 1;
+    tensor::Tensor s = tensor::Tensor::from_ggml(context, mean_raw, std::move(mean_shape));
+    s = conv1.forward(context, s).relu();
+    s = conv2.forward(context, s).sigmoid();
+    ggml_tensor* out_raw = ggml_mul(ctx, in_raw, s.as_ggml_nd());
+    return tensor::Tensor::from_ggml(context, out_raw, input.shape());
 }
 
 SqueezeExcitationRes2NetBlock::SqueezeExcitationRes2NetBlock(int scale, int kernel_size, int dilation) {
@@ -256,70 +255,78 @@ SqueezeExcitationRes2NetBlock::SqueezeExcitationRes2NetBlock(int scale, int kern
     }
 }
 
-ggml_tensor* SqueezeExcitationRes2NetBlock::forward(
-    nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
+tensor::Tensor SqueezeExcitationRes2NetBlock::forward(
+    tensor::Context& context, const tensor::Tensor& input
 ) {
-    ggml_tensor* h = tdnn1.forward(context, input, selected_backend);
-    h = res2net_block.forward(context, h, selected_backend);
-    h = tdnn2.forward(context, h, selected_backend);
-    h = se_block.forward(context, h, selected_backend);
-    return ggml_add(context.native_handle(), h, input);
+    tensor::Tensor h = tdnn1.forward(context, input);
+    h = res2net_block.forward(context, h);
+    h = tdnn2.forward(context, h);
+    h = se_block.forward(context, h);
+    return h + input;
 }
 
-ggml_tensor* AttentiveStatisticsPooling::forward(
-    nn::Context& context, ggml_tensor* input, ggml_backend_t selected_backend
+tensor::Tensor AttentiveStatisticsPooling::forward(
+    tensor::Context& context, const tensor::Tensor& input
 ) {
+    tensor::Context::BackendGuard guard = enter_backend(context);
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
+    ggml_tensor* in_raw = input.as_ggml_nd(); // GGML [T, C, N]
+    const int64_t T = input.size(-1);
+    const int64_t C = input.size(-2);
 
     // Global unweighted stats: mean = mean(x), std = sqrt(clamp(mean((x - mean)^2), 1e-12))
-    ggml_tensor* g_mean = ggml_mean(ctx, input);                      // [1, C, N]
-    ggml_tensor* g_diff = ggml_sub(ctx, input, g_mean);               // [T, C, N]
-    ggml_tensor* g_var = ggml_mean(ctx, ggml_sqr(ctx, g_diff));       // [1, C, N]
+    ggml_tensor* g_mean = ggml_mean(ctx, in_raw);                      // [1, C, N]
+    ggml_tensor* g_diff = ggml_sub(ctx, in_raw, g_mean);               // [T, C, N]
+    ggml_tensor* g_var = ggml_mean(ctx, ggml_sqr(ctx, g_diff));        // [1, C, N]
     ggml_tensor* g_std = ggml_sqrt(ctx, ggml_clamp(ctx, g_var, 1e-12f, 1e30f));
 
-    ggml_tensor* g_mean_rep = ggml_repeat(ctx, g_mean, input);
-    ggml_tensor* g_std_rep = ggml_repeat(ctx, g_std, input);
+    ggml_tensor* g_mean_rep = ggml_repeat(ctx, g_mean, in_raw);
+    ggml_tensor* g_std_rep = ggml_repeat(ctx, g_std, in_raw);
 
-    ggml_tensor* attn = ggml_concat(ctx, input, g_mean_rep, 1);
-    attn = ggml_concat(ctx, attn, g_std_rep, 1);                      // [T, 3*C, N]
-    attn = tdnn.forward(context, attn, target);                       // conv + ReLU -> [T, 128, N]
-    attn = ggml_tanh(ctx, attn);
-    attn = conv.forward_lcn(context, attn);           // [T, C, N]
-    attn = ggml_soft_max(ctx, attn);                                  // softmax over ne[0]=T
+    ggml_tensor* attn_raw = ggml_concat(ctx, in_raw, g_mean_rep, 1);
+    attn_raw = ggml_concat(ctx, attn_raw, g_std_rep, 1);               // GGML [T, 3*C, N]
+    tensor::Shape attn_shape = input.shape();
+    attn_shape[attn_shape.size() - 2] = 3 * C;
+    tensor::Tensor attn = tensor::Tensor::from_ggml(context, attn_raw, std::move(attn_shape));
+    attn = tdnn.forward(context, attn).tanh();                         // conv + ReLU + tanh -> [128, T]
+    attn = conv.forward(context, attn);                                // [C, T]
+    ggml_tensor* attn_w = ggml_soft_max(ctx, attn.as_ggml_nd());        // softmax over ne[0]=T
 
     // Weighted mean and std
-    ggml_tensor* w_mean = ggml_sum_rows(ctx, ggml_mul(ctx, attn, input)); // [1, C, N]
-    ggml_tensor* w_diff = ggml_sub(ctx, input, w_mean);                   // [T, C, N]
-    ggml_tensor* w_var = ggml_sum_rows(ctx, ggml_mul(ctx, attn, ggml_sqr(ctx, w_diff)));
+    ggml_tensor* w_mean = ggml_sum_rows(ctx, ggml_mul(ctx, attn_w, in_raw)); // [1, C, N]
+    ggml_tensor* w_diff = ggml_sub(ctx, in_raw, w_mean);                     // [T, C, N]
+    ggml_tensor* w_var = ggml_sum_rows(ctx, ggml_mul(ctx, attn_w, ggml_sqr(ctx, w_diff)));
     ggml_tensor* w_std = ggml_sqrt(ctx, ggml_clamp(ctx, w_var, 1e-12f, 1e30f));
 
-    return ggml_concat(ctx, w_mean, w_std, 1);                            // [1, 2*C, N]
+    ggml_tensor* stats_raw = ggml_concat(ctx, w_mean, w_std, 1);             // GGML [1, 2*C, N]
+    tensor::Shape out_shape = input.shape();
+    out_shape[out_shape.size() - 2] = 2 * C;
+    out_shape.back() = 1;
+    (void)T;
+    return tensor::Tensor::from_ggml(context, stats_raw, std::move(out_shape));
 }
 
-ggml_tensor* Qwen3TTSSpeakerEncoder::forward(
-    nn::Context& context, ggml_tensor* mel, ggml_backend_t selected_backend
+tensor::Tensor Qwen3TTSSpeakerEncoder::forward(
+    tensor::Context& context, const tensor::Tensor& mel
 ) {
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
-    ggml_tensor* h0 = blocks.tdnn0.forward(context, mel, target);
-    ggml_tensor* h1 = blocks.se1.forward(context, h0, target);
-    ggml_tensor* h2 = blocks.se2.forward(context, h1, target);
-    ggml_tensor* h3 = blocks.se3.forward(context, h2, target);
+    tensor::Context::BackendGuard guard = enter_backend(context);
+    const tensor::Tensor h0 = blocks.tdnn0.forward(context, mel);
+    const tensor::Tensor h1 = blocks.se1.forward(context, h0);
+    const tensor::Tensor h2 = blocks.se2.forward(context, h1);
+    const tensor::Tensor h3 = blocks.se3.forward(context, h2);
 
-    ggml_context* ctx = context.native_handle();
-    ggml_tensor* agg = ggml_concat(ctx, h1, h2, 1);
-    agg = ggml_concat(ctx, agg, h3, 1);                               // [T, 1536, N]
-    agg = mfa.forward(context, agg, target);
-    agg = asp.forward(context, agg, target);                          // [1, 3072, N]
-    ggml_tensor* out = fc.forward_lcn(context, agg);  // [1, enc_dim, N]
-    return ggml_reshape_1d(ctx, out, enc_dim);
+    tensor::Tensor agg = tensor::Tensor::cat({h1, h2, h3}, mel.ndim() - 2); // [1536, T]
+    agg = mfa.forward(context, agg);
+    agg = asp.forward(context, agg);                                        // [3072, 1]
+    const tensor::Tensor out = fc.forward(context, agg);                    // [enc_dim, 1]
+    return out.reshape({enc_dim});
 }
 
 bool Qwen3TTSSpeakerEncoder::extract_embedding(
     const float* audio_24k,
     size_t sample_count,
     ggml_backend_t selected_backend,
-    nn::Workspace* workspace,
+    runtime::Workspace* workspace,
     std::vector<float>& out_embedding
 ) {
     int n_frames = 0;
@@ -329,21 +336,18 @@ bool Qwen3TTSSpeakerEncoder::extract_embedding(
         return false;
     }
 
-    ggml_backend_t target = selected_backend ? selected_backend : backend;
-    nn::Context ctx(8 * 1024 * 1024, target);
-    ctx.set_compute_policy(nn::ComputePolicy::for_backend(target));
-    ggml_tensor* mel_tensor = ctx.input<float>("mel", {n_frames, 128}, nn::data::borrow(mel));
-    ggml_tensor* emb_tensor = forward(ctx, mel_tensor, target);
-    ggml_cgraph* graph = ctx.build(emb_tensor);
+    ggml_backend_t target = selected_backend ? selected_backend : backend();
+    const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(target);
+    tensor::Context ctx(target, policy);
+    const tensor::Tensor mel_tensor = ctx.constant<float>(
+        "mel", {128, n_frames}, std::span<const float>(mel));
+    const tensor::Tensor emb_tensor = forward(ctx, mel_tensor);
 
-    nn::Executor executor(target, workspace, ctx.compute_policy());
-    executor.prepare(ctx, graph);
-    ctx.materialize();
-    executor.compute(ctx, graph);
-    executor.synchronize();
+    runtime::Executor executor(target, workspace, policy);
+    runtime::Graph graph = executor.build(ctx, emb_tensor);
+    graph.run();
 
-    out_embedding.resize(static_cast<size_t>(enc_dim));
-    ggml_backend_tensor_get(emb_tensor, out_embedding.data(), 0, static_cast<size_t>(enc_dim) * sizeof(float));
+    out_embedding = graph.read_output<float>(emb_tensor);
     return true;
 }
 

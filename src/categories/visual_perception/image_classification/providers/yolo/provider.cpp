@@ -5,10 +5,13 @@
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
 #include "gguf.h"
-#include "nn/core/executor.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -127,18 +130,21 @@ public:
                 request.image->data, request.image->width, request.image->height,
                 request.image->channels, config_.input_width, pixels)) return false;
         try {
-            nn::Context context(32 * 1024 * 1024, true);
-            ggml_tensor* input = context.input<float>(
-                "classification.input", {config_.input_width, config_.input_height, 3, 1},
-                nn::data::borrow(pixels));
-            ggml_tensor* logits = network_->forward(context, input, backend_);
-            if (!logits || ggml_nelements(logits) != config_.class_count) return false;
-            ggml_cgraph* graph = context.build(logits, 32768);
-            nn::Executor executor(backend_);
-            executor.prepare(context, graph);
-            executor.compute(context, graph);
-            std::vector<float> values(config_.class_count);
-            context.read(logits, values.data(), values.size());
+            tensor::Context context(backend_);
+            tensor::Tensor input = context.input<float>(
+                "classification.input",
+                {1, 3, static_cast<int64_t>(config_.input_height),
+                 static_cast<int64_t>(config_.input_width)});
+            tensor::Tensor logits = network_->forward(context, input);
+            if (!logits.defined() ||
+                logits.numel() != static_cast<int64_t>(config_.class_count)) {
+                return false;
+            }
+            runtime::Executor executor(backend_);
+            runtime::Graph graph = executor.build(context, logits);
+            graph.set_input(input, pixels);
+            graph.run();
+            std::vector<float> values = graph.read_output<float>(logits);
             const float maximum = *std::max_element(values.begin(), values.end());
             float denominator = 0.0f;
             for (float& value : values) {
@@ -183,7 +189,7 @@ public:
         ggml_backend_t backend = runtime::create_backend(runtime.device, runtime.n_threads);
         if (!backend) return nullptr;
         try {
-            nn::io::GGUFSource source(path);
+            io::GGUFSource source(path);
             ModelConfig common_config;
             std::string error;
             if (!read_model_config(source.metadata_context(), common_config, error)) {
@@ -199,7 +205,7 @@ public:
                 return nullptr;
             }
             auto network = std::make_unique<model_v8::Model>(version_config);
-            nn::io::LoadResult loaded = nn::io::load_into(*network, source, backend);
+            io::LoadResult loaded = io::load_into(*network, source, backend);
             if (!loaded) {
                 std::cerr << "[YOLO Classify] " << loaded.error << '\n';
                 ggml_backend_free(backend);

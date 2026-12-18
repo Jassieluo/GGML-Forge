@@ -1,8 +1,11 @@
-#pragma once
+﻿#pragma once
 
 #include "providers/gpt_sovits/models/debug.h"
 #include "providers/gpt_sovits/models/model_profile.h"
 #include "nn/nn.h"
+#include "runtime/workspace.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 #include <functional>
 #include <memory>
 #include <random>
@@ -19,13 +22,15 @@ public:
     T2SInputs(const T2SInputs&) = delete;
     T2SInputs& operator=(const T2SInputs&) = delete;
 
-    nn::Context context{4 * 1024 * 1024};
+    void write(ggml_tensor* dst, const void* data, size_t nbytes);
+
     ggml_tensor* text_ids = nullptr;
     ggml_tensor* audio_ids = nullptr;
     ggml_tensor* token = nullptr;
     ggml_tensor* bert_features = nullptr;
 
 private:
+    ggml_context* ctx_ = nullptr;
     ggml_backend_buffer_t buffer_ = nullptr;
 };
 
@@ -37,7 +42,7 @@ struct T2SSamplingConfig {
 };
 
 // T2S Autoregressive GPT Graph Builder
-struct T2SModel : public nn::Module<T2SModel> {
+struct T2SModel : public nn::Module {
     int n_layers = 0;
     int n_heads = 0;
     int head_dim = 0;
@@ -47,17 +52,20 @@ struct T2SModel : public nn::Module<T2SModel> {
     std::string version_string;
 
     // Submodules as class members
-    nn::Embedding& word_embeddings = submodule<nn::Embedding>("word_embeddings");
-    nn::Embedding& audio_embeddings = submodule<nn::Embedding>("audio_embeddings");
-    nn::Linear& bert_proj = submodule<nn::Linear>("bert_proj");
-    nn::Linear& predict = submodule<nn::Linear>("predict");
-    nn::Parameter& text_position_alpha = parameter(
-        "text_position_alpha", nn::Parameter::optional(std::nullopt, nn::Parameter::Usage::scalar));
-    nn::Parameter& audio_position_alpha = parameter(
-        "audio_position_alpha", nn::Parameter::optional(std::nullopt, nn::Parameter::Usage::scalar));
+    nn::Embedding word_embeddings;
+    nn::Embedding audio_embeddings;
+    nn::Linear bert_proj;
+    nn::Linear predict;
+    nn::Parameter text_position_alpha = nn::Parameter::optional(
+        std::nullopt, nn::Parameter::Usage::scalar);
+    nn::Parameter audio_position_alpha = nn::Parameter::optional(
+        std::nullopt, nn::Parameter::Usage::scalar);
 
-    nn::TransformerDecoder& decoder = submodule<nn::TransformerDecoder>(
-        "decoder", 24, 16, 32, nn::ActivationType::RELU, 1e-5f);
+    nn::TransformerDecoder decoder{24, 16, 32, nn::ActivationType::RELU, 1e-5f};
+
+    NN_MODULE(
+        word_embeddings, audio_embeddings, bert_proj, predict,
+        text_position_alpha, audio_position_alpha, decoder)
 
     float text_alpha = 1.0f;
     float audio_alpha = 1.0f;
@@ -90,15 +98,14 @@ struct T2SModel : public nn::Module<T2SModel> {
         int max_len,
         ggml_backend_t backend,
         std::mt19937& rng,
-        nn::Workspace* workspace = nullptr,
+        runtime::Workspace* workspace = nullptr,
         const std::function<void(int)>& on_step = {}
     );
 
-    struct ggml_tensor* prefill(
-        nn::Context& step_context,
+    tensor::Tensor prefill(
+        tensor::Context& step_context,
         T2SInputs& inputs,
         nn::KVCache& attention_cache,
-        struct ggml_cgraph* cgraph,
         int text_len,
         int audio_len,
         const std::vector<int32_t>& text_ids_vec,
@@ -107,8 +114,7 @@ struct T2SModel : public nn::Module<T2SModel> {
         std::vector<float>& text_pe_data,
         std::vector<float>& audio_pe_data,
         std::vector<float>& mask_data,
-        struct ggml_tensor* bert_features,
-        ggml_backend_t backend
+        struct ggml_tensor* bert_features
     );
 
     int32_t sample_next_token(

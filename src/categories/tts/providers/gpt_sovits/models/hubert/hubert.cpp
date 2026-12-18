@@ -1,12 +1,12 @@
 #include "providers/gpt_sovits/models/hubert/hubert.h"
 #include "ggml.h"
 #include "ggml-backend.h"
-#include "ggml-alloc.h"
-#include "ops/ops.h"
-#include "nn/nn.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
 #include "gguf.h"
+#include "io/gguf.h"
+#include "io/load.h"
+#include "nn/nn.h"
+#include "ops/ops.h"
+#include "runtime/executor.h"
 #include <iostream>
 #include <vector>
 #include <cmath>
@@ -19,9 +19,9 @@ namespace gpt_sovits {
 
 bool HubertModel::load(const std::string& path, ggml_backend_t backend) {
     if (!backend) return false;
-    std::unique_ptr<nn::io::GGUFSource> source;
+    std::unique_ptr<io::GGUFSource> source;
     try {
-        source = std::make_unique<nn::io::GGUFSource>(path);
+        source = std::make_unique<io::GGUFSource>(path);
     } catch (const std::exception& error) {
         std::cerr << "[HuBERT] " << error.what() << "\n";
         return false;
@@ -38,7 +38,7 @@ bool HubertModel::load(const std::string& path, ggml_backend_t backend) {
         return false;
     }
 
-    nn::io::LoadResult loaded = nn::io::load_into(*this, *source, backend);
+    io::LoadResult loaded = io::load_into(*this, *source, backend);
     if (!loaded) {
         std::cerr << "[HuBERT] " << loaded.error << "\n";
         return false;
@@ -47,108 +47,89 @@ bool HubertModel::load(const std::string& path, ggml_backend_t backend) {
     return true;
 }
 
-struct ggml_tensor* HubertFeatureExtractor::forward(nn::Context& context, struct ggml_tensor* x, ggml_backend_t backend) {
-    struct ggml_context* ctx = context.native_handle();
-    // Layer 0: Conv1D (kernel=10, stride=5, no-padding)
-    x = layers[0].forward(context, x);
-    
-    // Layer 0 GroupNorm (groups=512, channels=512) -> represented as nn::InstanceNorm
-    x = ggml_cont(ctx, ggml_transpose(ctx, x));
-    x = first_norm.forward(context, x);
-    x = ggml_gelu_erf(ctx, x);
-    
-    // Transpose back to [512, seq_len_0] for subsequent nn::Conv1d layers
-    x = ggml_cont(ctx, ggml_transpose(ctx, x));
-    
+tensor::Tensor HubertFeatureExtractor::forward(tensor::Context& context, const tensor::Tensor& audio) {
+    nn::GELU gelu_erf(false);
+    // Layer 0: Conv1D (kernel=10, stride=5, no-padding) -> [512, L0]
+    tensor::Tensor x = layers[0].forward(context, audio);
+
+    // Layer 0 GroupNorm (groups=512, channels=512) -> nn::InstanceNorm ([B, C, L])
+    x = first_norm.forward(context, x.unsqueeze(0)).squeeze(0);
+    x = gelu_erf.forward(context, x);
+
     // Layer 1 to 6: Conv1D + GELU
     for (int i = 1; i < 7; ++i) {
-        x = layers[i].forward(context, x);
-        x = ggml_gelu_erf(ctx, x);
+        x = gelu_erf.forward(context, layers[i].forward(context, x));
     }
-    return x;
+    return x.transpose(0, 1).contiguous();
 }
 
-struct ggml_tensor* HubertFeatureProjection::forward(nn::Context& context, struct ggml_tensor* x, ggml_backend_t backend) {
-    (void)backend;
-    struct ggml_tensor* x_proj = norm(context, x);
-    x_proj = projection(context, x_proj);
-    return x_proj;
+tensor::Tensor HubertFeatureProjection::forward(tensor::Context& context, const tensor::Tensor& x) {
+    return projection(context, norm(context, x));
 }
 
-struct ggml_tensor* HubertPositionEncoder::forward(nn::Context& context, struct ggml_tensor* x_proj, ggml_backend_t backend) {
-    struct ggml_context* ctx = context.native_handle();
-    int seq_len = (int)x_proj->ne[1];
-    struct ggml_tensor* x_pos_input_2d = ggml_cont(ctx, ggml_transpose(ctx, x_proj));
-    struct ggml_tensor* x_pos_input = ggml_reshape_3d(ctx, x_pos_input_2d, seq_len, 768, 1);
-    struct ggml_tensor* pos_conv_w_tensor = weight.tensor();
-    
-    struct ggml_tensor* pos_emb = nn::F::conv1d_no_transpose(
-        ctx, x_pos_input, pos_conv_w_tensor, nullptr, 1, 64, 1, 16, backend);
-    if (!pos_emb) return nullptr;
-    pos_emb = ggml_view_3d(
-        ctx, pos_emb, seq_len, 768, 1, pos_emb->nb[1], pos_emb->nb[2], 0);
-    pos_emb = ggml_cont(ctx, pos_emb);
-
-    pos_emb = ggml_reshape_2d(ctx, pos_emb, seq_len, 768);
-    pos_emb = ggml_permute(ctx, pos_emb, 1, 0, 2, 3);
-    pos_emb = ggml_cont(ctx, pos_emb);
-    struct ggml_tensor* pos_conv_b_reshaped = ggml_reshape_2d(ctx, bias.tensor(), 768, 1);
-    pos_emb = ggml_add(ctx, pos_emb, pos_conv_b_reshaped);
-    pos_emb = ggml_cont(ctx, pos_emb);
-    pos_emb = ggml_gelu_erf(ctx, pos_emb);
-    return pos_emb;
+tensor::Tensor HubertPositionEncoder::forward(tensor::Context& context, const tensor::Tensor& x_proj) {
+    const int64_t seq_len = x_proj.size(0);
+    tensor::Tensor x_pos_input = x_proj.transpose(0, 1).contiguous().unsqueeze(0);
+    ggml_tensor* pos_emb_raw = nn::F::detail::conv1d_no_transpose(
+        context.native_handle(), x_pos_input.as_ggml_3d(), weight.tensor(), nullptr,
+        1, 64, 1, 16, resolve_backend(context));
+    if (!pos_emb_raw) {
+        return {};
+    }
+    tensor::Tensor pos_emb = tensor::Tensor::from_ggml(
+        context, pos_emb_raw, {1, 768, pos_emb_raw->ne[0]});
+    pos_emb = pos_emb.slice(2, 0, seq_len).squeeze(0).transpose(0, 1).contiguous();
+    tensor::Tensor b = tensor::Tensor::from_ggml(context, bias.tensor(), {1, 768});
+    nn::GELU gelu_erf(false);
+    return gelu_erf.forward(context, (pos_emb + b).contiguous());
 }
 
-struct ggml_tensor* HubertModel::forward(
-    nn::Context& context, struct ggml_tensor* audio, ggml_backend_t backend) {
-    struct ggml_context* ctx = context.native_handle();
-    struct ggml_tensor* x = feature_extractor.forward(context, audio, backend);
-    if (!x) return nullptr;
-    struct ggml_tensor* projected = feature_projection.forward(context, x, backend);
-    if (!projected) return nullptr;
-    struct ggml_tensor* position = position_encoder.forward(context, projected, backend);
-    if (!position) return nullptr;
-    struct ggml_tensor* hidden = ggml_cont(ctx, ggml_add(ctx, projected, position));
-    hidden = encoder_ln(context, hidden);
-    return encoder(context, hidden, nullptr);
+tensor::Tensor HubertModel::forward(tensor::Context& context, const tensor::Tensor& audio) {
+    tensor::Tensor x = feature_extractor.forward(context, audio);
+    if (!x.defined()) return {};
+    tensor::Tensor projected = feature_projection.forward(context, x);
+    if (!projected.defined()) return {};
+    tensor::Tensor position = position_encoder.forward(context, projected);
+    if (!position.defined()) return {};
+    tensor::Tensor hidden = encoder_ln(context, (projected + position).contiguous());
+    return encoder(context, hidden);
 }
 
 struct ggml_tensor* HubertRunner::forward(struct ggml_context* ctx_graph, const float* audio_data, int audio_len) {
-    nn::Context output_context = nn::Context::borrow(ctx_graph);
     if (audio_len == 0) {
-        return output_context.empty<float>("hubert.output", {768, 0});
+        ggml_tensor* out = ggml_new_tensor_2d(ctx_graph, GGML_TYPE_F32, 768, 0);
+        ggml_set_name(out, "hubert.output");
+        return out;
     }
 
-    nn::Context execution_context(24 * 1024 * 1024, backend_, true);
-    execution_context.set_compute_policy(nn::ComputePolicy::for_backend(backend_));
+    const runtime::ComputePolicy policy = runtime::ComputePolicy::for_backend(backend_);
+    tensor::Context execution_context(backend_, policy);
+    tensor::Tensor input_audio_tensor = execution_context.input<float>("hubert.audio", {1, audio_len});
 
-    struct ggml_tensor* input_audio_tensor = execution_context.input<float>(
-        "hubert.audio", {1, audio_len}, nn::data::borrow(audio_data, static_cast<size_t>(audio_len)));
-
-    struct ggml_tensor* hidden_states = model_.forward(execution_context, input_audio_tensor, backend_);
-    if (!hidden_states) {
+    tensor::Tensor hidden_states = model_.forward(execution_context, input_audio_tensor);
+    if (!hidden_states.defined()) {
         std::cerr << "[CNHuBERT] Positional convolution is unsupported by the selected backend.\n";
         return nullptr;
     }
-    int seq_len = (int)hidden_states->ne[1];
+    const int64_t seq_len = hidden_states.size(0);
 
-    struct ggml_cgraph* gf = execution_context.build(hidden_states, 32768);
     try {
-        nn::Executor executor(backend_, workspace_);
-        executor.prepare(execution_context, gf);
-        executor.compute(execution_context, gf);
+        runtime::Executor executor(backend_, workspace_, policy);
+        runtime::Graph graph = executor.build(execution_context, hidden_states);
+        graph.set_input<float>(input_audio_tensor, audio_data, static_cast<size_t>(audio_len));
+        graph.run();
+
+        ggml_tensor* out_tensor = ggml_new_tensor_2d(ctx_graph, GGML_TYPE_F32, 768, seq_len);
+        ggml_set_name(out_tensor, "hubert.output");
+        graph.read_output<float>(
+            hidden_states,
+            static_cast<float*>(out_tensor->data),
+            static_cast<size_t>(768) * static_cast<size_t>(seq_len));
+        return out_tensor;
     } catch (const std::exception& error) {
         std::cerr << "[CNHuBERT] " << error.what() << "\n";
         return nullptr;
     }
-
-    int out_elements = 768 * seq_len;
-    std::vector<float> host_out(out_elements);
-    ggml_backend_tensor_get(hidden_states, host_out.data(), 0, out_elements * sizeof(float));
-
-    struct ggml_tensor* out_tensor = output_context.empty<float>("hubert.output", {768, seq_len});
-    output_context.write(out_tensor, host_out.data(), host_out.size());
-    return out_tensor;
 }
 
 } // namespace gpt_sovits

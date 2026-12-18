@@ -1,12 +1,12 @@
 #include "providers/gpt_sovits/models/g2p_en/g2p_en.h"
 
-#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +15,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace gpt_sovits {
@@ -67,9 +68,9 @@ bool G2pEnModel::read_metadata(const struct gguf_context* ctx_gguf) {
 bool G2pEnModel::load(const std::string& path, ggml_backend_t backend) {
     if (!backend) return false;
 
-    std::unique_ptr<nn::io::GGUFSource> source;
+    std::unique_ptr<io::GGUFSource> source;
     try {
-        source = std::make_unique<nn::io::GGUFSource>(path);
+        source = std::make_unique<io::GGUFSource>(path);
     } catch (const std::exception& error) {
         std::cerr << "[G2pEn] " << error.what() << "\n";
         return false;
@@ -84,12 +85,12 @@ bool G2pEnModel::load(const std::string& path, ggml_backend_t backend) {
         return false;
     }
 
-    const auto enc_emb_idx = source->find("enc_emb.weight");
+    const std::optional<size_t> enc_emb_idx = source->find("enc_emb.weight");
     if (!enc_emb_idx) {
         std::cerr << "[G2pEn] Missing enc_emb.weight.\n";
         return false;
     }
-    const nn::Shape& emb_shape = source->info(*enc_emb_idx).logical_shape;
+    const tensor::Shape& emb_shape = source->info(*enc_emb_idx).logical_shape;
     if (emb_shape.empty() || emb_shape[0] <= 0) {
         std::cerr << "[G2pEn] Invalid enc_emb.weight shape.\n";
         return false;
@@ -100,7 +101,7 @@ bool G2pEnModel::load(const std::string& path, ggml_backend_t backend) {
         return false;
     }
 
-    nn::io::LoadResult loaded = nn::io::load_into(*this, *source, backend);
+    io::LoadResult loaded = io::load_into(*this, *source, backend);
     if (!loaded) {
         std::cerr << "[G2pEn] " << loaded.error << "\n";
         return false;
@@ -109,68 +110,64 @@ bool G2pEnModel::load(const std::string& path, ggml_backend_t backend) {
     return true;
 }
 
-struct ggml_tensor* G2pEnModel::encode(
-    nn::Context& context,
-    struct ggml_tensor* input_ids,
-    struct ggml_tensor* h0
+tensor::Tensor G2pEnModel::encode(
+    tensor::Context& context,
+    const tensor::Tensor& input_ids,
+    const tensor::Tensor& h0
 ) {
-    struct ggml_context* ctx = context.native_handle();
-    struct ggml_tensor* emb = enc_emb(context, input_ids);
-    if (emb->type != GGML_TYPE_F32) {
-        emb = ggml_cont(ctx, ggml_cast(ctx, emb, GGML_TYPE_F32));
+    tensor::Tensor emb = enc_emb(context, input_ids);
+    if (emb.dtype() != GGML_TYPE_F32) {
+        emb = emb.cast(GGML_TYPE_F32).contiguous();
     }
 
-    const int64_t seq_len = emb->ne[1];
-    struct ggml_tensor* h = h0;
+    const int64_t seq_len = emb.size(0);
+    tensor::Tensor h = h0;
     for (int64_t t = 0; t < seq_len; ++t) {
-        struct ggml_tensor* x_t = ggml_cont(
-            ctx,
-            ggml_view_2d(ctx, emb, emb->ne[0], 1, emb->nb[1], static_cast<size_t>(t) * emb->nb[1]));
+        tensor::Tensor x_t = emb.slice(0, t, t + 1).contiguous();
         h = enc_gru(context, x_t, h);
     }
     return h;
 }
 
-std::pair<struct ggml_tensor*, struct ggml_tensor*> G2pEnModel::decode_step(
-    nn::Context& context,
-    struct ggml_tensor* token_id,
-    struct ggml_tensor* hidden
+std::pair<tensor::Tensor, tensor::Tensor> G2pEnModel::decode_step(
+    tensor::Context& context,
+    const tensor::Tensor& token_id,
+    const tensor::Tensor& hidden
 ) {
-    struct ggml_context* ctx = context.native_handle();
-    struct ggml_tensor* x = dec_emb(context, token_id);
-    if (x->type != GGML_TYPE_F32) {
-        x = ggml_cont(ctx, ggml_cast(ctx, x, GGML_TYPE_F32));
+    tensor::Tensor x = dec_emb(context, token_id);
+    if (x.dtype() != GGML_TYPE_F32) {
+        x = x.cast(GGML_TYPE_F32).contiguous();
     }
-    x = ggml_reshape_2d(ctx, x, x->ne[0], 1);
-    struct ggml_tensor* h_new = dec_gru(context, x, hidden);
-    struct ggml_tensor* logits = fc(context, h_new);
+    tensor::Tensor h_new = dec_gru(context, x, hidden);
+    tensor::Tensor logits = fc(context, h_new);
     return {h_new, logits};
 }
 
-G2pEnRunner::G2pEnRunner(G2pEnModel& model, ggml_backend_t backend, nn::Workspace* workspace)
-    : model_(model), backend_(backend), workspace_(workspace), dec_context_(16 * 1024 * 1024, true) {
-    if (backend_) {
-        dec_executor_ = std::make_unique<nn::Executor>(backend_, workspace_);
-    }
-}
+G2pEnRunner::G2pEnRunner(G2pEnModel& model, ggml_backend_t backend, runtime::Workspace* workspace)
+    : model_(model), backend_(backend), workspace_(workspace) {}
 
 G2pEnRunner::~G2pEnRunner() = default;
 
 bool G2pEnRunner::ensure_decoder_graph() {
-    if (!backend_ || !dec_executor_) return false;
-    if (!dec_gf_) {
-        const int hidden_dim = model_.hidden_dim;
-        dec_token_id_ = dec_context_.input<int32_t>("g2p_en.dec_token", {1});
-        dec_h_in_ = dec_context_.input<float>("g2p_en.dec_h_in", {hidden_dim, 1});
-        auto [h_out, logits] = model_.decode_step(dec_context_, dec_token_id_, dec_h_in_);
-        dec_h_out_ = h_out;
-        dec_logits_ = logits;
-        dec_gf_ = dec_context_.build({dec_h_out_, dec_logits_});
-    }
-    try {
-        dec_executor_->prepare(dec_context_, dec_gf_);
-    } catch (const std::exception&) {
-        return false;
+    if (!backend_) return false;
+    if (!dec_graph_.is_valid()) {
+        try {
+            tensor::Context dec_context(backend_);
+            const int hidden_dim = model_.hidden_dim;
+            dec_token_id_ = dec_context.input<int32_t>("g2p_en.dec_token", {1});
+            dec_h_in_ = dec_context.input<float>("g2p_en.dec_h_in", {1, hidden_dim});
+            auto [h_out, logits] = model_.decode_step(dec_context, dec_token_id_, dec_h_in_);
+            dec_h_out_ = h_out;
+            dec_logits_ = logits;
+            runtime::Executor ex(backend_, nullptr);
+            dec_graph_ = ex.build(
+                dec_context,
+                std::vector<tensor::Tensor>{dec_h_out_, dec_logits_},
+                runtime::BuildOptions{.persistent = true});
+        } catch (const std::exception&) {
+            dec_graph_.reset();
+            return false;
+        }
     }
     return true;
 }
@@ -188,20 +185,21 @@ std::vector<std::string> G2pEnRunner::predict(const std::string& word) {
     const int hidden_dim = model_.hidden_dim;
     std::vector<float> h0_buf(static_cast<size_t>(hidden_dim), 0.0f);
 
-    nn::Context enc_context(32 * 1024 * 1024, backend_, true);
-    struct ggml_tensor* ids_tensor = enc_context.input<int32_t>(
-        "g2p_en.enc_ids", {static_cast<int64_t>(input_ids.size())}, nn::data::borrow(input_ids));
-    struct ggml_tensor* h0_tensor = enc_context.input<float>(
-        "g2p_en.enc_h0", {hidden_dim, 1}, nn::data::borrow(h0_buf));
-    struct ggml_tensor* h_enc = model_.encode(enc_context, ids_tensor, h0_tensor);
-    struct ggml_cgraph* enc_gf = enc_context.build(h_enc);
+    tensor::Context enc_context(backend_);
+    tensor::Tensor ids_tensor = enc_context.input<int32_t>(
+        "g2p_en.enc_ids", {static_cast<int64_t>(input_ids.size())});
+    tensor::Tensor h0_tensor = enc_context.input<float>(
+        "g2p_en.enc_h0", {1, hidden_dim});
+    tensor::Tensor h_enc = model_.encode(enc_context, ids_tensor, h0_tensor);
 
     std::vector<float> h_buf(static_cast<size_t>(hidden_dim), 0.0f);
     try {
-        nn::Executor enc_executor(backend_, workspace_);
-        enc_executor.prepare(enc_context, enc_gf);
-        enc_executor.compute(enc_context, enc_gf);
-        ggml_backend_tensor_get(h_enc, h_buf.data(), 0, static_cast<size_t>(hidden_dim) * sizeof(float));
+        runtime::Executor enc_executor(backend_, workspace_);
+        runtime::Graph enc_graph = enc_executor.build(enc_context, h_enc);
+        enc_graph.set_input<int32_t>(ids_tensor, input_ids);
+        enc_graph.set_input<float>(h0_tensor, h0_buf);
+        enc_graph.run();
+        enc_graph.read_output<float>(h_enc, h_buf.data(), static_cast<size_t>(hidden_dim));
     } catch (const std::exception&) {
         return {};
     }
@@ -210,16 +208,16 @@ std::vector<std::string> G2pEnRunner::predict(const std::string& word) {
         return {};
     }
 
-    const auto& vocab = phoneme_vocab();
+    const std::array<const char*, kPhonemeVocabSize>& vocab = phoneme_vocab();
     std::vector<std::string> phones;
     std::vector<float> logits_buf(kPhonemeVocabSize, 0.0f);
     int32_t prev_id = kPhonemeBos;
 
     for (int step = 0; step < model_.max_decode_steps; ++step) {
-        dec_context_.bind(dec_token_id_, nn::data::borrow(&prev_id, 1));
-        dec_context_.bind(dec_h_in_, nn::data::borrow(h_buf));
-        dec_executor_->compute(dec_context_, dec_gf_);
-        ggml_backend_tensor_get(dec_logits_, logits_buf.data(), 0, kPhonemeVocabSize * sizeof(float));
+        dec_graph_.set_input<int32_t>(dec_token_id_, &prev_id, 1);
+        dec_graph_.set_input<float>(dec_h_in_, h_buf);
+        dec_graph_.run();
+        dec_graph_.read_output<float>(dec_logits_, logits_buf.data(), kPhonemeVocabSize);
 
         int pred = 0;
         float best_val = logits_buf[0];
@@ -233,7 +231,7 @@ std::vector<std::string> G2pEnRunner::predict(const std::string& word) {
             break;
         }
         phones.emplace_back((pred >= 0 && pred < kPhonemeVocabSize) ? vocab[pred] : "<unk>");
-        ggml_backend_tensor_get(dec_h_out_, h_buf.data(), 0, static_cast<size_t>(hidden_dim) * sizeof(float));
+        dec_graph_.read_output<float>(dec_h_out_, h_buf.data(), static_cast<size_t>(hidden_dim));
         prev_id = pred;
     }
 

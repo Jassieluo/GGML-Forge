@@ -4,6 +4,7 @@
 #include <string>
 
 namespace nn::functional {
+namespace detail {
 
 static bool can_multiply(const ggml_tensor* weight, const ggml_tensor* input) {
     return weight->ne[0] == input->ne[0] &&
@@ -18,8 +19,7 @@ static bool use_cpu_policy(ggml_backend_t backend) {
 
 ggml_tensor* linear(
     ggml_context* ctx, ggml_tensor* input, ggml_tensor* weight,
-    ggml_tensor* bias, ggml_backend_t backend, const ComputePolicy& policy
-) {
+    ggml_tensor* bias, ggml_backend_t backend, const runtime::ComputePolicy& policy) {
     if (weight->ne[2] > 1 && weight->ne[0] == 1) {
         weight = ggml_cont(ctx, ggml_reshape_2d(ctx, weight, weight->ne[1], weight->ne[2]));
     }
@@ -45,6 +45,26 @@ ggml_tensor* linear(
     ggml_prec_set_acc(output, policy.accumulation_precision);
     if (bias) output = ggml_add(ctx, output, ggml_reshape_2d(ctx, bias, bias->ne[0], 1));
     return output;
+}
+
+} // namespace detail
+
+tensor::Tensor linear(
+    tensor::Context& ctx,
+    const tensor::Tensor& x,
+    const tensor::Tensor& weight,
+    const tensor::Tensor& bias) {
+    if (!x.defined() || !weight.defined() || x.ndim() < 1) {
+        throw std::invalid_argument("nn::F::linear: input and weight must not be empty");
+    }
+    ggml_tensor* x_raw = (x.ndim() == 1) ? x.as_ggml_1d() : x.flatten(0, -2).as_ggml_2d();
+    ggml_tensor* w_raw = weight.as_ggml_2d();
+    ggml_tensor* b_raw = bias.defined() ? bias.as_ggml_1d() : nullptr;
+    ggml_tensor* out = detail::linear(
+        ctx.native_handle(), x_raw, w_raw, b_raw, ctx.backend(), ctx.compute_policy());
+    tensor::Shape out_shape = x.shape();
+    out_shape.back() = out->ne[0];
+    return tensor::Tensor::from_ggml(ctx, out, std::move(out_shape));
 }
 
 } // namespace nn::functional

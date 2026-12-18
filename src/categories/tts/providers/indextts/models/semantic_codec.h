@@ -1,7 +1,8 @@
-#pragma once
+﻿#pragma once
 
 #include "nn/nn.h"
 #include "providers/indextts/models/common.h"
+#include "runtime/workspace.h"
 
 #include <string>
 #include <vector>
@@ -17,18 +18,20 @@ struct SemanticCodecConfig {
     int vocos_num_layers = 12;
 };
 
-class IndexSemanticCodecModel final : public nn::Module<IndexSemanticCodecModel> {
+class IndexSemanticCodecModel final : public nn::Module {
 public:
-    nn::Parameter& vq_cb = parameter("vq_cb", nn::Parameter::required());
-    nn::Conv1d& vq_op = submodule<nn::Conv1d>("vq_op");
+    nn::Parameter vq_cb = nn::Parameter::required();
+    nn::Conv1d vq_op;
 
-    nn::Conv1d& dec_emb = submodule<nn::Conv1d>("dec_emb");
-    nn::LayerNorm& dec_n = submodule<nn::LayerNorm>("dec_n");
-    nn::ModuleList<IndexConvNeXtBlock>& dec_b = submodule<nn::ModuleList<IndexConvNeXtBlock>>("dec_b");
-    nn::LayerNorm& dec_fn = submodule<nn::LayerNorm>("dec_fn");
-    nn::Linear& dec_proj = submodule<nn::Linear>("dec_proj");
+    nn::Conv1d dec_emb;
+    nn::LayerNorm dec_n;
+    std::vector<IndexConvNeXtBlock> dec_b;
+    nn::LayerNorm dec_fn;
+    nn::Linear dec_proj;
 
-    nn::Conv1d& up = submodule<nn::Conv1d>("up");
+    nn::Conv1d up;
+
+    NN_MODULE(vq_cb, vq_op, dec_emb, dec_n, dec_b, dec_fn, dec_proj, up)
 
     explicit IndexSemanticCodecModel(const SemanticCodecConfig& cfg = {});
 
@@ -41,7 +44,7 @@ public:
         const int32_t* codes,
         int n_codes,
         ggml_backend_t backend,
-        nn::Workspace* workspace = nullptr
+        runtime::Workspace* workspace = nullptr
     ) const;
 
     const SemanticCodecConfig& config() const noexcept { return cfg_; }
@@ -49,7 +52,6 @@ public:
 private:
     SemanticCodecConfig cfg_;
     ggml_backend_t backend_ = nullptr;
-    std::shared_ptr<const nn::StateDict> weights_;
     bool loaded_ = false;
 };
 

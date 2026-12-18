@@ -4,6 +4,7 @@ set(FORGE_SERVER_EXAMPLE_VENDOR
 add_library(forge-server-example-client STATIC client_common.cpp)
 target_include_directories(forge-server-example-client PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/include
     ${FORGE_SERVER_EXAMPLE_VENDOR}/cpp-httplib
     ${FORGE_SERVER_EXAMPLE_VENDOR}/nlohmann)
 target_link_libraries(forge-server-example-client PUBLIC forge-server-httplib)

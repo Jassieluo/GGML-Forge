@@ -17,4 +17,5 @@ target_link_libraries(qwen3_tts_models PUBLIC
     ggml
     ggml_nn_ext
     domain_audio
+    domain_text
 )

@@ -1,9 +1,11 @@
 # src/CMakeLists.txt
 
-add_subdirectory(domains)
 add_subdirectory(ops)
+add_subdirectory(tensor)
+add_subdirectory(io)
 add_subdirectory(runtime)
 add_subdirectory(nn)
+add_subdirectory(domains)
 if (INFERENCE_BUILD_TTS)
     add_subdirectory(categories/tts)
 endif()

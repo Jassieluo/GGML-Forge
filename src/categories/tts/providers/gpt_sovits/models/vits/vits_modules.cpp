@@ -3,125 +3,115 @@
 #include "nn/nn.h"
 
 namespace gpt_sovits {
+namespace {
 
-ggml_tensor* VITSModel::compute_speaker_embedding(
-    nn::Context& context,
-    ggml_tensor* mel_spec,
-    ggml_tensor* sv_emb,
-    ggml_backend_t backend
+tensor::Tensor conv1d_tc(nn::Conv1d& conv, tensor::Context& context, const tensor::Tensor& x_tc) {
+    return conv.forward(context, x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
+}
+
+} // namespace
+
+tensor::Tensor VITSModel::compute_speaker_embedding(
+    tensor::Context& context,
+    const tensor::Tensor& mel_spec,
+    const tensor::Tensor& sv_emb
 ) {
-    ggml_context* ctx = context.native_handle();
-    ggml_tensor* ge = reference_encoder.forward(context, mel_spec, backend);
+    tensor::Tensor ge = reference_encoder.forward(context, mel_spec);
 
-    if (speaker && speaker->projection.bias.is_bound()) {
+    if (speaker.has_value() && speaker->projection.bias.is_bound()) {
         ggml_tensor* sv_emb_b = speaker->projection.bias.tensor();
         const int64_t dim = sv_emb_b->ne[0];
 
-        ggml_tensor* sv_proj = nullptr;
-        if (sv_emb && speaker->projection.weight.is_bound()) {
-            sv_proj = speaker->projection.forward(context, sv_emb);
-            sv_proj = ggml_reshape_2d(ctx, sv_proj, 1, dim);
+        tensor::Tensor sv_proj;
+        if (sv_emb.defined() && speaker->projection.weight.is_bound()) {
+            sv_proj = speaker->projection.forward(context, sv_emb).reshape({dim, 1});
         } else {
-            sv_proj = ggml_reshape_2d(ctx, sv_emb_b, 1, dim);
+            sv_proj = tensor::Tensor::from_ggml(context, sv_emb_b, {dim, 1});
         }
 
-        ge = ggml_add(ctx, ge, sv_proj);
-        ge = speaker->activation.forward(context, ge);
+        ge = speaker->activation.forward(context, ge + sv_proj);
     }
     return ge;
 }
 
-ggml_tensor* WN::forward(
-    nn::Context& context,
-    ggml_tensor* x,
-    ggml_tensor* x_mask,
-    ggml_tensor* g,
-    ggml_backend_t backend
+tensor::Tensor WN::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x_in_arg,
+    const tensor::Tensor& x_mask,
+    const tensor::Tensor& g
 ) {
-    ggml_context* ctx = context.native_handle();
-    ggml_backend_t selected_backend = backend ? backend : this->backend;
-    ggml_tensor* output = context.empty<float>(
-        "vits.wn.output", {hidden_channels, x->ne[1]});
-    output = ggml_fill(ctx, output, 0.0f);
+    tensor::Tensor x = x_in_arg;
+    tensor::Tensor output = context.zeros<float>("vits.wn.output", {x.size(0), hidden_channels});
 
     for (int i = 0; i < n_layers; ++i) {
-        ggml_tensor* x_in = in_layers[i].forward(context, x);
-        if (g) {
-            const int cond_offset = i * 2 * hidden_channels;
-            ggml_tensor* g_l = ggml_view_2d(
-                ctx, g, 2 * hidden_channels, g->ne[1], g->nb[1],
-                cond_offset * sizeof(float));
-            x_in = ggml_add(ctx, x_in, ggml_cont(ctx, g_l));
+        tensor::Tensor x_in = conv1d_tc(in_layers[static_cast<size_t>(i)], context, x);
+        if (g.defined()) {
+            const int64_t cond_offset = static_cast<int64_t>(i) * 2 * hidden_channels;
+            tensor::Tensor g_l = g.slice(1, cond_offset, cond_offset + 2 * hidden_channels).contiguous();
+            x_in = x_in + g_l;
         }
 
-        ggml_tensor* acts = nn::F::gated_tanh_sigmoid(
-            ctx, x_in, hidden_channels, selected_backend);
-        ggml_tensor* res_skip = res_skip_layers[i].forward(
-            context, acts);
+        tensor::Tensor acts = nn::F::gated_tanh_sigmoid(context, x_in, hidden_channels);
+        tensor::Tensor res_skip = conv1d_tc(res_skip_layers[static_cast<size_t>(i)], context, acts);
 
         if (i < n_layers - 1) {
-            const size_t stride = res_skip->ne[0] * sizeof(float);
-            ggml_tensor* residual = ggml_cont(ctx, ggml_view_2d(
-                ctx, res_skip, hidden_channels, res_skip->ne[1], stride, 0));
-            x = ggml_add(ctx, x, residual);
-            if (x_mask) x = ggml_mul(ctx, x, ggml_repeat(ctx, x_mask, x));
-            ggml_tensor* skip = ggml_cont(ctx, ggml_view_2d(
-                ctx, res_skip, hidden_channels, res_skip->ne[1], stride,
-                hidden_channels * sizeof(float)));
-            output = ggml_add(ctx, output, skip);
+            tensor::Tensor residual = res_skip.slice(1, 0, hidden_channels).contiguous();
+            x = x + residual;
+            if (x_mask.defined()) {
+                x = x * x_mask;
+            }
+            tensor::Tensor skip = res_skip.slice(1, hidden_channels, 2 * hidden_channels).contiguous();
+            output = output + skip;
         } else {
-            output = ggml_add(ctx, output, res_skip);
+            output = output + res_skip;
         }
     }
-    if (x_mask) output = ggml_mul(ctx, output, ggml_repeat(ctx, x_mask, output));
+    if (x_mask.defined()) {
+        output = output * x_mask;
+    }
     return output;
 }
 
-ggml_tensor* ResidualCouplingLayer::forward(
-    nn::Context& context,
-    ggml_tensor* x,
-    ggml_tensor* x_mask,
-    ggml_tensor* g,
-    ggml_backend_t backend
+tensor::Tensor ResidualCouplingLayer::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x,
+    const tensor::Tensor& x_mask,
+    const tensor::Tensor& g
 ) {
-    ggml_context* ctx = context.native_handle();
-    ggml_backend_t selected_backend = backend ? backend : this->backend;
-    const int half_channels = static_cast<int>(x->ne[0] / 2);
-    const size_t stride = x->ne[0] * sizeof(float);
-    ggml_tensor* x0 = ggml_cont(
-        ctx, ggml_view_2d(ctx, x, half_channels, x->ne[1], stride, 0));
-    ggml_tensor* x1 = ggml_view_2d(
-        ctx, x, half_channels, x->ne[1], stride, half_channels * sizeof(float));
+    const int64_t half_channels = x.size(1) / 2;
+    tensor::Tensor x0 = x.slice(1, 0, half_channels).contiguous();
+    tensor::Tensor x1 = x.slice(1, half_channels, 2 * half_channels).contiguous();
 
-    ggml_tensor* h = pre.forward(context, x0);
-    if (x_mask) h = ggml_mul(ctx, h, ggml_repeat(ctx, x_mask, h));
-
-    ggml_tensor* projected_condition = nullptr;
-    if (wn.cond_layer.weight.is_bound() && g) {
-        projected_condition = wn.cond_layer.forward(context, g);
+    tensor::Tensor h = conv1d_tc(pre, context, x0);
+    if (x_mask.defined()) {
+        h = h * x_mask;
     }
-    h = wn.forward(context, h, x_mask, projected_condition, selected_backend);
 
-    ggml_tensor* mean = post.forward(context, h);
-    if (x_mask) mean = ggml_mul(ctx, mean, ggml_repeat(ctx, x_mask, mean));
-    ggml_tensor* new_x1 = ggml_sub(ctx, ggml_cont(ctx, x1), mean);
-    return ggml_cont(ctx, ggml_concat(ctx, x0, new_x1, 0));
+    tensor::Tensor projected_condition;
+    if (wn.cond_layer.weight.is_bound() && g.defined()) {
+        projected_condition = conv1d_tc(wn.cond_layer, context, g);
+    }
+    h = wn.forward(context, h, x_mask, projected_condition);
+
+    tensor::Tensor mean = conv1d_tc(post, context, h);
+    if (x_mask.defined()) {
+        mean = mean * x_mask;
+    }
+    tensor::Tensor new_x1 = x1 - mean;
+    return tensor::Tensor::cat({x0, new_x1}, 1).contiguous();
 }
 
-ggml_tensor* WNEncoder::forward(
-    nn::Context& context,
-    ggml_tensor* x,
-    ggml_tensor* g,
-    ggml_backend_t backend
+tensor::Tensor WNEncoder::forward(
+    tensor::Context& context,
+    const tensor::Tensor& x,
+    const tensor::Tensor& g
 ) {
-    ggml_backend_t selected_backend = backend ? backend : this->backend;
-    ggml_tensor* h = pre.forward(context, x);
-    ggml_tensor* projected_condition = g
-        ? wn.cond_layer.forward(context, g)
-        : nullptr;
-    ggml_tensor* encoded = wn.forward(
-        context, h, nullptr, projected_condition, selected_backend);
-    return proj.forward(context, encoded);
+    tensor::Tensor h = conv1d_tc(pre, context, x);
+    tensor::Tensor projected_condition = g.defined()
+        ? conv1d_tc(wn.cond_layer, context, g)
+        : tensor::Tensor{};
+    tensor::Tensor encoded = wn.forward(context, h, tensor::Tensor{}, projected_condition);
+    return conv1d_tc(proj, context, encoded);
 }
 
 } // namespace gpt_sovits

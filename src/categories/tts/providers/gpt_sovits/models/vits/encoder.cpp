@@ -4,13 +4,21 @@
 #include <string>
 
 namespace gpt_sovits::vits {
+namespace {
+
+tensor::Tensor conv1d_tc(nn::Conv1d& conv, tensor::Context& context, const tensor::Tensor& x_tc) {
+    return conv.forward(context, x_tc.transpose(0, 1).contiguous()).transpose(0, 1).contiguous();
+}
+
+} // namespace
 
 LayerNorm::LayerNorm() = default;
 
-ggml_tensor* LayerNorm::forward(
-    nn::Context& context, ggml_tensor* x, ggml_backend_t backend) {
-    return nn::F::layer_norm(
-        context.native_handle(), x, gamma.tensor(), beta.tensor(), 1e-5f, backend);
+tensor::Tensor LayerNorm::forward(tensor::Context& context, const tensor::Tensor& x) {
+    ggml_tensor* out = nn::F::detail::layer_norm(
+        context.native_handle(), x.as_ggml_2d(), gamma.tensor(), beta.tensor(),
+        1e-5f, resolve_backend(context));
+    return tensor::Tensor::from_ggml(context, out, x.shape());
 }
 
 EncoderLayer::EncoderLayer(int heads, int head_dim)
@@ -19,90 +27,100 @@ EncoderLayer::EncoderLayer(int heads, int head_dim)
     ffn2.padding = 1;
 }
 
-ggml_tensor* EncoderLayer::forward(
-    nn::Context& context, ggml_tensor* x, ggml_backend_t backend) {
+tensor::Tensor EncoderLayer::forward(tensor::Context& context, const tensor::Tensor& x) {
     ggml_context* ctx = context.native_handle();
-    const int64_t time = x->ne[1];
+    ggml_backend_t b = resolve_backend(context);
+    const int64_t time = x.size(0);
 
-    ggml_tensor* q = q_proj.forward(context, x);
-    ggml_tensor* k = k_proj.forward(context, x);
-    ggml_tensor* v = v_proj.forward(context, x);
-    q = ggml_cont(ctx, ggml_reshape_4d(ctx, q, head_dim_, heads_, time, 1));
-    q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
-    k = ggml_cont(ctx, ggml_reshape_4d(ctx, k, head_dim_, heads_, time, 1));
-    k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
-    v = ggml_cont(ctx, ggml_reshape_4d(ctx, v, head_dim_, heads_, time, 1));
-    v = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
+    auto project_heads = [&](nn::Conv1d& proj) -> ggml_tensor* {
+        tensor::Tensor h = conv1d_tc(proj, context, x)
+            .reshape({time, heads_, head_dim_})
+            .transpose(0, 1)
+            .contiguous()
+            .unsqueeze(0);
+        if (h.dtype() != GGML_TYPE_F32) {
+            h = h.cast(GGML_TYPE_F32).contiguous();
+        }
+        return h.as_ggml_4d();
+    };
+    ggml_tensor* q = project_heads(q_proj);
+    ggml_tensor* k = project_heads(k_proj);
+    ggml_tensor* v = project_heads(v_proj);
 
-    if (q->type != GGML_TYPE_F32) q = ggml_cast(ctx, q, GGML_TYPE_F32);
-    if (k->type != GGML_TYPE_F32) k = ggml_cast(ctx, k, GGML_TYPE_F32);
-    if (v->type != GGML_TYPE_F32) v = ggml_cast(ctx, v, GGML_TYPE_F32);
     ggml_tensor* rel_k = relative_key.tensor();
     ggml_tensor* rel_v = relative_value.tensor();
     if (rel_k->type != GGML_TYPE_F32) rel_k = ggml_cast(ctx, rel_k, GGML_TYPE_F32);
     if (rel_v->type != GGML_TYPE_F32) rel_v = ggml_cast(ctx, rel_v, GGML_TYPE_F32);
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
-    ggml_tensor* bias = nn::F::relative_position_keys(ctx, q, rel_k, scale, 4, backend);
-    ggml_tensor* weights = context.empty<float>("vits.attn.weights", {time, time, heads_, 1});
-    ggml_tensor* out = nn::F::attention(ctx, q, k, v, bias, weights, scale, 4, backend);
+    ggml_tensor* bias = nn::F::detail::relative_position_keys(ctx, q, rel_k, scale, 4, b);
+    tensor::Tensor weights = context.empty<float>("vits.attn.weights", {1, heads_, time, time});
+    ggml_tensor* out = nn::F::detail::attention(ctx, q, k, v, bias, weights.raw(), scale, 4, b);
     out = ggml_cont(ctx, ggml_permute(ctx, out, 0, 2, 1, 3));
     ggml_tensor* attention_output = out;
     out = ggml_reshape_2d(ctx, attention_output, head_dim_ * heads_, time);
     out = ggml_add(
         ctx, out,
-        nn::F::relative_position_values(ctx, weights, rel_v, attention_output, 4, backend));
+        nn::F::detail::relative_position_values(ctx, weights.raw(), rel_v, attention_output, 4, b));
+    tensor::Tensor attn_tensor = tensor::Tensor::from_ggml(context, out, {time, head_dim_ * heads_});
 
-    x = norm1.forward(context, ggml_add(ctx, x, out_proj.forward(context, out)), backend);
-    ggml_tensor* ffn = ffn1.forward(context, x);
-    ffn = ffn2.forward(context, ggml_relu(ctx, ffn));
-    return norm2.forward(context, ggml_add(ctx, x, ffn), backend);
+    tensor::Tensor h = norm1.forward(context, x + conv1d_tc(out_proj, context, attn_tensor));
+    tensor::Tensor ffn = conv1d_tc(ffn2, context, conv1d_tc(ffn1, context, h).relu());
+    return norm2.forward(context, h + ffn);
 }
 
 Encoder::Encoder(int layers, int heads, int head_dim) {
+    layers_.reserve(static_cast<size_t>(layers));
     for (int i = 0; i < layers; ++i) {
         layers_.emplace_back(heads, head_dim);
     }
 }
 
-ggml_tensor* Encoder::forward(
-    nn::Context& context, ggml_tensor* x, ggml_backend_t backend) {
-    for (auto& layer : layers_) x = layer.forward(context, x, backend);
-    return x;
+tensor::Tensor Encoder::forward(tensor::Context& context, const tensor::Tensor& x) {
+    tensor::Tensor h = x;
+    for (EncoderLayer& layer : layers_) {
+        h = layer.forward(context, h);
+    }
+    return h;
 }
 
 MRTE::MRTE() = default;
 
-ggml_tensor* MRTE::forward(
-    nn::Context& context, ggml_tensor* semantic, ggml_tensor* text,
-    ggml_tensor* speaker, ggml_backend_t backend) {
-    ggml_context* ctx = context.native_handle();
+tensor::Tensor MRTE::forward(
+    tensor::Context& context,
+    const tensor::Tensor& semantic,
+    const tensor::Tensor& text,
+    const tensor::Tensor& speaker
+) {
     constexpr int heads = 4;
     constexpr int head_dim = 128;
-    const int64_t semantic_time = semantic->ne[1];
-    const int64_t text_time = text->ne[1];
-    ggml_tensor* semantic_hidden = semantic_proj.forward(context, semantic);
-    ggml_tensor* text_hidden = text_proj.forward(context, text);
+    const int64_t semantic_time = semantic.size(0);
+    const int64_t text_time = text.size(0);
+    tensor::Tensor semantic_hidden = conv1d_tc(semantic_proj, context, semantic);
+    tensor::Tensor text_hidden = conv1d_tc(text_proj, context, text);
 
-    auto split_heads = [&](ggml_tensor* value, int64_t time) {
-        value = ggml_cont(ctx, ggml_reshape_3d(ctx, value, head_dim, heads, time));
-        return ggml_cont(ctx, ggml_permute(ctx, value, 0, 2, 1, 3));
+    auto split_heads = [&](const tensor::Tensor& value, int64_t time) -> tensor::Tensor {
+        tensor::Tensor h = value.reshape({time, heads, head_dim}).transpose(0, 1).contiguous();
+        if (h.dtype() != GGML_TYPE_F32) {
+            h = h.cast(GGML_TYPE_F32).contiguous();
+        }
+        return h;
     };
-    ggml_tensor* q = split_heads(q_proj.forward(context, semantic_hidden), semantic_time);
-    ggml_tensor* k = split_heads(k_proj.forward(context, text_hidden), text_time);
-    ggml_tensor* v = split_heads(v_proj.forward(context, text_hidden), text_time);
-    if (q->type != GGML_TYPE_F32) q = ggml_cast(ctx, q, GGML_TYPE_F32);
-    if (k->type != GGML_TYPE_F32) k = ggml_cast(ctx, k, GGML_TYPE_F32);
-    if (v->type != GGML_TYPE_F32) v = ggml_cast(ctx, v, GGML_TYPE_F32);
+    tensor::Tensor q = split_heads(conv1d_tc(q_proj, context, semantic_hidden), semantic_time);
+    tensor::Tensor k = split_heads(conv1d_tc(k_proj, context, text_hidden), text_time);
+    tensor::Tensor v = split_heads(conv1d_tc(v_proj, context, text_hidden), text_time);
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    ggml_tensor* out = nn::F::attention(ctx, q, k, v, nullptr, nullptr, scale, -1, backend);
-    out = ggml_cont(ctx, ggml_permute(ctx, out, 0, 2, 1, 3));
-    out = ggml_reshape_2d(ctx, out, head_dim * heads, semantic_time);
-    out = out_proj.forward(context, out);
-    out = ggml_add(ctx, semantic_hidden, out);
-    out = ggml_add(ctx, out, ggml_reshape_2d(ctx, speaker, speaker->ne[0], 1));
-    return result_proj.forward(context, out);
+    ggml_tensor* out_raw = nn::F::detail::attention(
+        context.native_handle(),
+        q.as_ggml_3d(), k.as_ggml_3d(), v.as_ggml_3d(),
+        nullptr, nullptr, scale, -1, resolve_backend(context));
+    tensor::Tensor out = tensor::Tensor::from_ggml(context, out_raw, {heads, semantic_time, head_dim})
+        .transpose(0, 1)
+        .contiguous()
+        .reshape({semantic_time, heads * head_dim});
+    out = semantic_hidden + conv1d_tc(out_proj, context, out) + speaker.reshape({1, speaker.numel()});
+    return conv1d_tc(result_proj, context, out);
 }
 
 } // namespace gpt_sovits::vits

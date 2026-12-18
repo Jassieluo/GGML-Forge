@@ -1,59 +1,85 @@
-#pragma once
+﻿#pragma once
 
 #include "nn/nn.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
+
+#include <vector>
 
 namespace visual_perception::depth::stereonet {
 
-class ResidualBlock final : public nn::Module<ResidualBlock> {
+class ResidualBlock final : public nn::Module {
 public:
     explicit ResidualBlock(int dilation = 1);
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(first, second)
+
 private:
-    nn::Conv2d& first_;
-    nn::Conv2d& second_;
+    nn::Conv2d first;
+    nn::Conv2d second;
 };
 
-class FeatureExtractor final : public nn::Module<FeatureExtractor> {
+class FeatureExtractor final : public nn::Module {
 public:
     FeatureExtractor();
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input, ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& input);
+
+    NN_MODULE(downsample, residual, output)
+
 private:
-    nn::ModuleList<nn::Conv2d>& downsample_;
-    nn::ModuleList<ResidualBlock>& residual_;
-    nn::Conv2d& output_;
+    std::vector<nn::Conv2d> downsample;
+    std::vector<ResidualBlock> residual;
+    nn::Conv2d output;
 };
 
-class CostVolume final : public nn::Module<CostVolume> {
+class CostVolume final : public nn::Module {
 public:
     CostVolume();
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* reference,
-                         ggml_tensor* target, ggml_backend_t backend);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& reference,
+        const tensor::Tensor& target);
+
+    NN_MODULE(layers, output)
+
 private:
-    nn::ModuleList<nn::Conv3d>& layers_;
-    nn::Conv3d& output_;
+    std::vector<nn::Conv3d> layers;
+    nn::Conv3d output;
 };
 
-class Refiner final : public nn::Module<Refiner> {
+class Refiner final : public nn::Module {
 public:
     Refiner();
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* reference,
-                         ggml_tensor* disparity, int width, int height,
-                         ggml_backend_t backend);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& reference,
+        const tensor::Tensor& disparity,
+        int width,
+        int height);
+
+    NN_MODULE(input, residual, output)
+
 private:
-    nn::Conv2d& input_;
-    nn::ModuleList<ResidualBlock>& residual_;
-    nn::Conv2d& output_;
+    nn::Conv2d input;
+    std::vector<ResidualBlock> residual;
+    nn::Conv2d output;
 };
 
-class Model final : public nn::Module<Model> {
+class Model final : public nn::Module {
 public:
     Model();
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* left,
-                         ggml_tensor* right, ggml_backend_t backend);
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& left,
+        const tensor::Tensor& right);
+
+    NN_MODULE(features, cost, refiners)
+
 private:
-    FeatureExtractor& features_;
-    CostVolume& cost_;
-    nn::ModuleList<Refiner>& refiners_;
+    FeatureExtractor features;
+    CostVolume cost;
+    std::vector<Refiner> refiners;
 };
 
 } // namespace visual_perception::depth::stereonet

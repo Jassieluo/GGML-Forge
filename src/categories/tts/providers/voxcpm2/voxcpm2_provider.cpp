@@ -1,8 +1,10 @@
 #include "shared/provider_utils.h"
+#include "io/fs.h"
 #include "providers/voxcpm2/provider.h"
 
 #include "domains/audio/transforms/resample.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 #include "providers/voxcpm2/frontend/spm_bpe_tokenizer.h"
 #include "providers/voxcpm2/models/audio_vae_v2.h"
 #include "providers/voxcpm2/models/voxcpm2_lm.h"
@@ -50,7 +52,7 @@ struct VoxCPM2SharedState {
     ggml_backend_t lm_backend = nullptr;
     ggml_backend_t vae_backend = nullptr;
     ggml_backend_t vae_enc_backend = nullptr;
-    nn::WorkspacePool workspaces;
+    runtime::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
 
@@ -289,7 +291,7 @@ private:
 
         if (!cache_dir.empty() && !ref_prepared_) {
             const uint64_t h = tts::shared::fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
-            const auto path = std::filesystem::u8path(cache_dir) / ("voxcpm2_ref_" + std::to_string(h) + ".bin");
+            const std::filesystem::path path = io::utf8_to_path(cache_dir) / ("voxcpm2_ref_" + std::to_string(h) + ".bin");
             if (std::filesystem::is_regular_file(path)) {
                 std::ifstream in(path, std::ios::binary);
                 int32_t rp = 0, lp = 0;
@@ -327,7 +329,7 @@ private:
 
         if (!cache_dir.empty()) {
             const uint64_t h = tts::shared::fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
-            const auto path = std::filesystem::u8path(cache_dir) / ("voxcpm2_ref_" + std::to_string(h) + ".bin");
+            const std::filesystem::path path = io::utf8_to_path(cache_dir) / ("voxcpm2_ref_" + std::to_string(h) + ".bin");
             std::filesystem::create_directories(path.parent_path());
             std::ofstream out(path, std::ios::binary);
             if (out) {
@@ -527,9 +529,9 @@ std::shared_ptr<ITTSModel> load_model(
 ) {
     auto shared = std::make_shared<VoxCPM2SharedState>();
 
-    const std::string tok_path = config.resolve_path(config.models.at("tokenizer")).u8string();
-    const std::string lm_path = config.resolve_path(config.models.at("lm")).u8string();
-    const std::string vae_path = config.resolve_path(config.models.at("audio_vae")).u8string();
+    const std::string tok_path = io::path_to_utf8(config.resolve_path(config.models.at("tokenizer")));
+    const std::string lm_path = io::path_to_utf8(config.resolve_path(config.models.at("lm")));
+    const std::string vae_path = io::path_to_utf8(config.resolve_path(config.models.at("audio_vae")));
 
     std::string tok_error;
     if (!shared->tokenizer.load_from_path(tok_path, tok_error)) {

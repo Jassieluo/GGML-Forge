@@ -1,7 +1,8 @@
-#pragma once
+﻿#pragma once
 
 #include "nn/nn.h"
 #include "providers/indextts/models/common.h"
+#include "runtime/workspace.h"
 
 #include <memory>
 #include <string>
@@ -22,30 +23,32 @@ struct W2VBertConfig {
     float norm_eps = 1e-5f;
 };
 
-struct W2VBertFFN : public nn::Module<W2VBertFFN> {
-    nn::Linear& inter = submodule<nn::Linear>("inter");
-    nn::Linear& out = submodule<nn::Linear>("out");
+struct W2VBertFFN : public nn::Module {
+    nn::Linear inter;
+    nn::Linear out;
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x) {
-        ggml_context* ctx = context.native_handle();
-        ggml_tensor* h = inter.forward(context, x);
-        h = ggml_silu(ctx, h);
-        return out.forward(context, h);
+    NN_MODULE(inter, out)
+
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x) {
+        return out.forward(context, inter.forward(context, x).silu());
     }
 };
 
-struct W2VBertConvModule : public nn::Module<W2VBertConvModule> {
-    nn::LayerNorm& ln;
-    nn::Conv1d& pw1 = submodule<nn::Conv1d>("pw1");
-    nn::CausalConv1d& dw;
-    nn::LayerNorm& dw_ln;
-    nn::Conv1d& pw2 = submodule<nn::Conv1d>("pw2");
+struct W2VBertConvModule : public nn::Module {
+    nn::LayerNorm ln;
+    nn::Conv1d pw1;
+    nn::CausalConv1d dw;
+    nn::LayerNorm dw_ln;
+    nn::Conv1d pw2;
     int hidden_size = 1024;
 
+    NN_MODULE(ln, pw1, dw, dw_ln, pw2)
+
+    W2VBertConvModule() = default;
     explicit W2VBertConvModule(int dim, int k_size, float eps)
-        : ln(submodule<nn::LayerNorm>("ln", eps)),
-          dw(submodule<nn::CausalConv1d>("dw", k_size, 1, 1, dim, ggml_ops_ext::ops_pad_mode::constant, false)),
-          dw_ln(submodule<nn::LayerNorm>("dw_ln", eps)),
+        : ln(eps),
+          dw(k_size, 1, 1, dim, ggml_ops_ext::ops_pad_mode::constant, false),
+          dw_ln(eps),
           hidden_size(dim) {
         pw1.stride = 1;
         pw1.padding = 0;
@@ -53,60 +56,73 @@ struct W2VBertConvModule : public nn::Module<W2VBertConvModule> {
         pw2.padding = 0;
     }
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_backend_t backend);
+    tensor::Tensor forward(tensor::Context& context, const tensor::Tensor& x);
 };
 
-struct W2VBertAttention : public nn::Module<W2VBertAttention> {
-    nn::Linear& q = submodule<nn::Linear>("q");
-    nn::Linear& k = submodule<nn::Linear>("k");
-    nn::Linear& v = submodule<nn::Linear>("v");
-    nn::Linear& out = submodule<nn::Linear>("out");
-    nn::Parameter& dist_emb = parameter("dist_emb", nn::Parameter::required());
+struct W2VBertAttention : public nn::Module {
+    nn::Linear q;
+    nn::Linear k;
+    nn::Linear v;
+    nn::Linear out;
+    nn::Parameter dist_emb = nn::Parameter::required();
     W2VBertConfig cfg;
 
+    NN_MODULE(q, k, v, out, dist_emb)
+
+    W2VBertAttention() = default;
     explicit W2VBertAttention(const W2VBertConfig& c) : cfg(c) {}
 
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* x,
-        ggml_tensor* rel_flat_idx,
-        ggml_backend_t backend
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& rel_flat_idx
     );
 };
 
-struct W2VBertLayer : public nn::Module<W2VBertLayer> {
-    nn::LayerNorm& ffn1_ln;
-    W2VBertFFN& ffn1 = submodule<W2VBertFFN>("ffn1");
-    nn::LayerNorm& attn_ln;
-    W2VBertAttention& attn;
-    W2VBertConvModule& conv;
-    nn::LayerNorm& ffn2_ln;
-    W2VBertFFN& ffn2 = submodule<W2VBertFFN>("ffn2");
-    nn::LayerNorm& final_ln;
+struct W2VBertLayer : public nn::Module {
+    nn::LayerNorm ffn1_ln;
+    W2VBertFFN ffn1;
+    nn::LayerNorm attn_ln;
+    W2VBertAttention attn;
+    W2VBertConvModule conv;
+    nn::LayerNorm ffn2_ln;
+    W2VBertFFN ffn2;
+    nn::LayerNorm final_ln;
 
+    NN_MODULE(ffn1_ln, ffn1, attn_ln, attn, conv, ffn2_ln, ffn2, final_ln)
+
+    W2VBertLayer() = default;
     explicit W2VBertLayer(const W2VBertConfig& c)
-        : ffn1_ln(submodule<nn::LayerNorm>("ffn1_ln", c.norm_eps)),
-          attn_ln(submodule<nn::LayerNorm>("attn_ln", c.norm_eps)),
-          attn(submodule<W2VBertAttention>("attn", c)),
-          conv(submodule<W2VBertConvModule>("conv", c.hidden_size, c.conv_kernel_size, c.norm_eps)),
-          ffn2_ln(submodule<nn::LayerNorm>("ffn2_ln", c.norm_eps)),
-          final_ln(submodule<nn::LayerNorm>("final_ln", c.norm_eps)) {}
+        : ffn1_ln(c.norm_eps),
+          attn_ln(c.norm_eps),
+          attn(c),
+          conv(c.hidden_size, c.conv_kernel_size, c.norm_eps),
+          ffn2_ln(c.norm_eps),
+          final_ln(c.norm_eps) {}
 
-    ggml_tensor* forward(
-        nn::Context& context,
-        ggml_tensor* x,
-        ggml_tensor* rel_flat_idx,
-        ggml_backend_t backend
+    tensor::Tensor forward(
+        tensor::Context& context,
+        const tensor::Tensor& x,
+        const tensor::Tensor& rel_flat_idx
     );
 };
 
-class IndexW2VBertModel final : public nn::Module<IndexW2VBertModel> {
+class IndexW2VBertModel final : public nn::Module {
 public:
-    nn::LayerNorm& fp_ln;
-    nn::Linear& fp_proj = submodule<nn::Linear>("fp_proj");
-    nn::ModuleList<W2VBertLayer>& layers = submodule<nn::ModuleList<W2VBertLayer>>("L");
-    nn::Parameter& sem_mean = parameter("sem_mean", nn::Parameter::required());
-    nn::Parameter& sem_std = parameter("sem_std", nn::Parameter::required());
+    nn::LayerNorm fp_ln;
+    nn::Linear fp_proj;
+    std::vector<W2VBertLayer> layers;
+    nn::Parameter sem_mean = nn::Parameter::required();
+    nn::Parameter sem_std = nn::Parameter::required();
+
+    template <typename Self, typename Fn>
+    void _nn_visit_fields(this Self& self, Fn&& fn) {
+        fn("fp_ln", self.fp_ln);
+        fn("fp_proj", self.fp_proj);
+        fn("L", self.layers);
+        fn("sem_mean", self.sem_mean);
+        fn("sem_std", self.sem_std);
+    }
 
     explicit IndexW2VBertModel(const W2VBertConfig& cfg = {});
 
@@ -119,7 +135,7 @@ public:
         const float* features_160,
         int n_frames,
         ggml_backend_t backend,
-        nn::Workspace* workspace = nullptr
+        runtime::Workspace* workspace = nullptr
     ) const;
 
     const W2VBertConfig& config() const noexcept { return cfg_; }
@@ -127,7 +143,6 @@ public:
 private:
     W2VBertConfig cfg_;
     ggml_backend_t backend_ = nullptr;
-    std::shared_ptr<const nn::StateDict> weights_;
     bool loaded_ = false;
 };
 

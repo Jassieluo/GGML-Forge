@@ -63,15 +63,15 @@ private:
     void attachLlmProjectors() {
         for (auto& entry : entries_) {
             if (entry.kind != ModelKind::Llm) continue;
-            const auto directory = std::filesystem::u8path(entry.path).parent_path();
+            const std::filesystem::path directory = io::utf8_to_path(entry.path).parent_path();
             std::error_code ec;
             for (std::filesystem::directory_iterator it(directory, ec), end;
                  it != end && !ec; it.increment(ec)) {
                 if (!it->is_regular_file(ec)) continue;
-                const std::string name = lower(it->path().filename().u8string());
-                const std::string ext = lower(it->path().extension().u8string());
+                const std::string name = lower(io::path_to_utf8(it->path().filename()));
+                const std::string ext = lower(io::path_to_utf8(it->path().extension()));
                 if (ext == ".gguf" && name.find("mmproj") != std::string::npos) {
-                    entry.mmproj_path = it->path().u8string();
+                    entry.mmproj_path = io::path_to_utf8(it->path());
                     entry.detail += " · Vision";
                     break;
                 }
@@ -98,8 +98,8 @@ private:
         ModelEntry entry;
         entry.kind = kind;
         entry.vision_task = task;
-        entry.name = file.path().stem().u8string();
-        entry.path = file.path().u8string();
+        entry.name = io::path_to_utf8(file.path().stem());
+        entry.path = io::path_to_utf8(file.path());
         std::error_code ec;
         entry.bytes = file.file_size(ec);
         entry.detail = sizeLabel(entry.bytes);
@@ -112,9 +112,9 @@ private:
         for (std::filesystem::recursive_directory_iterator it(root, ec), end;
              it != end && !ec; it.increment(ec)) {
             if (!it->is_regular_file(ec)) continue;
-            const std::string path = lower(it->path().generic_u8string());
-            const std::string name = lower(it->path().filename().u8string());
-            const std::string ext = lower(it->path().extension().u8string());
+            const std::string path = lower(io::generic_path_to_utf8(it->path()));
+            const std::string name = lower(io::path_to_utf8(it->path().filename()));
+            const std::string ext = lower(io::path_to_utf8(it->path().extension()));
             if (path.find("/.cache/") != std::string::npos || name.find("f16") != std::string::npos) continue;
 
             if (path.find("/llm/") != std::string::npos && ext == ".gguf" &&
@@ -192,10 +192,10 @@ inline const std::vector<VoiceEntry>& voiceCatalog() {
         std::vector<VoiceEntry> result;
         std::error_code ec;
         for (const auto& preset : presets) {
-            const auto path = base / std::filesystem::u8path(std::string(preset.name) + ".wav");
+            const std::filesystem::path path = base / io::utf8_to_path(std::string(preset.name) + ".wav");
             if (std::filesystem::exists(path, ec)) {
                 result.push_back({std::string("豆包 · ") + preset.name,
-                                  path.u8string(), preset.text, "zh"});
+                                  io::path_to_utf8(path), preset.text, "zh"});
             }
         }
         return result;

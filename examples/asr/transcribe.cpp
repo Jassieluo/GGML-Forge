@@ -2,6 +2,7 @@
 #include "domains/audio/io/audio_io.h"
 
 #include <iostream>
+#include "io/fs.h"
 
 namespace {
 
@@ -29,7 +30,7 @@ int main(int argc, char** argv) {
     uint32_t sample_rate = 0;
     std::string error;
     if (!domains::audio::load_wav_mono(
-            std::filesystem::u8path(argv[2]), audio, sample_rate, error)) {
+            io::utf8_to_path(argv[2]), audio, sample_rate, error)) {
         std::cerr << "Failed to read WAV: " << error << '\n';
         return 1;
     }

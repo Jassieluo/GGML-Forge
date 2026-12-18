@@ -1,13 +1,13 @@
 #include "providers/gpt_sovits/models/g2pw/g2pw.h"
 
-#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "ops/ops.h"
 #include "providers/gpt_sovits/frontend/utf8_utils.hpp"
+#include "runtime/executor.h"
 
 #include <cmath>
 #include <cstring>
@@ -44,21 +44,21 @@ bool read_u32_array_meta(const struct gguf_context* ctx, const char* key, std::v
         return true;
     }
     if (arr_type == GGUF_TYPE_INT32) {
-        const auto* src = static_cast<const int32_t*>(data);
+        const int32_t* src = static_cast<const int32_t*>(data);
         for (size_t i = 0; i < n; ++i) {
             out[i] = static_cast<uint32_t>(src[i]);
         }
         return true;
     }
     if (arr_type == GGUF_TYPE_INT64) {
-        const auto* src = static_cast<const int64_t*>(data);
+        const int64_t* src = static_cast<const int64_t*>(data);
         for (size_t i = 0; i < n; ++i) {
             out[i] = static_cast<uint32_t>(src[i]);
         }
         return true;
     }
     if (arr_type == GGUF_TYPE_UINT64) {
-        const auto* src = static_cast<const uint64_t*>(data);
+        const uint64_t* src = static_cast<const uint64_t*>(data);
         for (size_t i = 0; i < n; ++i) {
             out[i] = static_cast<uint32_t>(src[i]);
         }
@@ -126,9 +126,9 @@ bool G2pWModel::read_metadata(const struct gguf_context* ctx_gguf) {
 bool G2pWModel::load(const std::string& path, ggml_backend_t backend) {
     if (!backend) return false;
 
-    std::unique_ptr<nn::io::GGUFSource> source;
+    std::unique_ptr<io::GGUFSource> source;
     try {
-        source = std::make_unique<nn::io::GGUFSource>(path);
+        source = std::make_unique<io::GGUFSource>(path);
     } catch (const std::exception& error) {
         std::cerr << "[G2pW] " << error.what() << "\n";
         return false;
@@ -150,7 +150,7 @@ bool G2pWModel::load(const std::string& path, ggml_backend_t backend) {
         encoder.layers.emplace_back(n_heads, head_dim, nn::ActivationType::GELU, 1e-12f, false);
     }
 
-    nn::io::LoadResult loaded = nn::io::load_into(*this, *source, backend);
+    io::LoadResult loaded = io::load_into(*this, *source, backend);
     if (!loaded) {
         std::cerr << "[G2pW] " << loaded.error << "\n";
         return false;
@@ -174,36 +174,32 @@ bool G2pWModel::load(const std::string& path, ggml_backend_t backend) {
     return true;
 }
 
-std::pair<struct ggml_tensor*, struct ggml_tensor*> G2pWModel::forward_queries(
-    nn::Context& context,
-    struct ggml_tensor* input_ids,
-    struct ggml_tensor* position_ids,
-    struct ggml_tensor* token_type_ids,
-    struct ggml_tensor* query_positions,
-    ggml_backend_t backend
+std::pair<tensor::Tensor, tensor::Tensor> G2pWModel::forward_queries(
+    tensor::Context& context,
+    const tensor::Tensor& input_ids,
+    const tensor::Tensor& position_ids,
+    const tensor::Tensor& token_type_ids,
+    const tensor::Tensor& query_positions
 ) {
-    struct ggml_context* ctx = context.native_handle();
-    struct ggml_tensor* x = ggml_add(
-        ctx,
-        ggml_add(ctx, word_embeddings(context, input_ids), position_embeddings(context, position_ids)),
-        token_type_embeddings(context, token_type_ids));
-    if (x->type != GGML_TYPE_F32) {
-        x = ggml_cont(ctx, ggml_cast(ctx, x, GGML_TYPE_F32));
+    tensor::Tensor x = word_embeddings(context, input_ids)
+        + position_embeddings(context, position_ids)
+        + token_type_embeddings(context, token_type_ids);
+    if (x.dtype() != GGML_TYPE_F32) {
+        x = x.cast(GGML_TYPE_F32).contiguous();
     }
     x = embeddings_ln(context, x);
-    struct ggml_tensor* seq_out = encoder(context, x, nullptr);
-    struct ggml_tensor* h = ggml_get_rows(ctx, seq_out, query_positions);
-    struct ggml_tensor* pos_logits = pos_classifier(context, h);
-    struct ggml_tensor* phoneme_logits = classifier(context, h);
+    tensor::Tensor seq_out = encoder(context, x);
+    ggml_tensor* h_raw = ggml_get_rows(
+        context.native_handle(), seq_out.as_ggml_2d(), query_positions.as_ggml_1d());
+    tensor::Tensor h = tensor::Tensor::from_ggml(
+        context, h_raw, {query_positions.size(0), seq_out.size(1)});
+    tensor::Tensor pos_logits = pos_classifier(context, h);
+    tensor::Tensor phoneme_logits = classifier(context, h);
     return {pos_logits, phoneme_logits};
 }
 
-G2pWRunner::G2pWRunner(G2pWModel& model, ggml_backend_t backend, nn::Workspace* workspace)
-    : model_(model), backend_(backend) {
-    if (backend_) {
-        executor_ = std::make_unique<nn::Executor>(backend_, workspace);
-    }
-}
+G2pWRunner::G2pWRunner(G2pWModel& model, ggml_backend_t backend, runtime::Workspace* workspace)
+    : model_(model), backend_(backend), workspace_(workspace) {}
 
 G2pWRunner::~G2pWRunner() = default;
 
@@ -213,8 +209,7 @@ std::vector<std::string> G2pWRunner::predict(
     const std::vector<int32_t>& char_ids
 ) {
     const size_t n_queries = query_positions.size();
-    if (!backend_ || !executor_ ||
-        input_ids.empty() || n_queries == 0 || char_ids.size() != n_queries) {
+    if (!backend_ || input_ids.empty() || n_queries == 0 || char_ids.size() != n_queries) {
         return {};
     }
 
@@ -226,34 +221,36 @@ std::vector<std::string> G2pWRunner::predict(
     }
     std::vector<int32_t> token_type_ids(seq_len, 0);
 
-    nn::Context execution_context(64 * 1024 * 1024, backend_, true);
-    struct ggml_tensor* input_ids_t = execution_context.input<int32_t>(
-        "g2pw.input_ids", {seq_len}, nn::data::borrow(input_ids));
-    struct ggml_tensor* position_ids_t = execution_context.input<int32_t>(
-        "g2pw.position_ids", {seq_len}, nn::data::borrow(position_ids));
-    struct ggml_tensor* token_type_ids_t = execution_context.input<int32_t>(
-        "g2pw.token_type_ids", {seq_len}, nn::data::borrow(token_type_ids));
-    struct ggml_tensor* query_pos_t = execution_context.input<int32_t>(
-        "g2pw.query_positions", {static_cast<int64_t>(n_queries)}, nn::data::borrow(query_positions));
+    tensor::Context execution_context(backend_);
+    tensor::Tensor input_ids_t = execution_context.input<int32_t>("g2pw.input_ids", {seq_len});
+    tensor::Tensor position_ids_t = execution_context.input<int32_t>("g2pw.position_ids", {seq_len});
+    tensor::Tensor token_type_ids_t = execution_context.input<int32_t>("g2pw.token_type_ids", {seq_len});
+    tensor::Tensor query_pos_t = execution_context.input<int32_t>(
+        "g2pw.query_positions", {static_cast<int64_t>(n_queries)});
 
     auto [pos_logits_t, phoneme_logits_t] = model_.forward_queries(
-        execution_context, input_ids_t, position_ids_t, token_type_ids_t, query_pos_t, backend_);
-
-    struct ggml_cgraph* gf = execution_context.build({pos_logits_t, phoneme_logits_t});
-    try {
-        executor_->prepare(execution_context, gf);
-        executor_->compute(execution_context, gf);
-    } catch (const std::exception& error) {
-        std::cerr << "[G2pW] " << error.what() << "\n";
-        return {};
-    }
+        execution_context, input_ids_t, position_ids_t, token_type_ids_t, query_pos_t);
 
     const int n_pos = model_.num_pos;
     const int n_labels = static_cast<int>(model_.phoneme_labels.size());
     std::vector<float> pos_logits(n_queries * static_cast<size_t>(n_pos), 0.0f);
     std::vector<float> phoneme_logits(n_queries * static_cast<size_t>(n_labels), 0.0f);
-    ggml_backend_tensor_get(pos_logits_t, pos_logits.data(), 0, pos_logits.size() * sizeof(float));
-    ggml_backend_tensor_get(phoneme_logits_t, phoneme_logits.data(), 0, phoneme_logits.size() * sizeof(float));
+
+    try {
+        runtime::Executor executor(backend_, workspace_);
+        runtime::Graph graph = executor.build(
+            execution_context, std::vector<tensor::Tensor>{pos_logits_t, phoneme_logits_t});
+        graph.set_input<int32_t>(input_ids_t, input_ids);
+        graph.set_input<int32_t>(position_ids_t, position_ids);
+        graph.set_input<int32_t>(token_type_ids_t, token_type_ids);
+        graph.set_input<int32_t>(query_pos_t, query_positions);
+        graph.run();
+        graph.read_output<float>(pos_logits_t, pos_logits.data(), pos_logits.size());
+        graph.read_output<float>(phoneme_logits_t, phoneme_logits.data(), phoneme_logits.size());
+    } catch (const std::exception& error) {
+        std::cerr << "[G2pW] " << error.what() << "\n";
+        return {};
+    }
 
     std::vector<std::string> results(n_queries);
     for (size_t q = 0; q < n_queries; ++q) {

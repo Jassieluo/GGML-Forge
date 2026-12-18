@@ -2,8 +2,9 @@
 #include "providers/fish_speech/models/dac_codec.h"
 #include "providers/fish_speech/models/dual_ar.h"
 #include "categories/tts/tts.h"
-#include "runtime/runtime_internal.h"
 #include "domains/audio/io/audio_io.h"
+#include "runtime/runtime_internal.h"
+#include "runtime/workspace.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -36,7 +38,7 @@ int run_parity(const std::vector<std::string>& args) {
         fish_speech::FishTokenizer tok;
         std::string err;
         if (!tok.load_from_path(args[3], err)) { std::cerr << err << "\n"; return 1; }
-        std::ifstream in(std::filesystem::u8path(args[4]), std::ios::binary);
+        std::ifstream in(io::utf8_to_path(args[4]), std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         const auto ids = tok.encode(text);
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -57,10 +59,10 @@ int run_parity(const std::vector<std::string>& args) {
         std::vector<float> wav;
         uint32_t sr = 0;
         std::string err;
-        if (!domains::audio::load_wav_mono(std::filesystem::u8path(args[4]), wav, sr, err)) return 1;
-        nn::Workspace ws(b);
+        if (!domains::audio::load_wav_mono(io::utf8_to_path(args[4]), wav, sr, err)) return 1;
+        runtime::Workspace ws(b);
         int frames = 0;
-        const auto codes = dac.encode(wav.data(), wav.size(), frames, b, &ws);
+        const std::vector<int32_t> codes = dac.encode(wav.data(), wav.size(), frames, b, &ws);
         std::cout << "frames=" << frames << "\n";
         return write_bin_file(args[5], codes) ? 0 : 1;
     }
@@ -72,13 +74,13 @@ int run_parity(const std::vector<std::string>& args) {
         if (!b) return 1;
         fish_speech::DACCodec dac;
         if (!dac.load(args[3], b)) return 1;
-        const auto codes = read_bin_file<int32_t>(args[4]);
+        const std::vector<int32_t> codes = read_bin_file<int32_t>(args[4]);
         const int n_frames = std::stoi(args[5]);
-        nn::Workspace ws(b);
-        const auto wav = dac.decode(codes.data(), n_frames, b, &ws);
+        runtime::Workspace ws(b);
+        const std::vector<float> wav = dac.decode(codes.data(), n_frames, b, &ws);
         std::string err;
         return domains::audio::save_wav_pcm16_mono(
-            std::filesystem::u8path(args[6]), wav.data(), wav.size(),
+            io::utf8_to_path(args[6]), wav.data(), wav.size(),
             static_cast<uint32_t>(dac.config.sample_rate), err) ? 0 : 1;
     }
 
@@ -141,7 +143,7 @@ void test_real_tokenizer_and_schemas() {
     check(sampled == 1 || sampled == 2, "top-k/top-p sampler stays in top candidates");
 
     const std::string tok_path = "D:/Projects/Research/Speech/fish-speech/checkpoints/s2-pro/tokenizer.json";
-    if (std::filesystem::is_regular_file(std::filesystem::u8path(tok_path))) {
+    if (std::filesystem::is_regular_file(io::utf8_to_path(tok_path))) {
         fish_speech::FishTokenizer tok;
         std::string err;
         check(tok.load_from_path(tok_path, err), "load real s2-pro tokenizer: " + err);

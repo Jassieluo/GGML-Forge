@@ -52,10 +52,13 @@ endif()
 
 if (GGML_CUDA)
     enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif()
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 # stable-diffusion.cpp requires longer tensor names. This is an ABI-affecting
 # GGML definition, so every GGML consumer must compile with the same value.

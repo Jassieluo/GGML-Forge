@@ -1,11 +1,16 @@
 #include "nn/nn.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
 #include "runtime/runtime_internal.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -25,30 +30,30 @@ void fill_deterministic(std::vector<float>& v, float scale = 0.1f, float bias = 
     }
 }
 
-void bind_f32_weights(nn::Context& wctx, const std::vector<std::pair<nn::Parameter*, nn::Shape>>& specs,
-                      std::vector<std::vector<float>>& backing) {
+void bind_f32_weights(
+    tensor::Context& wctx,
+    const std::vector<std::pair<nn::Parameter*, tensor::Shape>>& specs,
+    std::vector<std::vector<float>>& backing) {
     backing.clear();
     int idx = 0;
-    for (const auto& [param, shape] : specs) {
+    for (const auto& [param, pt_shape] : specs) {
         size_t n = 1;
-        for (int64_t d : shape) n *= static_cast<size_t>(d);
+        for (int64_t d : pt_shape) n *= static_cast<size_t>(d);
         backing.emplace_back(n);
         fill_deterministic(backing.back(), 0.25f, 0.05f);
-        ggml_tensor* t = wctx.constant<float>(
-            "p" + std::to_string(idx++), shape, nn::data::copy(backing.back()));
+        tensor::Tensor t = wctx.constant<float>(
+            "p" + std::to_string(idx++), pt_shape, backing.back());
         param->bind(t);
     }
 }
 
 void test_group_norm(ggml_backend_t backend) {
-    // 1D LCN [L=4, C=4, N=2] with 2 groups
     const int64_t L = 4, C = 4, N = 2;
-    std::vector<float> x_data(L * C * N);
+    std::vector<float> x_data(static_cast<size_t>(L * C * N));
     fill_deterministic(x_data, 1.0f, 0.2f);
     std::vector<float> w_data = {1.2f, 0.8f, 1.5f, 0.5f};
     std::vector<float> b_data = {0.1f, -0.2f, 0.3f, 0.0f};
 
-    // Reference GroupNorm on LCN [L, C, N]
     std::vector<float> ref(x_data.size(), 0.0f);
     const int groups = 2;
     const int cpg = C / groups;
@@ -57,14 +62,14 @@ void test_group_norm(ggml_backend_t backend) {
             double mean = 0.0;
             for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
                 for (int l = 0; l < L; ++l) {
-                    mean += x_data[(b * C + c) * L + l];
+                    mean += x_data[static_cast<size_t>((b * C + c) * L + l)];
                 }
             }
             mean /= static_cast<double>(cpg * L);
             double var = 0.0;
             for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
                 for (int l = 0; l < L; ++l) {
-                    const double d = x_data[(b * C + c) * L + l] - mean;
+                    const double d = x_data[static_cast<size_t>((b * C + c) * L + l)] - mean;
                     var += d * d;
                 }
             }
@@ -73,68 +78,61 @@ void test_group_norm(ggml_backend_t backend) {
             for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
                 for (int l = 0; l < L; ++l) {
                     const size_t idx = static_cast<size_t>((b * C + c) * L + l);
-                    ref[idx] = static_cast<float>((x_data[idx] - mean) * inv_std * w_data[c] + b_data[c]);
+                    ref[idx] = static_cast<float>((x_data[idx] - mean) * inv_std * w_data[static_cast<size_t>(c)] + b_data[static_cast<size_t>(c)]);
                 }
             }
         }
     }
 
-    nn::Context ctx(4 * 1024 * 1024, backend);
+    tensor::Context ctx(backend);
     nn::GroupNorm gn(groups, 1e-5f);
-    gn.weight.bind(ctx.constant<float>("gn.w", {C}, nn::data::copy(w_data)));
-    gn.bias.bind(ctx.constant<float>("gn.b", {C}, nn::data::copy(b_data)));
-    ggml_tensor* x = ctx.constant<float>("gn.x", {L, C, N}, nn::data::copy(x_data));
-    ggml_tensor* y = gn.forward_1d(ctx, x);
+    gn.weight.bind(ctx.constant<float>("gn.w", {C}, w_data));
+    gn.bias.bind(ctx.constant<float>("gn.b", {C}, b_data));
+    tensor::Tensor x = ctx.constant<float>("gn.x", {N, C, L}, x_data);
+    tensor::Tensor y = gn(ctx, x);
 
-    ggml_cgraph* g = ctx.build(y, 1024);
-    nn::Workspace ws(backend);
-    nn::Executor ex(backend, &ws);
-    ex.prepare(ctx, g);
-    ctx.materialize();
-    ex.compute(ctx, g);
-    ex.synchronize();
+    runtime::Executor ex(backend);
+    runtime::Graph graph = ex.build(ctx, y);
+    graph.run();
 
-    std::vector<float> got(ref.size());
-    ggml_backend_tensor_get(y, got.data(), 0, got.size() * sizeof(float));
+    const std::vector<float> got = graph.read_output<float>(y);
     float max_diff = 0.0f;
     for (size_t i = 0; i < ref.size(); ++i) {
         max_diff = std::max(max_diff, std::abs(ref[i] - got[i]));
     }
-    expect(max_diff < 1e-4f, "GroupNorm forward_1d matches numerical reference");
+    expect(max_diff < 1e-4f, "GroupNorm forward matches numerical reference");
 }
 
 void test_bilstm_f16_and_conv_transpose_op(ggml_backend_t backend) {
-    // BiLSTM with F16 weights verifies automatic F32 cast + contiguity inside nn::BiLSTM
-    nn::Context ctx(8 * 1024 * 1024, backend);
+    tensor::Context ctx(backend);
     const int64_t in_dim = 8, hidden = 6, T = 5;
-    std::vector<float> x_data(in_dim * T);
+    std::vector<float> x_data(static_cast<size_t>(in_dim * T));
     fill_deterministic(x_data, 0.2f);
 
-    auto make_f16 = [&](const char* name, nn::Shape shape, float scale) {
+    auto make_f16 = [&](const char* name, tensor::Shape pt_shape, float scale) {
         size_t n = 1;
-        for (int64_t d : shape) n *= static_cast<size_t>(d);
+        for (int64_t d : pt_shape) n *= static_cast<size_t>(d);
         std::vector<float> tmp(n);
         fill_deterministic(tmp, scale);
         std::vector<ggml_fp16_t> h(n);
         ggml_fp32_to_fp16_row(tmp.data(), h.data(), static_cast<int64_t>(n));
-        return ctx.constant<ggml_fp16_t>(name, shape, nn::data::copy(h));
+        return ctx.constant<ggml_fp16_t>(name, pt_shape, h);
     };
 
     nn::BiLSTM blstm;
-    blstm.w_ih_f.bind(make_f16("wihf", {in_dim, 4 * hidden}, 0.2f));
-    blstm.w_hh_f.bind(make_f16("whhf", {hidden, 4 * hidden}, 0.2f));
+    blstm.w_ih_f.bind(make_f16("wihf", {4 * hidden, in_dim}, 0.2f));
+    blstm.w_hh_f.bind(make_f16("whhf", {4 * hidden, hidden}, 0.2f));
     blstm.b_ih_f.bind(make_f16("bihf", {4 * hidden}, 0.05f));
     blstm.b_hh_f.bind(make_f16("bhhf", {4 * hidden}, 0.05f));
-    blstm.w_ih_r.bind(make_f16("wihr", {in_dim, 4 * hidden}, 0.2f));
-    blstm.w_hh_r.bind(make_f16("whhr", {hidden, 4 * hidden}, 0.2f));
+    blstm.w_ih_r.bind(make_f16("wihr", {4 * hidden, in_dim}, 0.2f));
+    blstm.w_hh_r.bind(make_f16("whhr", {4 * hidden, hidden}, 0.2f));
     blstm.b_ih_r.bind(make_f16("bihr", {4 * hidden}, 0.05f));
     blstm.b_hh_r.bind(make_f16("bhhr", {4 * hidden}, 0.05f));
 
-    ggml_tensor* bx = ctx.constant<float>("blstm.x", {in_dim, T}, nn::data::copy(x_data));
-    ggml_tensor* by = blstm.forward(ctx, bx);
-    expect(by->ne[0] == 2 * hidden && by->ne[1] == T, "BiLSTM output shape [2*hidden, T]");
+    tensor::Tensor bx = ctx.constant<float>("blstm.x", {T, in_dim}, x_data);
+    tensor::Tensor by = blstm(ctx, bx);
+    expect((by.shape() == tensor::Shape{T, 2 * hidden}), "BiLSTM output shape [T, 2*hidden]");
 
-    // ConvTranspose1d with output_padding=1 (exact doubling L=5 -> 2*L=10)
     nn::ConvTranspose1d ct;
     ct.stride = 2;
     ct.padding = 1;
@@ -142,48 +140,32 @@ void test_bilstm_f16_and_conv_transpose_op(ggml_backend_t backend) {
     ct.groups = 4;
     std::vector<float> cw(3 * 1 * 4);
     fill_deterministic(cw, 0.3f);
-    ct.weight.bind(ctx.constant<float>("ct.w", {3, 1, 4}, nn::data::copy(cw)));
+    ct.weight.bind(ctx.constant<float>("ct.w", {4, 1, 3}, cw));
     std::vector<float> cx_data(5 * 4);
     fill_deterministic(cx_data, 0.5f);
-    ggml_tensor* cx = ctx.constant<float>("ct.x", {5, 4}, nn::data::copy(cx_data));
-    ggml_tensor* cy = ct.forward_lcn(ctx, cx);
-    expect(cy->ne[0] == 10 && cy->ne[1] == 4, "ConvTranspose1d output_padding=1 doubles length");
+    tensor::Tensor cx = ctx.constant<float>("ct.x", {4, 5}, cx_data);
+    tensor::Tensor cy = ct(ctx, cx);
+    expect((cy.shape() == tensor::Shape{4, 10}), "ConvTranspose1d output_padding=1 doubles length");
 
-    // Compile both into one StaticGraph with multi-output!
-    ggml_tensor* combined = ggml_reshape_1d(ctx.native_handle(), by, 2 * hidden * T);
-    ggml_cgraph* g = ctx.create_graph(4096);
-    ctx.expand(g, combined);
-    ctx.expand(g, cy);
-    nn::Workspace ws(backend);
-    nn::Executor ex(backend, &ws);
-    ex.prepare(ctx, g);
-    ctx.materialize();
-    ex.compute(ctx, g);
-    ex.synchronize();
+    runtime::Executor ex(backend);
+    runtime::Graph graph = ex.build(ctx, {by, cy});
+    graph.run();
 
-    std::vector<float> got_lstm(2 * hidden * T);
-    std::vector<float> got_ct(10 * 4);
-    ggml_backend_tensor_get(by, got_lstm.data(), 0, got_lstm.size() * sizeof(float));
-    ggml_backend_tensor_get(cy, got_ct.data(), 0, got_ct.size() * sizeof(float));
+    const std::vector<float> got_lstm = graph.read_output<float>(by);
+    const std::vector<float> got_ct = graph.read_output<float>(cy);
     bool all_finite = true;
     for (float v : got_lstm) all_finite = all_finite && std::isfinite(v);
     for (float v : got_ct) all_finite = all_finite && std::isfinite(v);
     expect(all_finite, "BiLSTM F16 weights + ConvTranspose1d output_padding outputs are finite");
 }
 
-void test_dit_mha_cross_gqa_and_static_multi_output(ggml_backend_t backend) {
-    // Tests:
-    // - MultiHeadAttention: GQA (n_heads=4, n_kv_heads=2, head_dim=8) + QK-Norm + AllHeads RoPE + B=2
-    // - DiTBlock: B=2 CFG batch + cross_attn (n_heads=4, kv_heads=2) + SwiGLU
-    // - StaticGraph multi-output (2 outputs + pinned staging)
+void test_dit_mha_cross_gqa_and_persistent_multi_output(ggml_backend_t backend) {
     const int64_t D = 32, kv_D = 16, T = 6, T_ctx = 4, B = 2;
-    nn::StaticGraph sg(backend);
-    sg.init(backend);
-    ggml_tensor* x_in = sg.add_input<float>("x", {D, T, B});
-    ggml_tensor* t_in = sg.add_input<float>("t", {D, B});
-    ggml_tensor* pos_in = sg.add_input<int32_t>("pos", {T});
-    ggml_tensor* ctx_in = sg.add_input<float>("ctx", {D, T_ctx, B});
-    expect(sg.allocate_inputs(), "StaticGraph allocate inputs");
+    tensor::Context gc(backend);
+    tensor::Tensor x_in = gc.input<float>("x", {B, T, D});
+    tensor::Tensor t_in = gc.input<float>("t", {B, D});
+    tensor::Tensor pos_in = gc.input<int32_t>("pos", {T});
+    tensor::Tensor ctx_in = gc.input<float>("ctx", {B, T_ctx, D});
 
     nn::DiTBlock dit;
     dit.attn.n_heads = 4;
@@ -193,146 +175,137 @@ void test_dit_mha_cross_gqa_and_static_multi_output(ggml_backend_t backend) {
     dit.enable_cross_attn(4, 8, 2, 1e-5f);
     dit.enable_swiglu();
 
-    nn::Context& gc = sg.context();
     std::vector<std::vector<float>> storage;
-    std::vector<std::pair<nn::Parameter*, nn::Shape>> specs = {
-        {&dit.attn_norm.linear.weight, {D, 6 * D}},
+    std::vector<std::pair<nn::Parameter*, tensor::Shape>> specs = {
+        {&dit.attn_norm.linear.weight, {6 * D, D}},
         {&dit.attn_norm.linear.bias, {6 * D}},
         {&dit.attn.q_proj.weight, {D, D}},
-        {&dit.attn.k_proj.weight, {D, kv_D}},
-        {&dit.attn.v_proj.weight, {D, kv_D}},
+        {&dit.attn.k_proj.weight, {kv_D, D}},
+        {&dit.attn.v_proj.weight, {kv_D, D}},
         {&dit.attn.out_proj.weight, {D, D}},
         {&dit.attn.q_norm->weight, {8}},
         {&dit.attn.k_norm->weight, {8}},
         {&dit.cross_norm->gamma, {D}},
         {&dit.cross_norm->beta, {D}},
         {&dit.cross_attn->q_proj.weight, {D, D}},
-        {&dit.cross_attn->k_proj.weight, {D, kv_D}},
-        {&dit.cross_attn->v_proj.weight, {D, kv_D}},
+        {&dit.cross_attn->k_proj.weight, {kv_D, D}},
+        {&dit.cross_attn->v_proj.weight, {kv_D, D}},
         {&dit.cross_attn->out_proj.weight, {D, D}},
-        {&dit.ff_swiglu->gate_proj.weight, {D, 2 * D}},
-        {&dit.ff_swiglu->up_proj.weight, {D, 2 * D}},
-        {&dit.ff_swiglu->down_proj.weight, {2 * D, D}},
+        {&dit.ff_swiglu->gate_proj.weight, {2 * D, D}},
+        {&dit.ff_swiglu->up_proj.weight, {2 * D, D}},
+        {&dit.ff_swiglu->down_proj.weight, {D, 2 * D}},
     };
     bind_f32_weights(gc, specs, storage);
 
-    ggml_tensor* out_dit = dit.forward(gc, x_in, t_in, nullptr, pos_in, ctx_in, nullptr);
-    ggml_tensor* out_aux = ggml_scale(gc.native_handle(), out_dit, 0.5f);
-    expect(sg.compile({out_dit, out_aux}, 8192), "StaticGraph multi-output compile");
+    tensor::Tensor out_dit = dit(gc, x_in, t_in, tensor::Tensor{}, pos_in, ctx_in, tensor::Tensor{});
+    tensor::Tensor out_aux = out_dit * 0.5f;
 
-    std::vector<float> xv(D * T * B), tv(D * B), ctxv(D * T_ctx * B);
+    runtime::Executor ex(backend);
+    runtime::Graph graph = ex.build(gc, {out_dit, out_aux}, {.persistent = true});
+    expect(graph.is_valid(), "Persistent Graph multi-output build");
+
+    std::vector<float> xv(static_cast<size_t>(D * T * B));
+    std::vector<float> tv(static_cast<size_t>(D * B));
+    std::vector<float> ctxv(static_cast<size_t>(D * T_ctx * B));
     fill_deterministic(xv, 0.5f);
     fill_deterministic(tv, 0.2f);
     fill_deterministic(ctxv, 0.3f);
-    std::vector<int32_t> pv(T);
+    std::vector<int32_t> pv(static_cast<size_t>(T));
     std::iota(pv.begin(), pv.end(), 0);
 
-    sg.set_input(x_in, xv.data(), xv.size());
-    sg.set_input(t_in, tv.data(), tv.size());
-    sg.set_input(pos_in, pv.data(), pv.size());
-    sg.set_input(ctx_in, ctxv.data(), ctxv.size());
-    sg.compute();
-    sg.synchronize();
+    graph.set_input(x_in, xv);
+    graph.set_input(t_in, tv);
+    graph.set_input(pos_in, pv);
+    graph.set_input(ctx_in, ctxv);
+    graph.run();
 
-    std::vector<float> y0(D * T * B), y1(D * T * B);
-    sg.read_output_at(0, y0.data(), y0.size());
-    sg.read_output_at(1, y1.data(), y1.size());
+    const std::vector<float> y0 = graph.read_output<float>(out_dit);
+    const std::vector<float> y1 = graph.read_output<float>(out_aux);
     float max_scale_err = 0.0f;
-    bool all_ok = true;
+    bool all_ok = (y0.size() == static_cast<size_t>(B * T * D)) && (y1.size() == y0.size());
     for (size_t i = 0; i < y0.size(); ++i) {
         all_ok = all_ok && std::isfinite(y0[i]) && std::isfinite(y1[i]);
         max_scale_err = std::max(max_scale_err, std::abs(y1[i] - 0.5f * y0[i]));
     }
     expect(all_ok && max_scale_err < 1e-5f,
-           "DiTBlock(B=2 CFG + GQA + QK-Norm + RoPE + CrossAttn + SwiGLU) + StaticGraph multi-output");
+           "DiTBlock(B=2 CFG + GQA + QK-Norm + RoPE + CrossAttn + SwiGLU) + persistent Graph multi-output");
 }
 
 void test_batched_bilstm_and_adain1d(ggml_backend_t backend) {
-    // Tests B=2 batched nn::BiLSTM and fused B=2 nn::AdaIN1d vs numerical reference
-    nn::Context ctx(8 * 1024 * 1024, backend);
+    tensor::Context ctx(backend);
     const int64_t in_dim = 6, hidden = 5, T = 4, B = 2;
-    std::vector<float> bx_data(in_dim * T * B);
+    std::vector<float> bx_data(static_cast<size_t>(in_dim * T * B));
     fill_deterministic(bx_data, 0.25f);
 
-    auto make_f32 = [&](const char* name, nn::Shape shape, float scale) {
+    auto make_f32 = [&](const char* name, tensor::Shape pt_shape, float scale) {
         size_t n = 1;
-        for (int64_t d : shape) n *= static_cast<size_t>(d);
+        for (int64_t d : pt_shape) n *= static_cast<size_t>(d);
         std::vector<float> tmp(n);
         fill_deterministic(tmp, scale);
-        return ctx.constant<float>(name, shape, nn::data::copy(tmp));
+        return ctx.constant<float>(name, pt_shape, tmp);
     };
 
     nn::BiLSTM blstm;
-    blstm.w_ih_f.bind(make_f32("bbl.wihf", {in_dim, 4 * hidden}, 0.2f));
-    blstm.w_hh_f.bind(make_f32("bbl.whhf", {hidden, 4 * hidden}, 0.2f));
+    blstm.w_ih_f.bind(make_f32("bbl.wihf", {4 * hidden, in_dim}, 0.2f));
+    blstm.w_hh_f.bind(make_f32("bbl.whhf", {4 * hidden, hidden}, 0.2f));
     blstm.b_ih_f.bind(make_f32("bbl.bihf", {4 * hidden}, 0.05f));
     blstm.b_hh_f.bind(make_f32("bbl.bhhf", {4 * hidden}, 0.05f));
-    blstm.w_ih_r.bind(make_f32("bbl.wihr", {in_dim, 4 * hidden}, 0.2f));
-    blstm.w_hh_r.bind(make_f32("bbl.whhr", {hidden, 4 * hidden}, 0.2f));
+    blstm.w_ih_r.bind(make_f32("bbl.wihr", {4 * hidden, in_dim}, 0.2f));
+    blstm.w_hh_r.bind(make_f32("bbl.whhr", {4 * hidden, hidden}, 0.2f));
     blstm.b_ih_r.bind(make_f32("bbl.bihr", {4 * hidden}, 0.05f));
     blstm.b_hh_r.bind(make_f32("bbl.bhhr", {4 * hidden}, 0.05f));
 
-    ggml_tensor* bx = ctx.constant<float>("bbl.x", {in_dim, T, B}, nn::data::copy(bx_data));
-    ggml_tensor* by = blstm.forward(ctx, bx);
-    expect(by->ne[0] == 2 * hidden && by->ne[1] == T && by->ne[2] == B,
-           "Batched BiLSTM output shape [2*hidden, T, B]");
+    tensor::Tensor bx = ctx.constant<float>("bbl.x", {B, T, in_dim}, bx_data);
+    tensor::Tensor by = blstm(ctx, bx);
+    expect((by.shape() == tensor::Shape{B, T, 2 * hidden}),
+           "Batched BiLSTM output shape [B, T, 2*hidden]");
 
-    // Batched AdaIN1d: [L=12, C=8, B=2] conditioned on style [S=6, B=2]
     const int64_t L = 12, C = 8, S = 6;
-    std::vector<float> ax_data(L * C * B), style_data(S * B);
-    std::vector<float> fc_w(S * 2 * C), fc_b(2 * C);
+    std::vector<float> ax_data(static_cast<size_t>(L * C * B)), style_data(static_cast<size_t>(S * B));
+    std::vector<float> fc_w(static_cast<size_t>(S * 2 * C)), fc_b(static_cast<size_t>(2 * C));
     fill_deterministic(ax_data, 0.8f, 0.1f);
     fill_deterministic(style_data, 0.4f, -0.1f);
     fill_deterministic(fc_w, 0.15f);
     fill_deterministic(fc_b, 0.05f);
 
     nn::AdaIN1d adain(1e-5f);
-    adain.fc.weight.bind(ctx.constant<float>("adain.fc.w", {S, 2 * C}, nn::data::copy(fc_w)));
-    adain.fc.bias.bind(ctx.constant<float>("adain.fc.b", {2 * C}, nn::data::copy(fc_b)));
-    ggml_tensor* ax = ctx.constant<float>("adain.x", {L, C, B}, nn::data::copy(ax_data));
-    ggml_tensor* as = ctx.constant<float>("adain.s", {S, B}, nn::data::copy(style_data));
-    ggml_tensor* ay = adain.forward(ctx, ax, as);
-    expect(ay->ne[0] == L && ay->ne[1] == C && ay->ne[2] == B,
-           "Batched AdaIN1d preserves [L, C, B]");
+    adain.fc.weight.bind(ctx.constant<float>("adain.fc.w", {2 * C, S}, fc_w));
+    adain.fc.bias.bind(ctx.constant<float>("adain.fc.b", {2 * C}, fc_b));
+    tensor::Tensor ax = ctx.constant<float>("adain.x", {B, C, L}, ax_data);
+    tensor::Tensor as = ctx.constant<float>("adain.s", {B, S}, style_data);
+    tensor::Tensor ay = adain(ctx, ax, as);
+    expect((ay.shape() == tensor::Shape{B, C, L}),
+           "Batched AdaIN1d preserves [B, C, L]");
 
-    ggml_cgraph* g = ctx.create_graph(4096);
-    ctx.expand(g, by);
-    ctx.expand(g, ay);
-    nn::Workspace ws(backend);
-    nn::Executor ex(backend, &ws);
-    ex.prepare(ctx, g);
-    ctx.materialize();
-    ex.compute(ctx, g);
-    ex.synchronize();
+    runtime::Executor ex(backend);
+    runtime::Graph graph = ex.build(ctx, {by, ay});
+    graph.run();
 
-    std::vector<float> got_blstm(2 * hidden * T * B);
-    ggml_backend_tensor_get(by, got_blstm.data(), 0, got_blstm.size() * sizeof(float));
+    const std::vector<float> got_blstm = graph.read_output<float>(by);
     bool finite = true;
     for (float v : got_blstm) finite = finite && std::isfinite(v);
     expect(finite, "Batched BiLSTM outputs are finite");
 
-    // Reference AdaIN1d for B=2
-    std::vector<float> got_adain(L * C * B);
-    ggml_backend_tensor_get(ay, got_adain.data(), 0, got_adain.size() * sizeof(float));
+    const std::vector<float> got_adain = graph.read_output<float>(ay);
     float max_adain_err = 0.0f;
     for (int64_t b = 0; b < B; ++b) {
-        std::vector<float> h(2 * C, 0.0f);
+        std::vector<float> h(static_cast<size_t>(2 * C), 0.0f);
         for (int64_t o = 0; o < 2 * C; ++o) {
-            float s = fc_b[o];
+            float s = fc_b[static_cast<size_t>(o)];
             for (int64_t i = 0; i < S; ++i) {
-                s += fc_w[o * S + i] * style_data[b * S + i];
+                s += fc_w[static_cast<size_t>(o * S + i)] * style_data[static_cast<size_t>(b * S + i)];
             }
-            h[o] = s;
+            h[static_cast<size_t>(o)] = s;
         }
         for (int64_t c = 0; c < C; ++c) {
-            const float scale = 1.0f + h[c];
-            const float shift = h[C + c];
+            const float scale = 1.0f + h[static_cast<size_t>(c)];
+            const float shift = h[static_cast<size_t>(C + c)];
             double mean = 0.0;
-            for (int64_t l = 0; l < L; ++l) mean += ax_data[(b * C + c) * L + l];
+            for (int64_t l = 0; l < L; ++l) mean += ax_data[static_cast<size_t>((b * C + c) * L + l)];
             mean /= static_cast<double>(L);
             double var = 0.0;
             for (int64_t l = 0; l < L; ++l) {
-                const double d = ax_data[(b * C + c) * L + l] - mean;
+                const double d = ax_data[static_cast<size_t>((b * C + c) * L + l)] - mean;
                 var += d * d;
             }
             var /= static_cast<double>(L);
@@ -348,37 +321,36 @@ void test_batched_bilstm_and_adain1d(ggml_backend_t backend) {
 }
 
 void test_long_cfg_flash_attention(ggml_backend_t backend) {
-    // Long-sequence CFG + GQA masked attention (T=1024, B=2, H=8, KV=2, D=64) via MultiHeadAttention
     const int64_t T = 1024, B = 2, n_heads = 8, n_kv = 2, head_dim = 64;
     const int64_t D = n_heads * head_dim;
     const int64_t kv_D = n_kv * head_dim;
 
-    nn::StaticGraph sg(backend);
-    sg.init(backend);
-    ggml_tensor* x_in = sg.add_input<float>("x", {D, T, B});
-    ggml_tensor* mask_in = sg.add_input<ggml_fp16_t>("mask", {T, T, 1, B});
-    expect(sg.allocate_inputs(), "Long CFG FlashAttention allocate inputs");
+    tensor::Context gc(backend);
+    tensor::Tensor x_in = gc.input<float>("x", {B, T, D});
+    tensor::Tensor mask_in = gc.input<ggml_fp16_t>("mask", {B, 1, T, T});
 
     nn::MultiHeadAttention mha;
     mha.n_heads = static_cast<int>(n_heads);
     mha.n_kv_heads = static_cast<int>(n_kv);
     mha.head_dim = static_cast<int>(head_dim);
 
-    nn::Context& gc = sg.context();
     std::vector<std::vector<float>> storage;
     bind_f32_weights(gc, {
         {&mha.q_proj.weight, {D, D}},
-        {&mha.k_proj.weight, {D, kv_D}},
-        {&mha.v_proj.weight, {D, kv_D}},
+        {&mha.k_proj.weight, {kv_D, D}},
+        {&mha.v_proj.weight, {kv_D, D}},
         {&mha.out_proj.weight, {D, D}},
     }, storage);
 
-    ggml_tensor* out = mha.forward(gc, x_in, mask_in, nullptr);
-    expect(out->ne[0] == D && out->ne[1] == T && out->ne[2] == B,
-           "Long CFG FlashAttention preserves [D, T, B]");
-    expect(sg.compile(out, 4096), "Long CFG FlashAttention compile");
+    tensor::Tensor out = mha(gc, x_in, mask_in);
+    expect((out.shape() == tensor::Shape{B, T, D}),
+           "Long CFG FlashAttention preserves [B, T, D]");
 
-    std::vector<float> xv(D * T * B);
+    runtime::Executor ex(backend);
+    runtime::Graph graph = ex.build(gc, out, {.persistent = true});
+    expect(graph.is_valid(), "Long CFG FlashAttention persistent build");
+
+    std::vector<float> xv(static_cast<size_t>(D * T * B));
     fill_deterministic(xv, 0.25f);
     std::vector<ggml_fp16_t> mv(static_cast<size_t>(T * T * B));
     const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
@@ -392,30 +364,27 @@ void test_long_cfg_flash_attention(ggml_backend_t backend) {
         }
     }
 
-    sg.set_input(x_in, xv.data(), xv.size());
-    sg.set_input(mask_in, mv.data(), mv.size());
-    sg.compute();
-    sg.synchronize();
+    graph.set_input(x_in, xv);
+    graph.set_input(mask_in, mv);
+    graph.run();
 
-    std::vector<float> yv(D * T * B);
-    sg.read_output(yv.data(), yv.size());
-    bool finite = true;
+    const std::vector<float> yv = graph.read_output<float>(out);
+    bool finite = (yv.size() == static_cast<size_t>(B * T * D));
     for (float v : yv) finite = finite && std::isfinite(v);
     expect(finite, "Long CFG FlashAttention (T=1024, B=2, GQA) outputs are finite");
 }
 
 void test_diffusion_helpers() {
-    const auto emb = nn::diffusion::sinusoidal_timestep_embedding(0.25f, 16);
+    const std::vector<float> emb = nn::diffusion::sinusoidal_timestep_embedding(0.25f, 16);
     expect(emb.size() == 16 && std::isfinite(emb[0]) && std::isfinite(emb[15]),
            "sinusoidal_timestep_embedding produces expected dim");
-    const auto sched = nn::diffusion::make_linear_schedule(4, 0.0f, 1.0f, -0.5f);
+    const std::vector<float> sched = nn::diffusion::make_linear_schedule(4, 0.0f, 1.0f, -0.5f);
     expect(sched.size() == 5 && std::abs(sched.front()) < 1e-6f && std::abs(sched.back() - 1.0f) < 1e-6f,
            "sway schedule endpoints match [t_start, t_end]");
 
-    // Linear ODE dx/dt = -x => x(1) = x(0) * exp(-1)
     std::vector<float> x_mid = {1.0f};
     std::vector<float> x_heun = {1.0f};
-    const auto lin_sched = nn::diffusion::make_linear_schedule(20, 0.0f, 1.0f);
+    const std::vector<float> lin_sched = nn::diffusion::make_linear_schedule(20, 0.0f, 1.0f);
     auto vel = [](const float* xin, float /*t*/, float* vout) { vout[0] = -xin[0]; };
     nn::diffusion::midpoint_integrate(x_mid.data(), 1, lin_sched, vel);
     nn::diffusion::heun_integrate(x_heun.data(), 1, lin_sched, vel);
@@ -431,28 +400,33 @@ void test_diffusion_helpers() {
 } // namespace
 
 int main() {
-    ggml_backend_t cpu = runtime::create_backend("cpu", 4);
-    expect(cpu != nullptr, "create cpu backend");
-    if (cpu) {
-        test_group_norm(cpu);
-        test_bilstm_f16_and_conv_transpose_op(cpu);
-        test_batched_bilstm_and_adain1d(cpu);
-        test_dit_mha_cross_gqa_and_static_multi_output(cpu);
-        test_long_cfg_flash_attention(cpu);
-        ggml_backend_free(cpu);
-    }
+    try {
+        ggml_backend_t cpu = runtime::create_backend("cpu", 4);
+        expect(cpu != nullptr, "create cpu backend");
+        if (cpu) {
+            test_group_norm(cpu);
+            test_bilstm_f16_and_conv_transpose_op(cpu);
+            test_batched_bilstm_and_adain1d(cpu);
+            test_dit_mha_cross_gqa_and_persistent_multi_output(cpu);
+            test_long_cfg_flash_attention(cpu);
+            ggml_backend_free(cpu);
+        }
 
-    ggml_backend_t cuda = runtime::create_backend("CUDA0", 1);
-    if (cuda) {
-        test_group_norm(cuda);
-        test_bilstm_f16_and_conv_transpose_op(cuda);
-        test_batched_bilstm_and_adain1d(cuda);
-        test_dit_mha_cross_gqa_and_static_multi_output(cuda);
-        test_long_cfg_flash_attention(cuda);
-        ggml_backend_free(cuda);
-    }
+        ggml_backend_t cuda = runtime::create_backend("CUDA0", 1);
+        if (cuda) {
+            test_group_norm(cuda);
+            test_bilstm_f16_and_conv_transpose_op(cuda);
+            test_batched_bilstm_and_adain1d(cuda);
+            test_dit_mha_cross_gqa_and_persistent_multi_output(cuda);
+            test_long_cfg_flash_attention(cuda);
+            ggml_backend_free(cuda);
+        }
 
-    test_diffusion_helpers();
+        test_diffusion_helpers();
+    } catch (const std::exception& e) {
+        std::cerr << "EXCEPTION: " << e.what() << "\n";
+        ++failures;
+    }
 
     if (failures == 0) {
         std::cout << "ALL NN BLOCKS UNIT TESTS PASSED\n";

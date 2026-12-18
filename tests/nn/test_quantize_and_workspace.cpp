@@ -1,9 +1,18 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "io/gguf.h"
+#include "io/load.h"
+#include "io/model_schema.h"
 #include "nn/nn.h"
 #include "ops/contracts/quantization.h"
 #include "ops/ops.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
+#include "runtime/policy.h"
+#include "runtime/workspace.h"
+#include "tensor/context.h"
+#include "tensor/tensor.h"
 
 #include "harness/backend_fixture.h"
 #include "harness/test_assert.h"
@@ -23,12 +32,19 @@ namespace {
 
 namespace fs = std::filesystem;
 
-struct SyntheticModule : public nn::Module<SyntheticModule> {
-    nn::Linear& proj = submodule<nn::Linear>("proj");
-    nn::Conv1d& conv = submodule<nn::Conv1d>("conv");
-    nn::Embedding& emb = submodule<nn::Embedding>("emb");
-    nn::Parameter& table = parameter(
-        "table", nn::Parameter::required(nn::Shape{16, 4}, nn::Parameter::Usage::lookup_table));
+struct SyntheticModule : public nn::Module {
+    nn::Linear proj;
+    nn::Conv1d conv;
+    nn::Embedding emb;
+    nn::Parameter table = nn::Parameter::required(tensor::Shape{16, 4}, nn::Parameter::Usage::lookup_table);
+};
+
+struct LowSensConvModule : public nn::Module {
+    nn::Conv1d conv;
+    LowSensConvModule() {
+        conv.weight.set_sensitivity(nn::Parameter::Sensitivity::low);
+    }
+    NN_MODULE(conv)
 };
 
 bool test_quantization_contracts() {
@@ -46,10 +62,10 @@ bool test_quantization_contracts() {
     TEST_CHECK(!ops_is_supported_quant_weight(GGML_TYPE_BF16));
     TEST_CHECK(!ops_is_supported_quant_weight(GGML_TYPE_F32));
 
-    const auto lin = ops_direct_storage_capability(ops_parameter_usage::linear_weight);
-    const auto c1d = ops_direct_storage_capability(ops_parameter_usage::conv1d_weight);
-    const auto emb = ops_direct_storage_capability(ops_parameter_usage::embedding_weight);
-    const auto lut = ops_direct_storage_capability(ops_parameter_usage::lookup_table);
+    const ops_storage_capability lin = ops_direct_storage_capability(ops_parameter_usage::linear_weight);
+    const ops_storage_capability c1d = ops_direct_storage_capability(ops_parameter_usage::conv1d_weight);
+    const ops_storage_capability emb = ops_direct_storage_capability(ops_parameter_usage::embedding_weight);
+    const ops_storage_capability lut = ops_direct_storage_capability(ops_parameter_usage::lookup_table);
     TEST_CHECK(lin.supports(GGML_TYPE_Q6_K) && lin.supports(GGML_TYPE_MXFP4) && lin.supports(GGML_TYPE_BF16));
     TEST_CHECK(c1d.supports(GGML_TYPE_Q5_K) && c1d.supports(GGML_TYPE_IQ4_NL) && c1d.supports(GGML_TYPE_BF16));
     TEST_CHECK(emb.supports(GGML_TYPE_Q4_0) && emb.supports(GGML_TYPE_Q8_0) && !emb.supports(GGML_TYPE_Q4_K));
@@ -61,8 +77,8 @@ bool test_quantization_contracts() {
     TEST_CHECK(mod.table.sensitivity() == nn::Parameter::Sensitivity::high);
     mod.conv.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     TEST_CHECK(mod.conv.weight.sensitivity() == nn::Parameter::Sensitivity::high);
-    const nn::ModelSchema schema = mod.schema();
-    const auto* conv_schema = schema.find("conv.weight");
+    const io::ModelSchema schema = mod.schema();
+    const io::ParameterSchema* conv_schema = schema.find("conv.weight");
     TEST_CHECK(conv_schema != nullptr && conv_schema->sensitivity == nn::Parameter::Sensitivity::high);
     const std::string schema_json = schema.to_json();
     TEST_CHECK(schema_json.find("\"sensitivity\":\"high\"") != std::string::npos);
@@ -71,8 +87,8 @@ bool test_quantization_contracts() {
 }
 
 bool test_gpu_f16_compute_policy(ggml_backend_t cpu) {
-    TEST_CHECK(nn::ComputePolicy::gpu_f16().activation_type == GGML_TYPE_F16);
-    TEST_CHECK(nn::ComputePolicy::for_backend(cpu).activation_type == GGML_TYPE_F32);
+    TEST_CHECK(runtime::ComputePolicy::gpu_f16().activation_type == GGML_TYPE_F16);
+    TEST_CHECK(runtime::ComputePolicy::for_backend(cpu).activation_type == GGML_TYPE_F32);
 
     ggml_backend_dev_t gpu_dev = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -106,8 +122,8 @@ bool test_gpu_f16_compute_policy(ggml_backend_t cpu) {
         ~BackendGuard() { if (b) ggml_backend_free(b); }
     } gpu_guard{gpu};
 
-    TEST_CHECK(nn::ComputePolicy::for_backend(gpu).activation_type == GGML_TYPE_F16);
-    TEST_CHECK(nn::ComputePolicy::for_backend(gpu, false).activation_type == GGML_TYPE_F32);
+    TEST_CHECK(runtime::ComputePolicy::for_backend(gpu).activation_type == GGML_TYPE_F16);
+    TEST_CHECK(runtime::ComputePolicy::for_backend(gpu, false).activation_type == GGML_TYPE_F32);
 
     const fs::path tmp_dir = fs::temp_directory_path() / "forge_gpu_f16_conv_policy_test";
     std::error_code ec;
@@ -144,24 +160,23 @@ bool test_gpu_f16_compute_policy(ggml_backend_t cpu) {
         ggml_free(m);
     }
 
-    struct ConvOnlyModule : public nn::Module<ConvOnlyModule> {
-        nn::Conv1d& conv = submodule<nn::Conv1d>("conv");
-    };
-    ConvOnlyModule model;
-    nn::io::GGUFSource src(gguf_path.string());
-    TEST_CHECK(static_cast<bool>(nn::io::load_into(model, src, gpu)));
+    struct ConvOnlyModule : public nn::Module {
+        nn::Conv1d conv;
+    } model;
+    io::GGUFSource src(gguf_path.string());
+    TEST_CHECK(static_cast<bool>(io::load_into(model, src, gpu)));
     model.to(gpu);
 
     std::vector<float> in_data(32 * 24, 0.25f);
-    auto run_conv = [&](const nn::ComputePolicy& policy, bool expect_f16_node, std::vector<float>& out) -> bool {
-        nn::Context ctx(8 * 1024 * 1024, gpu, true);
-        ctx.set_compute_policy(policy);
-        ggml_tensor* x = ctx.input<float>("x", {32, 24, 1}, nn::data::borrow(in_data));
-        ggml_tensor* y = model.conv(ctx, x);
-        TEST_CHECK(y != nullptr && y->type == GGML_TYPE_F32);
-        nn::Workspace ws(gpu);
-        nn::Executor exec(gpu, &ws, policy);
-        ggml_cgraph* gf = ctx.build(y);
+    auto run_conv = [&](const runtime::ComputePolicy& policy, bool expect_f16_node, std::vector<float>& out) -> bool {
+        tensor::Context ctx(gpu, policy);
+        tensor::Tensor x = ctx.input<float>("x", {1, 32, 24});
+        tensor::Tensor y = model.conv(ctx, x);
+        TEST_CHECK(y.defined() && y.dtype() == GGML_TYPE_F32);
+        runtime::Workspace ws(gpu);
+        runtime::Executor exec(gpu, &ws, policy);
+        runtime::Graph graph = exec.build(ctx, y);
+        ggml_cgraph* gf = graph.raw_graph();
         bool saw_f16 = false;
         for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
             if (ggml_graph_node(gf, i)->type == GGML_TYPE_F16) {
@@ -170,16 +185,15 @@ bool test_gpu_f16_compute_policy(ggml_backend_t cpu) {
             }
         }
         TEST_CHECK(saw_f16 == expect_f16_node);
-        exec.prepare(ctx, gf);
-        exec.compute(ctx, gf);
-        out.resize(static_cast<size_t>(ggml_nelements(y)));
-        ctx.read(y, out.data(), out.size());
+        graph.set_input(x, in_data);
+        graph.run();
+        out = graph.read_output<float>(y);
         return true;
     };
 
     std::vector<float> out_f32, out_f16;
-    if (!run_conv(nn::ComputePolicy::default_policy(), false, out_f32)) return false;
-    if (!run_conv(nn::ComputePolicy::for_backend(gpu), true, out_f16)) return false;
+    if (!run_conv(runtime::ComputePolicy::default_policy(), false, out_f32)) return false;
+    if (!run_conv(runtime::ComputePolicy::for_backend(gpu), true, out_f16)) return false;
     TEST_CHECK(out_f32.size() == out_f16.size() && !out_f32.empty());
     for (size_t i = 0; i < out_f32.size(); ++i) {
         TEST_CHECK(std::abs(out_f32[i] - out_f16[i]) < 0.05f);
@@ -188,55 +202,46 @@ bool test_gpu_f16_compute_policy(ggml_backend_t cpu) {
 }
 
 bool test_shared_workspace_and_compute_policy(ggml_backend_t cpu) {
-    nn::Workspace ws(cpu);
+    runtime::Workspace ws(cpu);
     TEST_CHECK(static_cast<bool>(ws));
 
-    nn::Executor exec_a(cpu, &ws);
-    nn::Executor exec_b(cpu, &ws, nn::ComputePolicy::fast_cpu());
+    runtime::Executor exec_a(cpu, &ws);
+    runtime::Executor exec_b(cpu, &ws, runtime::ComputePolicy::fast_cpu());
     TEST_CHECK(exec_a.workspace() == &ws);
     TEST_CHECK(exec_b.workspace() == &ws);
 
-    nn::Context ctx(8 * 1024 * 1024, true);
     std::vector<float> x_vals(32, 0.25f);
     std::vector<ggml_fp16_t> w_vals(32 * 16);
     for (size_t i = 0; i < w_vals.size(); ++i) {
         w_vals[i] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i) * 0.1f));
     }
 
-    ggml_tensor* x = ctx.input<float>("x", {32, 1}, nn::data::borrow(x_vals));
-    ggml_tensor* w = ctx.empty<ggml_fp16_t>("w", {32, 16});
-    ggml_tensor* out_default = nn::functional::linear(
-        ctx.native_handle(), x, w, nullptr, cpu, nn::ComputePolicy::default_policy());
-    ggml_tensor* out_fast = nn::functional::linear(
-        ctx.native_handle(), x, w, nullptr, cpu, exec_b.compute_policy());
+    tensor::Context ctx_a(cpu, runtime::ComputePolicy::default_policy());
+    tensor::Tensor xa = ctx_a.input<float>("x", {1, 32});
+    tensor::Tensor wa = ctx_a.constant<ggml_fp16_t>("w", {16, 32}, w_vals);
+    tensor::Tensor out_default = nn::F::linear(ctx_a, xa, wa);
+    TEST_CHECK(out_default.raw()->src[0]->type == GGML_TYPE_F32);
 
-    // Default CPU policy inserts F16->F32 cast; fast_cpu keeps native F16 weight.
-    TEST_CHECK(out_default->src[0]->type == GGML_TYPE_F32);
-    TEST_CHECK(out_fast->src[0]->type == GGML_TYPE_F16);
-
-    // Also verify nn::Linear::forward propagates Context::compute_policy().
-    nn::Context layer_ctx(4 * 1024 * 1024, true);
-    layer_ctx.set_compute_policy(nn::ComputePolicy::fast_cpu());
-    nn::Linear layer(w, nullptr);
+    tensor::Context ctx_b(cpu, runtime::ComputePolicy::fast_cpu());
+    tensor::Tensor xb = ctx_b.input<float>("x", {1, 32});
+    tensor::Tensor wb = ctx_b.constant<ggml_fp16_t>("w", {16, 32}, w_vals);
+    nn::Linear layer(wb.raw(), nullptr);
     layer.to(cpu);
-    ggml_tensor* layer_out = layer(layer_ctx, x);
-    TEST_CHECK(layer_out->src[0]->type == GGML_TYPE_F16);
+    tensor::Tensor out_fast = layer(ctx_b, xb);
+    TEST_CHECK(out_fast.raw()->src[0]->type == GGML_TYPE_F16);
 
-    ggml_cgraph* gf_a = ctx.build(out_default);
-    exec_a.prepare(ctx, gf_a);
-    ctx.write(w, w_vals.data(), w_vals.size());
-    exec_a.compute(ctx, gf_a);
-    TEST_CHECK(exec_a.buffer_size() > 0);
-    std::vector<float> res_a(16);
-    ctx.read(out_default, res_a.data(), res_a.size());
+    runtime::Graph ga = exec_a.build(ctx_a, out_default);
+    ga.set_input(xa, x_vals);
+    TEST_CHECK(ga.is_valid() && ga.node_count() > 0);
+    ga.run();
+    const std::vector<float> res_a = ga.read_output<float>(out_default);
 
-    ggml_cgraph* gf_b = ctx.build(out_fast);
-    exec_b.prepare(ctx, gf_b);
-    ctx.write(w, w_vals.data(), w_vals.size());
-    exec_b.compute(ctx, gf_b);
-    std::vector<float> res_b(16);
-    ctx.read(out_fast, res_b.data(), res_b.size());
+    runtime::Graph gb = exec_b.build(ctx_b, out_fast);
+    gb.set_input(xb, x_vals);
+    gb.run();
+    const std::vector<float> res_b = gb.read_output<float>(out_fast);
 
+    TEST_CHECK(res_a.size() == 16 && res_b.size() == 16);
     for (size_t i = 0; i < res_a.size(); ++i) {
         TEST_CHECK(std::abs(res_a[i] - res_b[i]) < 1e-4f);
     }
@@ -244,32 +249,30 @@ bool test_shared_workspace_and_compute_policy(ggml_backend_t cpu) {
 }
 
 bool test_auto_hook_without_manual_acquire(ggml_backend_t cpu) {
-    // Intentionally do NOT call acquire_ops_hook() before computing a virtual Conv1d node.
-    nn::Context ctx(8 * 1024 * 1024, true);
+    tensor::Context ctx(cpu);
     std::vector<float> w_data(3 * 4 * 2, 0.5f);
     std::vector<float> x_data(4 * 6, 1.0f);
-    ggml_tensor* w = ctx.empty<float>("w", {3, 4, 2});
-    ggml_tensor* x = ctx.input<float>("x", {4, 6, 1}, nn::data::borrow(x_data));
-    ggml_tensor* y = nn::functional::conv1d(ctx.native_handle(), x, w, nullptr, 1, 0, 1, 1, cpu);
-    TEST_CHECK(y != nullptr && y->ne[0] == 2 && y->ne[1] == 4);
+    tensor::Tensor w = ctx.constant<float>("w", {2, 4, 3}, w_data);
+    tensor::Tensor x = ctx.input<float>("x", {1, 4, 6});
+    tensor::Tensor y = nn::F::conv1d(ctx, x, w);
+    TEST_CHECK((y.shape() == tensor::Shape{1, 2, 4}));
 
-    nn::Executor exec(cpu);
-    ggml_cgraph* gf = ctx.build(y);
-    exec.prepare(ctx, gf);
-    ctx.write(w, w_data.data(), w_data.size());
-    exec.compute(ctx, gf);
+    runtime::Executor exec(cpu);
+    runtime::Graph graph = exec.build(ctx, y);
+    graph.set_input(x, x_data);
+    graph.run();
 
-    std::vector<float> out(8);
-    ctx.read(y, out.data(), out.size());
+    const std::vector<float> out = graph.read_output<float>(y);
+    TEST_CHECK(out.size() == 8);
     for (float v : out) {
-        TEST_CHECK(std::abs(v - 6.0f) < 1e-4f); // 3 * 4 * (1.0 * 0.5)
+        TEST_CHECK(std::abs(v - 6.0f) < 1e-4f);
     }
 
-    // Also verify failing virtual op propagates GGML_STATUS_FAILED instead of silent zero output.
-    nn::Context bad_ctx(2 * 1024 * 1024, true);
-    ggml_tensor* bad_w = bad_ctx.empty<float>("bw", {3, 4, 2});
-    ggml_tensor* bad_x = bad_ctx.empty<float>("bx", {6, 4, 1});
-    ggml_tensor* bad_srcs[2] = {bad_w, bad_x};
+    // Verify failing virtual op propagates GGML_STATUS_FAILED
+    tensor::Context bad_ctx(cpu);
+    tensor::Tensor bad_w = bad_ctx.empty<float>("bw", {2, 4, 3});
+    tensor::Tensor bad_x = bad_ctx.empty<float>("bx", {1, 4, 6});
+    ggml_tensor* bad_srcs[2] = {bad_w.raw(), bad_x.raw()};
     int64_t bad_ne[3] = {4, 2, 1};
     ggml_tensor* bad_node = ggml_ops_ext::ops_new_virtual_node(
         bad_ctx.native_handle(),
@@ -279,10 +282,10 @@ bool test_auto_hook_without_manual_acquire(ggml_backend_t cpu) {
         bad_ne,
         2,
         bad_srcs);
-    // Intentionally leave op_params zeroed -> groups=0, stride=0 -> invalid kernel.
     ggml_backend_buffer_t bad_buf = ggml_backend_alloc_ctx_tensors(bad_ctx.native_handle(), cpu);
-    ggml_cgraph* bad_gf = bad_ctx.build(bad_node);
-    const ggml_status bad_status = ggml_ops_ext::ops_backend_graph_compute(cpu, bad_gf);
+    std::pair<ggml_context*, ggml_cgraph*> built = tensor::Context::build_cgraph_exact({bad_node});
+    const ggml_status bad_status = ggml_ops_ext::ops_backend_graph_compute(cpu, built.second);
+    ggml_free(built.first);
     ggml_backend_buffer_free(bad_buf);
     TEST_CHECK(bad_status == GGML_STATUS_FAILED);
     return true;
@@ -313,7 +316,7 @@ bool test_forge_quantize_roundtrip(const fs::path& exe_dir, ggml_backend_t cpu) 
     } cleanup{tmp_dir};
 
     SyntheticModule ref_model;
-    const nn::ModelSchema schema = nn::ModelSchema::from(ref_model);
+    const io::ModelSchema schema = io::ModelSchema::from(ref_model);
     const fs::path schema_path = tmp_dir / "schema.json";
     {
         std::ofstream out(schema_path);
@@ -374,20 +377,19 @@ bool test_forge_quantize_roundtrip(const fs::path& exe_dir, ggml_backend_t cpu) 
         TEST_CHECK(rc == 0);
         TEST_CHECK(fs::exists(q_path));
 
-        nn::io::GGUFSource src(q_path.string());
+        io::GGUFSource src(q_path.string());
         const gguf_context* meta = src.metadata_context();
         const int64_t marker_key = gguf_find_key(meta, "test.marker");
         TEST_CHECK(marker_key >= 0 && std::string(gguf_get_val_str(meta, marker_key)) == "preserved");
 
         SyntheticModule q_model;
-        nn::io::LoadResult loaded = nn::io::load_into(q_model, src, cpu);
+        io::LoadResult loaded = io::load_into(q_model, src, cpu);
         TEST_CHECK(static_cast<bool>(loaded));
         q_model.to(cpu);
 
         if (qtarget == "Q6_K") {
             TEST_CHECK(q_model.proj.weight.storage_type() == GGML_TYPE_Q6_K);
             TEST_CHECK(q_model.conv.weight.storage_type() == GGML_TYPE_Q6_K);
-            // Embedding excludes K-quants so high-sensitivity falls back to Q8_0.
             TEST_CHECK(q_model.emb.weight.storage_type() == GGML_TYPE_Q8_0);
         } else {
             TEST_CHECK(q_model.proj.weight.storage_type() == GGML_TYPE_Q4_K);
@@ -396,46 +398,40 @@ bool test_forge_quantize_roundtrip(const fs::path& exe_dir, ggml_backend_t cpu) 
         }
         TEST_CHECK(q_model.table.storage_type() == GGML_TYPE_F32);
 
-        // Run forward pass on quantized Conv1d via nn::Executor (input [C_in, L_in, B]).
-        nn::Context run_ctx(16 * 1024 * 1024, cpu, true);
+        // Run forward pass on quantized Conv1d (input [B=1, C_in=256, L_in=6]).
+        tensor::Context run_ctx(cpu);
         std::vector<float> conv_in(256 * 6, 0.1f);
-        ggml_tensor* cx = run_ctx.input<float>("cx", {256, 6, 1}, nn::data::borrow(conv_in));
-        ggml_tensor* cy = q_model.conv(run_ctx, cx);
-        TEST_CHECK(cy != nullptr && cy->ne[0] == 64 && cy->ne[1] == 4);
+        tensor::Tensor cx = run_ctx.input<float>("cx", {1, 256, 6});
+        tensor::Tensor cy = q_model.conv(run_ctx, cx);
+        TEST_CHECK((cy.shape() == tensor::Shape{1, 64, 4}));
 
-        nn::Workspace ws(cpu);
-        nn::Executor exec(cpu, &ws);
-        ggml_cgraph* gf = run_ctx.build(cy);
-        exec.prepare(run_ctx, gf);
-        exec.compute(run_ctx, gf);
+        runtime::Workspace ws(cpu);
+        runtime::Executor exec(cpu, &ws);
+        runtime::Graph graph = exec.build(run_ctx, cy);
+        graph.set_input(cx, conv_in);
+        graph.run();
 
-        std::vector<float> actual(64 * 4);
-        run_ctx.read(cy, actual.data(), actual.size());
-
-        // Compare against F32 CPU reference on first output frame.
+        const std::vector<float> actual = graph.read_output<float>(cy);
+        TEST_CHECK(actual.size() == 64 * 4);
+        // Output shape [1, 64, 4]: element (oc, t=0) is at actual[oc * 4 + 0]
         for (int oc = 0; oc < 64; ++oc) {
-            float ref = conv_b[oc];
+            float ref = conv_b[static_cast<size_t>(oc)];
             for (int ic = 0; ic < 256; ++ic) {
                 for (int k = 0; k < 3; ++k) {
-                    ref += conv_w[k + 3 * (ic + 256 * oc)] * 0.1f;
+                    ref += conv_w[static_cast<size_t>(k + 3 * (ic + 256 * oc))] * 0.1f;
                 }
             }
-            TEST_CHECK(std::abs(actual[oc] - ref) < 0.08f);
+            TEST_CHECK(std::abs(actual[static_cast<size_t>(oc * 4)] - ref) < 0.08f);
         }
     }
 
     // Verify Sensitivity::low allows Q4_K even on conv1d_weight under Q4_K_M.
     {
-        struct LowSensConvModule : public nn::Module<LowSensConvModule> {
-            nn::Conv1d& conv = submodule<nn::Conv1d>("conv");
-            LowSensConvModule() {
-                conv.weight.set_sensitivity(nn::Parameter::Sensitivity::low);
-            }
-        } low_mod;
+        LowSensConvModule low_mod;
         const fs::path low_schema_path = tmp_dir / "low_schema.json";
         {
             std::ofstream out(low_schema_path);
-            out << nn::ModelSchema::from(low_mod).to_json();
+            out << io::ModelSchema::from(low_mod).to_json();
         }
         const fs::path low_f32_path = tmp_dir / "low.f32.gguf";
         {
@@ -460,9 +456,9 @@ bool test_forge_quantize_roundtrip(const fs::path& exe_dir, ggml_backend_t cpu) 
         const std::string cmd = inner_cmd;
 #endif
         TEST_CHECK(std::system(cmd.c_str()) == 0);
-        nn::io::GGUFSource src(low_q4_path.string());
+        io::GGUFSource src(low_q4_path.string());
         LowSensConvModule q_low;
-        TEST_CHECK(static_cast<bool>(nn::io::load_into(q_low, src, cpu)));
+        TEST_CHECK(static_cast<bool>(io::load_into(q_low, src, cpu)));
         q_low.to(cpu);
         TEST_CHECK(q_low.conv.weight.storage_type() == GGML_TYPE_Q4_K);
     }
@@ -487,11 +483,16 @@ int main(int /*argc*/, char** argv) {
 
     const fs::path exe_dir = fs::weakly_canonical(fs::path(argv[0])).parent_path();
     bool ok = true;
-    ok &= test_quantization_contracts();
-    ok &= test_auto_hook_without_manual_acquire(cpu);
-    ok &= test_shared_workspace_and_compute_policy(cpu);
-    ok &= test_gpu_f16_compute_policy(cpu);
-    ok &= test_forge_quantize_roundtrip(exe_dir, cpu);
+    try {
+        ok &= test_quantization_contracts();
+        ok &= test_auto_hook_without_manual_acquire(cpu);
+        ok &= test_shared_workspace_and_compute_policy(cpu);
+        ok &= test_gpu_f16_compute_policy(cpu);
+        ok &= test_forge_quantize_roundtrip(exe_dir, cpu);
+    } catch (const std::exception& e) {
+        std::cerr << "EXCEPTION: " << e.what() << std::endl;
+        ok = false;
+    }
 
     ggml_backend_free(cpu);
     std::cout << (ok ? "test_quantize_and_workspace PASSED" : "test_quantize_and_workspace FAILED")

@@ -9,6 +9,7 @@ foreach(spec IN ITEMS
     "test_nn_kv_cache|nn.kv_cache"
     "test_nn_mha|nn.mha"
     "test_nn_blocks|nn.blocks"
+    "test_nn_tensor_module|nn.tensor_module"
     "test_quantize_and_workspace|nn.quantize_workspace"
 )
     string(REPLACE "|" ";" _parts "${spec}")

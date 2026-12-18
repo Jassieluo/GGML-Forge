@@ -2,12 +2,12 @@
 #include "providers/gpt_sovits/models/t2s/sampling.h"
 #include "ggml.h"
 #include "ggml-backend.h"
-#include "ggml-alloc.h"
 #include "gguf.h"
+#include "io/gguf.h"
+#include "io/load.h"
 #include "ops/ops.h"
 #include "nn/nn.h"
-#include "nn/io/gguf.h"
-#include "nn/io/load.h"
+#include "runtime/executor.h"
 #include <atomic>
 #include <iostream>
 #include <fstream>
@@ -20,22 +20,43 @@
 #include <chrono>
 #include <exception>
 #include <memory>
+#include <optional>
 
 namespace gpt_sovits {
 
 T2SInputs::T2SInputs(ggml_backend_t backend, int max_text_len, int max_audio_len) {
     const int safe_text = std::max(1, max_text_len);
     const int safe_audio = std::max(1, max_audio_len);
-    text_ids = context.empty<int32_t>("input_text_ids", {safe_text});
-    audio_ids = context.empty<int32_t>("input_audio_ids", {safe_audio});
-    token = context.empty<int32_t>("input_token", {1});
-    bert_features = context.empty<float>("input_bert_features", {1024, safe_text});
-    buffer_ = ggml_backend_alloc_ctx_tensors(context.native_handle(), backend);
-    if (!buffer_) throw std::runtime_error("failed to allocate T2S input tensors");
+    ctx_ = ggml_init({ggml_tensor_overhead() * 8, nullptr, true});
+    if (!ctx_) throw std::runtime_error("failed to create T2S inputs context");
+    text_ids = ggml_new_tensor_1d(ctx_, GGML_TYPE_I32, safe_text);
+    ggml_set_name(text_ids, "input_text_ids");
+    audio_ids = ggml_new_tensor_1d(ctx_, GGML_TYPE_I32, safe_audio);
+    ggml_set_name(audio_ids, "input_audio_ids");
+    token = ggml_new_tensor_1d(ctx_, GGML_TYPE_I32, 1);
+    ggml_set_name(token, "input_token");
+    bert_features = ggml_new_tensor_2d(ctx_, GGML_TYPE_F32, 1024, safe_text);
+    ggml_set_name(bert_features, "input_bert_features");
+    buffer_ = ggml_backend_alloc_ctx_tensors(ctx_, backend);
+    if (!buffer_) {
+        ggml_free(ctx_);
+        ctx_ = nullptr;
+        throw std::runtime_error("failed to allocate T2S input tensors");
+    }
 }
 
 T2SInputs::~T2SInputs() {
     if (buffer_) ggml_backend_buffer_free(buffer_);
+    if (ctx_) ggml_free(ctx_);
+}
+
+void T2SInputs::write(ggml_tensor* dst, const void* data, size_t nbytes) {
+    if (!dst || nbytes == 0 || !data) return;
+    if (dst->buffer != nullptr) {
+        ggml_backend_tensor_set(dst, data, 0, nbytes);
+    } else if (dst->data != nullptr) {
+        std::memcpy(dst->data, data, nbytes);
+    }
 }
 namespace {
 
@@ -160,9 +181,9 @@ bool T2SModel::load(const std::string& path, ggml_backend_t backend) {
     if (!backend) return false;
     decode_scratch.reset();
 
-    std::unique_ptr<nn::io::GGUFSource> source;
+    std::unique_ptr<io::GGUFSource> source;
     try {
-        source = std::make_unique<nn::io::GGUFSource>(path);
+        source = std::make_unique<io::GGUFSource>(path);
     } catch (const std::exception& error) {
         std::cerr << "[T2S] " << error.what() << "\n";
         return false;
@@ -184,12 +205,12 @@ bool T2SModel::load(const std::string& path, ggml_backend_t backend) {
         return false;
     }
 
-    const auto text_embedding_index = source->find("word_embeddings.weight");
+    const std::optional<size_t> text_embedding_index = source->find("word_embeddings.weight");
     if (!text_embedding_index) {
         std::cerr << "[T2S] Text embedding tensor is missing.\n";
         return false;
     }
-    const nn::Shape& text_embedding_shape = source->info(*text_embedding_index).logical_shape;
+    const tensor::Shape& text_embedding_shape = source->info(*text_embedding_index).logical_shape;
     if (text_embedding_shape.empty() || text_embedding_shape[0] != metadata_hidden_dim ||
         metadata_hidden_dim % n_heads != 0) {
         std::cerr << "[T2S] Invalid or incomplete Transformer topology metadata.\n";
@@ -199,7 +220,7 @@ bool T2SModel::load(const std::string& path, ggml_backend_t backend) {
     decoder.reset(n_layers, n_heads, model_hidden_dim / n_heads, nn::ActivationType::RELU, 1e-5f);
     apply_sensitivity();
 
-    nn::io::LoadResult loaded = nn::io::load_into(*this, *source, backend);
+    io::LoadResult loaded = io::load_into(*this, *source, backend);
     if (!loaded) {
         std::cerr << "[T2S] " << loaded.error << "\n";
         return false;
@@ -249,7 +270,7 @@ std::vector<int32_t> T2SModel::forward(
     int max_len,
     ggml_backend_t backend,
     std::mt19937& rng,
-    nn::Workspace* workspace,
+    runtime::Workspace* workspace,
     const std::function<void(int)>& on_step
 ) {
     const int hidden_dim = metadata_hidden_dim > 0 ? metadata_hidden_dim : (n_heads * head_dim > 0 ? n_heads * head_dim : 512);
@@ -356,11 +377,9 @@ std::vector<int32_t> T2SModel::forward(
     int total_decoded = 0;
     bool reached_eos = false;
 
-    struct SchedGuard {
+    struct BlasGuard {
         ggml_backend_t blas_backend = nullptr;
-        ggml_backend_sched_t sched = nullptr;
-        ~SchedGuard() {
-            if (sched) ggml_backend_sched_free(sched);
+        ~BlasGuard() {
             if (blas_backend) ggml_backend_free(blas_backend);
         }
     } guard;
@@ -368,17 +387,9 @@ std::vector<int32_t> T2SModel::forward(
     const char* bname = ggml_backend_name(backend);
     if (bname && std::strcmp(bname, "CPU") == 0) {
         guard.blas_backend = ggml_backend_init_by_name("BLAS", nullptr);
-        if (guard.blas_backend) {
-            ggml_backend_t sched_backends[2] = { guard.blas_backend, backend };
-            guard.sched = ggml_backend_sched_new(sched_backends, nullptr, 2, 4096, false, false);
-        }
     }
 
-    const nn::ComputePolicy compute_policy = nn::ComputePolicy::for_backend(backend);
-
-    // Context size 4MB, allocated once and reset per step to stabilize graph keys
-    nn::Context step_context(4 * 1024 * 1024, backend);
-    step_context.set_compute_policy(compute_policy);
+    const runtime::ComputePolicy compute_policy = runtime::ComputePolicy::for_backend(backend);
 
     std::vector<float> temp_bert;
     std::vector<float> text_pe_data;
@@ -433,56 +444,57 @@ std::vector<int32_t> T2SModel::forward(
     // Prefill is request-shaped and intentionally built once per request.
     if (max_len > 0 && text_len + static_cast<int>(current_audio_ids.size()) < max_total_tokens) {
         const int audio_len = static_cast<int>(current_audio_ids.size());
-        step_context.reset();
-        ggml_cgraph* prefill_graph = step_context.create_graph();
-        ggml_tensor* prefill_logits = prefill(
-            step_context, *inputs, attention_cache, prefill_graph, text_len, audio_len,
+        tensor::Context step_context(backend, compute_policy);
+        tensor::Tensor prefill_logits = prefill(
+            step_context, *inputs, attention_cache, text_len, audio_len,
             text_ids_vec, current_audio_ids, temp_bert, text_pe_data, audio_pe_data, mask_data,
-            bert_features, backend);
-        if (guard.sched) {
-            ggml_backend_sched_reset(guard.sched);
-            if (!ggml_backend_sched_alloc_graph(guard.sched, prefill_graph)) {
-                std::cerr << "[T2S] Error: Failed to allocate prefill graph.\n";
-                return {};
+            bert_features);
+        bool accepted = false;
+        try {
+            if (guard.blas_backend != nullptr) {
+                runtime::Executor prefill_executor(
+                    std::vector<ggml_backend_t>{guard.blas_backend, backend}, compute_policy);
+                runtime::Graph prefill_graph = prefill_executor.build(step_context, prefill_logits);
+                prefill_graph.run();
+                accepted = accept_logits(prefill_logits.raw());
+            } else {
+                runtime::Executor prefill_executor(backend, workspace, compute_policy);
+                runtime::Graph prefill_graph = prefill_executor.build(step_context, prefill_logits);
+                prefill_graph.run();
+                accepted = accept_logits(prefill_logits.raw());
             }
-            step_context.materialize();
-            ggml_ops_ext::ops_backend_sched_graph_compute(guard.sched, prefill_graph);
-        } else {
-            try {
-                nn::Executor prefill_executor(backend, workspace, compute_policy);
-                prefill_executor.prepare(step_context, prefill_graph);
-                prefill_executor.compute(step_context, prefill_graph);
-            } catch (const std::exception& error) {
-                std::cerr << "[T2S] " << error.what() << "\n";
-                return {};
-            }
+        } catch (const std::exception& error) {
+            std::cerr << "[T2S] " << error.what() << "\n";
+            return {};
         }
-        if (!accept_logits(prefill_logits)) {
+        if (!accepted) {
             return generated_semantics;
         }
     }
 
     if (total_decoded < max_len && text_len + static_cast<int>(current_audio_ids.size()) < max_total_tokens) {
-        nn::Context decode_context(4 * 1024 * 1024, backend);
-        decode_context.set_compute_policy(compute_policy);
+        tensor::Context decode_context(backend, compute_policy);
         ggml_context* ctx_decode = decode_context.native_handle();
         ggml_tensor* ctrl = decode_scratch->decode_ctrl;
-        ggml_tensor* token_view = ggml_view_1d(ctx_decode, ctrl, 1, 0);
-        ggml_tensor* position_tensor = ggml_view_1d(ctx_decode, ctrl, 1, sizeof(int32_t));
-        ggml_tensor* length_tensor = ggml_view_1d(ctx_decode, ctrl, 1, 2 * sizeof(int32_t));
-        ggml_tensor* pe_idx_tensor = ggml_view_1d(ctx_decode, ctrl, 1, 3 * sizeof(int32_t));
-        ggml_tensor* position_embedding = ggml_get_rows(
-            ctx_decode, decode_scratch->audio_pe_table, pe_idx_tensor);
-        ggml_tensor* x = audio_embeddings(decode_context, token_view);
-        x = ggml_add(ctx_decode, x, position_embedding);
+        tensor::Tensor token_view = decode_context.wrap(
+            ggml_view_1d(ctx_decode, ctrl, 1, 0), {1});
+        tensor::Tensor position_tensor = decode_context.wrap(
+            ggml_view_1d(ctx_decode, ctrl, 1, sizeof(int32_t)), {1});
+        tensor::Tensor length_tensor = decode_context.wrap(
+            ggml_view_1d(ctx_decode, ctrl, 1, 2 * sizeof(int32_t)), {1});
+        tensor::Tensor pe_idx_tensor = decode_context.wrap(
+            ggml_view_1d(ctx_decode, ctrl, 1, 3 * sizeof(int32_t)), {1});
+        ggml_tensor* pe_raw = ggml_get_rows(
+            ctx_decode, decode_scratch->audio_pe_table, pe_idx_tensor.raw());
+        tensor::Tensor position_embedding = tensor::Tensor::from_ggml(
+            decode_context, pe_raw, {1, hidden_dim});
+        tensor::Tensor x = audio_embeddings(decode_context, token_view) + position_embedding;
         x = decoder.decode(
             decode_context, x, attention_cache, position_tensor, length_tensor);
-        ggml_tensor* logits = predict(decode_context, x);
-        ggml_cgraph* decode_graph = decode_context.build(logits);
-        ggml_ops_ext::assign_graph_uid(decode_graph);
-        nn::Executor decode_executor(backend, workspace, compute_policy);
-        decode_executor.prepare(decode_context, decode_graph);
-        decode_context.materialize();
+        tensor::Tensor logits = predict(decode_context, x);
+        runtime::Executor decode_executor(backend, workspace, compute_policy);
+        runtime::Graph decode_graph = decode_executor.build(
+            decode_context, logits, runtime::BuildOptions{.persistent = true});
 
         ggml_ops_ext::ops_backend_lane_guard lane_guard(backend);
 
@@ -500,13 +512,13 @@ std::vector<int32_t> T2SModel::forward(
                 ggml_backend_tensor_set_async(backend, ctrl, decode_scratch->ctrl_host_ptr, 0, 4 * sizeof(int32_t));
             }
             const enum ggml_status status = is_cpu_backend
-                ? ggml_backend_graph_compute(backend, decode_graph)
-                : ggml_backend_graph_compute_async(backend, decode_graph);
+                ? ggml_backend_graph_compute(backend, decode_graph.raw_graph())
+                : ggml_backend_graph_compute_async(backend, decode_graph.raw_graph());
             if (status != GGML_STATUS_SUCCESS) {
                 std::cerr << "[T2S] Error: decode graph compute failed.\n";
                 return {};
             }
-            if (!accept_logits(logits)) break;
+            if (!accept_logits(logits.raw())) break;
             if (on_step) on_step(total_decoded);
         }
     }
@@ -517,11 +529,10 @@ std::vector<int32_t> T2SModel::forward(
     return generated_semantics;
 }
 
-struct ggml_tensor* T2SModel::prefill(
-    nn::Context& step_context,
+tensor::Tensor T2SModel::prefill(
+    tensor::Context& step_context,
     T2SInputs& inputs,
     nn::KVCache& attention_cache,
-    struct ggml_cgraph* cgraph,
     int text_len,
     int audio_len,
     const std::vector<int32_t>& text_ids_vec,
@@ -530,89 +541,63 @@ struct ggml_tensor* T2SModel::prefill(
     std::vector<float>& text_pe_data,
     std::vector<float>& audio_pe_data,
     std::vector<float>& mask_data,
-    struct ggml_tensor* bert_features,
-    ggml_backend_t backend
+    struct ggml_tensor* bert_features
 ) {
     struct ggml_context* ctx_step = step_context.native_handle();
-    struct ggml_tensor* x = nullptr;
-    struct ggml_tensor* bert_features_local = nullptr;
-    struct ggml_tensor* text_ids_tensor_view = nullptr;
-    struct ggml_tensor* audio_ids_tensor_view = nullptr;
-    struct ggml_tensor* text_pe = nullptr;
-    struct ggml_tensor* audio_pe = nullptr;
-    struct ggml_tensor* mask = nullptr;
+    const int hidden_dim = metadata_hidden_dim > 0
+        ? metadata_hidden_dim : (n_heads * head_dim > 0 ? n_heads * head_dim : 512);
 
-    struct ggml_tensor* t_emb = nullptr;
-    struct ggml_tensor* text_fused = nullptr;
-    struct ggml_tensor* text_rep = nullptr;
-    struct ggml_tensor* audio_rep = nullptr;
+    temp_bert.resize(static_cast<size_t>(1024) * text_len);
+    if (bert_features->buffer) {
+        ggml_backend_tensor_get(bert_features, temp_bert.data(), 0, temp_bert.size() * sizeof(float));
+    } else if (bert_features->data) {
+        std::memcpy(temp_bert.data(), bert_features->data, temp_bert.size() * sizeof(float));
+    }
 
-    temp_bert.resize(1024 * text_len);
-        if (bert_features->buffer) {
-            ggml_backend_tensor_get(bert_features, temp_bert.data(), 0, temp_bert.size() * sizeof(float));
-        } else if (bert_features->data) {
-            std::memcpy(temp_bert.data(), bert_features->data, temp_bert.size() * sizeof(float));
-        }
+    // First step: Process prompt phones and prompt semantics entirely
+    inputs.write(inputs.bert_features, temp_bert.data(), temp_bert.size() * sizeof(float));
+    tensor::Tensor bert_features_local = tensor::Tensor::from_ggml(
+        step_context,
+        ggml_view_2d(ctx_step, inputs.bert_features, 1024, text_len, inputs.bert_features->nb[1], 0),
+        {text_len, 1024});
+    tensor::Tensor bert_proj_aligned = bert_proj(step_context, bert_features_local);
 
-        // First step: Process prompt phones and prompt semantics entirely
-        inputs.context.write(inputs.bert_features, temp_bert.data(), temp_bert.size());
+    inputs.write(inputs.text_ids, text_ids_vec.data(), static_cast<size_t>(text_len) * sizeof(int32_t));
+    tensor::Tensor text_ids_view = step_context.wrap(
+        ggml_view_1d(ctx_step, inputs.text_ids, text_len, 0), {text_len});
+    tensor::Tensor t_emb = word_embeddings(step_context, text_ids_view);
+    tensor::Tensor text_fused = t_emb + bert_proj_aligned;
 
-        bert_features_local = ggml_view_2d(ctx_step, inputs.bert_features, 1024, text_len, inputs.bert_features->nb[1], 0);
+    ensure_position_cache(text_len, std::max(1, audio_len));
+    text_pe_data.assign(text_position_cache.begin(), text_position_cache.begin() + text_len * hidden_dim);
+    tensor::Tensor text_pe = step_context.constant<float>(
+        "text_position", {text_len, hidden_dim}, text_pe_data);
+    tensor::Tensor text_rep = text_fused + text_pe;
 
-        struct ggml_tensor* bert_proj_aligned = bert_proj(step_context, bert_features_local);
+    tensor::Tensor x;
+    if (audio_len > 0) {
+        inputs.write(inputs.audio_ids, current_audio_ids.data(), static_cast<size_t>(audio_len) * sizeof(int32_t));
+        tensor::Tensor audio_ids_view = step_context.wrap(
+            ggml_view_1d(ctx_step, inputs.audio_ids, audio_len, 0), {audio_len});
+        tensor::Tensor a_emb = audio_embeddings(step_context, audio_ids_view);
 
-        // Text embeddings
-        inputs.context.write(inputs.text_ids, text_ids_vec.data(), text_len);
+        audio_pe_data.assign(audio_position_cache.begin(), audio_position_cache.begin() + audio_len * hidden_dim);
+        tensor::Tensor audio_pe = step_context.constant<float>(
+            "audio_position", {audio_len, hidden_dim}, audio_pe_data);
+        tensor::Tensor audio_rep = a_emb + audio_pe;
+        x = tensor::Tensor::cat({text_rep, audio_rep}, 0);
+    } else {
+        x = text_rep;
+    }
 
-        text_ids_tensor_view = ggml_view_1d(ctx_step, inputs.text_ids, text_len, 0);
-
-        t_emb = word_embeddings(step_context, text_ids_tensor_view);
-        text_fused = ggml_add(ctx_step, t_emb, bert_proj_aligned);
-
-        const int hidden_dim = metadata_hidden_dim > 0 ? metadata_hidden_dim : (n_heads * head_dim > 0 ? n_heads * head_dim : 512);
-        ensure_position_cache(text_len, std::max(1, audio_len));
-
-        text_pe_data.assign(text_position_cache.begin(), text_position_cache.begin() + text_len * hidden_dim);
-        text_pe = step_context.input<float>(
-            "text_position", {hidden_dim, text_len}, nn::data::borrow(text_pe_data));
-
-        text_rep = ggml_add(ctx_step, text_fused, text_pe);
-
-        if (audio_len > 0) {
-            // Audio embeddings
-            inputs.context.write(inputs.audio_ids, current_audio_ids.data(), audio_len);
-
-            audio_ids_tensor_view = ggml_view_1d(ctx_step, inputs.audio_ids, audio_len, 0);
-
-            struct ggml_tensor* a_emb = audio_embeddings(step_context, audio_ids_tensor_view);
-
-            audio_pe_data.assign(audio_position_cache.begin(), audio_position_cache.begin() + audio_len * hidden_dim);
-            audio_pe = step_context.input<float>(
-                "audio_position", {hidden_dim, audio_len}, nn::data::borrow(audio_pe_data));
-
-            audio_rep = ggml_add(ctx_step, a_emb, audio_pe);
-            x = ggml_concat(ctx_step, text_rep, audio_rep, 1);
-        } else {
-            x = text_rep;
-        }
-
-    int total_len = text_len + audio_len;
-
-    // Generate mask
+    const int total_len = text_len + audio_len;
     mask_data = compute_prefix_causal_mask(total_len, text_len, n_heads);
-    mask = step_context.input<float>(
-        "attention_mask", {total_len, total_len, n_heads}, nn::data::borrow(mask_data));
- 
-    int q_len = total_len;
- 
-    // Execute decoder stack
-    x = decoder.prefill(step_context, x, attention_cache, mask);
+    tensor::Tensor mask = step_context.constant<float>(
+        "attention_mask", {n_heads, total_len, total_len}, mask_data);
 
-    // Predict logits
-    struct ggml_tensor* last_token_rep = ggml_view_2d(ctx_step, x, hidden_dim, 1, x->nb[1], (q_len - 1) * x->nb[1]);
-    struct ggml_tensor* logits_tensor = predict(step_context, last_token_rep);
-    ggml_build_forward_expand(cgraph, logits_tensor);
-    return logits_tensor;
+    x = decoder.prefill(step_context, x, attention_cache, mask);
+    tensor::Tensor last_token_rep = x.slice(0, total_len - 1, total_len).contiguous();
+    return predict(step_context, last_token_rep);
 }
 
 int32_t T2SModel::sample_next_token(

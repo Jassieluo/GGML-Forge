@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include "io/fs.h"
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -438,7 +439,7 @@ void KokoroG2P::set_vocab(const std::unordered_map<std::string, int32_t>& vocab)
 
 bool KokoroG2P::load_resources(const std::string& resource_dir, std::string& error) {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::u8path(resource_dir);
+    const fs::path dir = io::utf8_to_path(resource_dir);
     if (!fs::exists(dir)) {
         error = "Kokoro resource directory does not exist: " + resource_dir;
         return false;

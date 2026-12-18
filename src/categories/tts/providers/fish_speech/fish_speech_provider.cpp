@@ -1,4 +1,5 @@
 #include "providers/fish_speech/provider.h"
+#include "io/fs.h"
 
 #include "domains/audio/transforms/resample.h"
 #include "categories/tts/shared/provider_utils.h"
@@ -7,6 +8,7 @@
 #include "providers/fish_speech/models/dac_codec.h"
 #include "providers/fish_speech/models/dual_ar.h"
 #include "ops/ops.h"
+#include "runtime/workspace.h"
 
 #include <algorithm>
 #include <cctype>
@@ -130,7 +132,7 @@ struct FishSpeechSharedState {
     ggml_backend_t lm_backend = nullptr;
     ggml_backend_t dac_backend = nullptr;
     ggml_backend_t dac_enc_backend = nullptr;
-    nn::WorkspacePool workspaces;
+    runtime::WorkspacePool workspaces;
     TTSCapabilities caps{};
     std::mutex mutex;
 
@@ -322,7 +324,7 @@ private:
         std::filesystem::path cache_file;
         if (!cache_dir.empty()) {
             const uint64_t key = tts::shared::fnv1a_hash(ref_audio_44k_.data(), ref_audio_44k_.size(), ref_text_);
-            cache_file = std::filesystem::u8path(cache_dir) / ("fish_ref_" + std::to_string(key) + ".bin");
+            cache_file = io::utf8_to_path(cache_dir) / ("fish_ref_" + std::to_string(key) + ".bin");
             if (std::filesystem::is_regular_file(cache_file)) {
                 std::ifstream in(cache_file, std::ios::binary | std::ios::ate);
                 if (in) {
@@ -462,9 +464,9 @@ std::shared_ptr<ITTSModel> load_model(
 ) {
     auto shared = std::make_shared<FishSpeechSharedState>();
 
-    const std::string tok_path = config.resolve_path(config.models.at("tokenizer")).u8string();
-    const std::string lm_path = config.resolve_path(config.models.at("lm")).u8string();
-    const std::string dac_path = config.resolve_path(config.models.at("dac")).u8string();
+    const std::string tok_path = io::path_to_utf8(config.resolve_path(config.models.at("tokenizer")));
+    const std::string lm_path = io::path_to_utf8(config.resolve_path(config.models.at("lm")));
+    const std::string dac_path = io::path_to_utf8(config.resolve_path(config.models.at("dac")));
 
     std::string tok_err;
     if (!shared->tokenizer.load_from_path(tok_path, tok_err)) {

@@ -1,4 +1,5 @@
 #include "providers/fish_speech/frontend/fish_tokenizer.h"
+#include "io/fs.h"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +15,7 @@
 namespace fish_speech {
 namespace {
 
-#include "../../qwen3_tts/frontend/unicode_tables.inc"
+#include "../../../../domains/text/tokenizers/unicode_tables.inc"
 
 inline bool in_ranges(uint32_t cp, const CodepointRange* ranges, size_t count) {
     size_t lo = 0;
@@ -107,7 +108,7 @@ void append_utf8(std::string& dst, uint32_t cp) {
 }
 
 bool read_file_bytes(const std::string& path, std::string& out, std::string& error) {
-    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+    std::ifstream in(io::utf8_to_path(path), std::ios::binary);
     if (!in) {
         error = "failed to open file: " + path;
         return false;
@@ -518,7 +519,7 @@ bool FishTokenizer::load_from_path(const std::string& path, std::string& error) 
     added_by_first_char_.clear();
     bpe_ranks_.clear();
 
-    std::filesystem::path p = std::filesystem::u8path(path);
+    std::filesystem::path p = io::utf8_to_path(path);
     if (std::filesystem::is_directory(p)) {
         p /= "tokenizer.json";
     }
@@ -526,7 +527,7 @@ bool FishTokenizer::load_from_path(const std::string& path, std::string& error) 
     init_byte_to_unicode();
 
     std::string body;
-    if (!read_file_bytes(p.u8string(), body, error)) return false;
+    if (!read_file_bytes(io::path_to_utf8(p), body, error)) return false;
 
     try {
         TokenizerJsonParser parser(body);
