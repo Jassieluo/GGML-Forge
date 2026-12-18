@@ -83,6 +83,15 @@ load but the relative gaps were reproducible.
 
 ## Known remaining gaps
 
+- GPU quantized convolution is also slower than F32 on the dev machine: CUDA
+  Conv1D 256x64 k3 Q4_0 ~0.032 ms vs F32 ~0.018 ms; SYCL ~0.42 ms vs ~0.23 ms.
+  Both backends dequantize the weights to F32 and run the same cuBLAS / oneMKL
+  GEMM, so the dequantization is pure overhead. A quantized GEMM would be
+  needed to beat F32.
+- The quantized conv benchmark used a single warm-up call; the first case on a
+  device (always Q4_0 Conv 256x64) measured ~6x slower than the same shape
+  later in the run (clock ramp / cuBLAS heuristic warm-up). The benchmark now
+  does three warm-up calls.
 - CPU quantized conv is still slower than F32 on the dev machine (e.g.
   Conv1D 256x64 k3: Q4_0 ~0.21 ms vs F32 ~0.13 ms). Profiling shows the MKL
   SGEMM on dequantized weights dominates (~60-190 us) while dequantization is

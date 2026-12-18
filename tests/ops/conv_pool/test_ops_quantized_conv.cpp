@@ -323,10 +323,15 @@ static bool run_benchmark_case(
     ggml_cgraph* graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, dst);
 
-    if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
-        ggml_backend_buffer_free(buffer);
-        ggml_free(ctx);
-        return false;
+    // A single warmup call is not enough: the first benchmark case on a device
+    // still includes clock ramp / cuBLAS heuristic warm-up and measured ~6x
+    // slower than the same shape later in the run.
+    for (int warmup = 0; warmup < 3; ++warmup) {
+        if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buffer);
+            ggml_free(ctx);
+            return false;
+        }
     }
     constexpr int iterations = 30;
     const auto start = std::chrono::steady_clock::now();
