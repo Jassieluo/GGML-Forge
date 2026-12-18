@@ -81,6 +81,25 @@ load but the relative gaps were reproducible.
 - **conv_nd position map** (`759314c`): replaced the per-position div/mod map
   build with nested spatial loops (~50 us -> ~12 us on 32x32x64 k3).
 
+## F16/BF16 conversion cost (found after the first audit pass)
+
+`ggml_fp16_to_fp32()` is a software bit-twiddling routine; the CPU conv kernels
+call it once per element. On the 256x64 k3 shapes this made F16 slower than
+F32 even though the F32 path has no conversion at all:
+
+- CPU conv1d F16/F16 weight tile build was ~200 us (as much as the ~170 us
+  MKL GEMM). The F16 weight is `[kW][C_in][C_out]`, so building the
+  `[oc][kW][C_in]` GEMM operand is a transpose. It now converts blocks of 64 ic
+  rows with the row converter and transposes `[C_in][kW] -> [kW][C_in]` in L1
+  (same for ConvTranspose1D `[kW][C_out][C_in]`).
+- conv_nd F16 forward fill was ~690 us (vs ~210 us F32) and weight decode
+  ~150 us (vs ~30 us). After switching to AVX2/F16C (`_cvtsh_ss`,
+  `_mm256_cvtph_ps` row converter in `f16_convert.h`) the fill is ~155 us and
+  the weight decode ~3 us; the forward benchmark went from ~1.04 ms to
+  ~0.56 ms (32x32x64 k3).
+- `ops_cpu_common.h` `read_val`/`write_val` now also use the F16C helpers, so
+  other CPU ops with F16 element loops benefit too.
+
 ## Known remaining gaps
 
 - GPU quantized convolution is also slower than F32 on the dev machine: CUDA

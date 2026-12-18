@@ -1,6 +1,7 @@
 #include "ops/ops.h"
 #include "ops/cpu.h"
 #include "matmul_f32.h"
+#include "f16_convert.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,7 +21,7 @@ float load_float(const ggml_tensor* tensor, size_t offset) {
     const char* data = static_cast<const char*>(tensor->data) + offset;
     switch (tensor->type) {
         case GGML_TYPE_F32: return *reinterpret_cast<const float*>(data);
-        case GGML_TYPE_F16: return ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(data));
+        case GGML_TYPE_F16: return ops_cpu_f16_to_f32(*reinterpret_cast<const ggml_fp16_t*>(data));
         case GGML_TYPE_BF16: return ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(data));
         default: return 0.0f;
     }
@@ -32,7 +33,7 @@ inline float load_activation(const ggml_tensor* tensor, size_t offset) {
     if constexpr (Type == GGML_TYPE_F32) {
         return *reinterpret_cast<const float*>(data);
     } else if constexpr (Type == GGML_TYPE_F16) {
-        return ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(data));
+        return ops_cpu_f16_to_f32(*reinterpret_cast<const ggml_fp16_t*>(data));
     } else {
         return ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(data));
     }
@@ -44,7 +45,7 @@ inline void store_activation(ggml_tensor* tensor, size_t offset, float value) {
     if constexpr (Type == GGML_TYPE_F32) {
         *reinterpret_cast<float*>(data) = value;
     } else if constexpr (Type == GGML_TYPE_F16) {
-        *reinterpret_cast<ggml_fp16_t*>(data) = ggml_fp32_to_fp16(value);
+        *reinterpret_cast<ggml_fp16_t*>(data) = ops_cpu_f32_to_f16(value);
     } else {
         *reinterpret_cast<ggml_bf16_t*>(data) = ggml_fp32_to_bf16(value);
     }
@@ -84,6 +85,10 @@ bool decode_weight_row(
         traits->to_float(row, output, row_elements);
         return true;
     }
+    if (weight->type == GGML_TYPE_F16 && weight->nb[0] == sizeof(ggml_fp16_t)) {
+        ops_cpu_f16_to_f32_row(reinterpret_cast<const ggml_fp16_t*>(row), output, row_elements);
+        return true;
+    }
     for (int64_t i = 0; i < row_elements; ++i) {
         output[i] = load_float(weight, static_cast<size_t>(row - static_cast<const char*>(weight->data)) + i * weight->nb[0]);
     }
@@ -98,6 +103,10 @@ bool decode_flattened_row(
         const ggml_type_traits* traits = ggml_get_type_traits(weight->type);
         if (!traits || !traits->to_float || row_elements % traits->blck_size != 0) return false;
         traits->to_float(row, output, row_elements);
+        return true;
+    }
+    if (weight->type == GGML_TYPE_F16 && weight->nb[0] == sizeof(ggml_fp16_t)) {
+        ops_cpu_f16_to_f32_row(reinterpret_cast<const ggml_fp16_t*>(row), output, row_elements);
         return true;
     }
     for (int64_t i = 0; i < row_elements; ++i) {

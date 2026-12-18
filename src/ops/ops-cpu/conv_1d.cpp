@@ -5,6 +5,7 @@
 #include "ggml-common.h"
 #include "quantized_block_avx2.h"
 #include "matmul_f32.h"
+#include "f16_convert.h"
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
@@ -95,7 +96,7 @@ static inline void pack_conv1d_input_rows(
                     const char* input_ptr = static_cast<const char*>(x->data) +
                         b * x->nb[2] + global_ic * x->nb[1] + iw * x->nb[0];
                     row[local_ic] = x->type == GGML_TYPE_F16
-                        ? ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(input_ptr))
+                        ? ops_cpu_f16_to_f32(*reinterpret_cast<const ggml_fp16_t*>(input_ptr))
                         : *reinterpret_cast<const float*>(input_ptr);
                 }
             }
@@ -140,7 +141,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
             if (bias->type == GGML_TYPE_F32) {
                 val = *(const float *)((const char *)bias->data + oc * bias->nb[0]);
             } else if (bias->type == GGML_TYPE_F16) {
-                val = ggml_fp16_to_fp32(*(const ggml_fp16_t *)((const char *)bias->data + oc * bias->nb[0]));
+                val = ops_cpu_f16_to_f32(*(const ggml_fp16_t *)((const char *)bias->data + oc * bias->nb[0]));
             }
             bias_vec[oc] = val;
         }
@@ -179,6 +180,45 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                 const int64_t cur_oc = std::min<int64_t>(oc_tile, C_out_group - oc_off);
                 const int64_t oc_begin = group_oc_begin + oc_off;
 
+                const size_t w_elem_size = ggml_type_size(w->type);
+                const bool packed_half_weight =
+                    !quantized && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) &&
+                    w->nb[0] == w_elem_size && w->nb[1] == (size_t)kW * w_elem_size &&
+                    w->nb[2] == (size_t)kW * C_in_group * w_elem_size;
+                if (packed_half_weight) {
+                    // Contiguous [kW][C_in][C_out] weight: convert a block of ic rows
+                    // at once with the row converter, then transpose [C_in][kW] ->
+                    // [kW][C_in] inside L1 instead of a scalar strided gather per
+                    // element (the old path took ~200 us for 256x64 k3, as much as
+                    // the matmul itself).
+                    constexpr int64_t ic_block = 64;
+                    #pragma omp parallel num_threads(omp_threads)
+                    {
+                        std::vector<float> tmp((size_t)ic_block * kW);
+                        #pragma omp for schedule(static)
+                        for (int64_t local_oc = 0; local_oc < cur_oc; ++local_oc) {
+                            const int64_t oc = oc_begin + local_oc;
+                            const char* src_oc = static_cast<const char*>(w->data) + (size_t)oc * w->nb[2];
+                            float* dst_oc = W_tile.data() + (size_t)local_oc * kW * C_in_group;
+                            for (int64_t ic0 = 0; ic0 < C_in_group; ic0 += ic_block) {
+                                const int64_t n = std::min<int64_t>(ic_block, C_in_group - ic0);
+                                const int64_t count = n * kW;
+                                const char* src = src_oc + (size_t)ic0 * kW * w_elem_size;
+                                if (w->type == GGML_TYPE_F16) {
+                                    ops_cpu_f16_to_f32_row(
+                                        reinterpret_cast<const ggml_fp16_t*>(src), tmp.data(), count);
+                                } else {
+                                    ggml_bf16_to_fp32_row(
+                                        reinterpret_cast<const ggml_bf16_t*>(src), tmp.data(), count);
+                                }
+                                for (int64_t kw = 0; kw < kW; ++kw) {
+                                    float* d = dst_oc + kw * C_in_group + ic0;
+                                    for (int64_t i = 0; i < n; ++i) d[i] = tmp[(size_t)i * kW + kw];
+                                }
+                            }
+                        }
+                    }
+                } else {
                 #pragma omp parallel for collapse(2) num_threads(omp_threads)
                 for (int64_t local_oc = 0; local_oc < cur_oc; ++local_oc) {
                     for (int64_t kw = 0; kw < kW; ++kw) {
@@ -203,11 +243,12 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                         } else {
                             for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
                                 const size_t offset = oc * w->nb[2] + local_ic * w->nb[1] + kw * w->nb[0];
-                                dst_row[local_ic] = ggml_fp16_to_fp32(
+                                dst_row[local_ic] = ops_cpu_f16_to_f32(
                                     *reinterpret_cast<const ggml_fp16_t*>(static_cast<const char*>(w->data) + offset));
                             }
                         }
                     }
+                }
                 }
 
                 for (int64_t b = 0; b < batch; ++b) {
@@ -236,7 +277,6 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                             cur_l, cur_oc, K_dim,
                             A_col.data(), W_tile.data(), C_out_buf.data(),
                             omp_threads);
-
                         #pragma omp parallel for num_threads(omp_threads)
                         for (int64_t local_oc = 0; local_oc < cur_oc; ++local_oc) {
                             const int64_t oc = oc_begin + local_oc;
@@ -246,7 +286,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                                 const float val = C_out_buf[(size_t)t * cur_oc + local_oc] + bias_val;
                                 char* ptr = dst_row + (ow_start + t) * dst->nb[0];
                                 if (dst->type == GGML_TYPE_F16) {
-                                    *reinterpret_cast<ggml_fp16_t*>(ptr) = ggml_fp32_to_fp16(val);
+                                    *reinterpret_cast<ggml_fp16_t*>(ptr) = ops_cpu_f32_to_f16(val);
                                 } else {
                                     *reinterpret_cast<float*>(ptr) = val;
                                 }
@@ -300,7 +340,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                             char* output_ptr = static_cast<char*>(dst->data) +
                                 b * dst->nb[2] + oc * dst->nb[1] + ow * dst->nb[0];
                             if (dst->type == GGML_TYPE_F16) {
-                                *reinterpret_cast<ggml_fp16_t*>(output_ptr) = ggml_fp32_to_fp16(sums[t]);
+                                *reinterpret_cast<ggml_fp16_t*>(output_ptr) = ops_cpu_f32_to_f16(sums[t]);
                             } else {
                                 *reinterpret_cast<float*>(output_ptr) = sums[t];
                             }
@@ -342,7 +382,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                             } else {
                                 for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
                                     const size_t offset = oc * w->nb[2] + local_ic * w->nb[1] + kw * w->nb[0];
-                                    decoded_row[local_ic] = ggml_fp16_to_fp32(
+                                    decoded_row[local_ic] = ops_cpu_f16_to_f32(
                                         *reinterpret_cast<const ggml_fp16_t*>(static_cast<const char*>(w->data) + offset));
                                 }
                             }
@@ -392,7 +432,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                                     char* output_ptr = static_cast<char*>(dst->data) + b * dst->nb[2] +
                                                        oc * dst->nb[1] + ow * dst->nb[0];
                                     if (dst->type == GGML_TYPE_F16) {
-                                        *reinterpret_cast<ggml_fp16_t*>(output_ptr) = ggml_fp32_to_fp16(value);
+                                        *reinterpret_cast<ggml_fp16_t*>(output_ptr) = ops_cpu_f32_to_f16(value);
                                     } else {
                                         *reinterpret_cast<float*>(output_ptr) = value;
                                     }
@@ -437,7 +477,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                             int64_t global_ic = g * C_in_group + ic;
                             size_t offset = b * x->nb[2] + global_ic * x->nb[1] + iw * x->nb[0];
                             if (x->type == GGML_TYPE_F16) {
-                                x_transposed[iw * C_in_group + ic] = ggml_fp16_to_fp32(*(const ggml_fp16_t *)((const char *)x->data + offset));
+                                x_transposed[iw * C_in_group + ic] = ops_cpu_f16_to_f32(*(const ggml_fp16_t *)((const char *)x->data + offset));
                             } else {
                                 x_transposed[iw * C_in_group + ic] = *(const float *)((const char *)x->data + offset);
                             }
@@ -487,10 +527,10 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                                     }
                                 }
                                 if (dst->type == GGML_TYPE_F16) {
-                                    *(ggml_fp16_t *)((char *)dst->data + (oc + 0) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum0 + bias_vec[oc + 0]);
-                                    *(ggml_fp16_t *)((char *)dst->data + (oc + 1) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum1 + bias_vec[oc + 1]);
-                                    *(ggml_fp16_t *)((char *)dst->data + (oc + 2) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum2 + bias_vec[oc + 2]);
-                                    *(ggml_fp16_t *)((char *)dst->data + (oc + 3) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum3 + bias_vec[oc + 3]);
+                                    *(ggml_fp16_t *)((char *)dst->data + (oc + 0) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum0 + bias_vec[oc + 0]);
+                                    *(ggml_fp16_t *)((char *)dst->data + (oc + 1) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum1 + bias_vec[oc + 1]);
+                                    *(ggml_fp16_t *)((char *)dst->data + (oc + 2) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum2 + bias_vec[oc + 2]);
+                                    *(ggml_fp16_t *)((char *)dst->data + (oc + 3) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum3 + bias_vec[oc + 3]);
                                 } else {
                                     *(float *)((char *)dst->data + (oc + 0) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = sum0 + bias_vec[oc + 0];
                                     *(float *)((char *)dst->data + (oc + 1) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = sum1 + bias_vec[oc + 1];
@@ -518,7 +558,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                                         }
                                     }
                                     if (dst->type == GGML_TYPE_F16) {
-                                        *(ggml_fp16_t *)((char *)dst->data + soc * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum + bias_vec[soc]);
+                                        *(ggml_fp16_t *)((char *)dst->data + soc * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum + bias_vec[soc]);
                                     } else {
                                         *(float *)((char *)dst->data + soc * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = sum + bias_vec[soc];
                                     }
@@ -541,7 +581,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                         int64_t global_ic = g * C_in_group + ic;
                         size_t offset = b * x->nb[2] + global_ic * x->nb[1] + iw * x->nb[0];
                         if (x->type == GGML_TYPE_F16) {
-                            x_transposed[iw * C_in_group + ic] = ggml_fp16_to_fp32(*(const ggml_fp16_t *)((const char *)x->data + offset));
+                            x_transposed[iw * C_in_group + ic] = ops_cpu_f16_to_f32(*(const ggml_fp16_t *)((const char *)x->data + offset));
                         } else {
                             x_transposed[iw * C_in_group + ic] = *(const float *)((const char *)x->data + offset);
                         }
@@ -592,10 +632,10 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                                 }
                             }
                             if (dst->type == GGML_TYPE_F16) {
-                                *(ggml_fp16_t *)((char *)dst->data + (oc + 0) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum0 + bias_vec[oc + 0]);
-                                *(ggml_fp16_t *)((char *)dst->data + (oc + 1) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum1 + bias_vec[oc + 1]);
-                                *(ggml_fp16_t *)((char *)dst->data + (oc + 2) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum2 + bias_vec[oc + 2]);
-                                *(ggml_fp16_t *)((char *)dst->data + (oc + 3) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum3 + bias_vec[oc + 3]);
+                                *(ggml_fp16_t *)((char *)dst->data + (oc + 0) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum0 + bias_vec[oc + 0]);
+                                *(ggml_fp16_t *)((char *)dst->data + (oc + 1) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum1 + bias_vec[oc + 1]);
+                                *(ggml_fp16_t *)((char *)dst->data + (oc + 2) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum2 + bias_vec[oc + 2]);
+                                *(ggml_fp16_t *)((char *)dst->data + (oc + 3) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum3 + bias_vec[oc + 3]);
                             } else {
                                 *(float *)((char *)dst->data + (oc + 0) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = sum0 + bias_vec[oc + 0];
                                 *(float *)((char *)dst->data + (oc + 1) * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = sum1 + bias_vec[oc + 1];
@@ -623,7 +663,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                                     }
                                 }
                                 if (dst->type == GGML_TYPE_F16) {
-                                    *(ggml_fp16_t *)((char *)dst->data + soc * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ggml_fp32_to_fp16(sum + bias_vec[soc]);
+                                    *(ggml_fp16_t *)((char *)dst->data + soc * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = ops_cpu_f32_to_f16(sum + bias_vec[soc]);
                                 } else {
                                     *(float *)((char *)dst->data + soc * dst->nb[1] + b * dst->nb[2] + ow * dst->nb[0]) = sum + bias_vec[soc];
                                 }
