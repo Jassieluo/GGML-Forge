@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -55,6 +57,18 @@ ggml_tensor* reshape_raw_to_ggml_4d(
     ggml_context* ctx, ggml_tensor* raw, int64_t d0, int64_t d1, int64_t d2, int64_t d3
 ) {
     return ggml_reshape_4d(ctx, raw, d3, d2, d1, d0);
+}
+
+ggml_tensor* repeat_axis_raw(
+    ggml_context* gctx, ggml_tensor* raw, const Shape& cur, size_t axis, int64_t count
+) {
+    int64_t outer = 1;
+    int64_t inner = 1;
+    for (size_t i = 0; i < axis; ++i) outer *= cur[i];
+    for (size_t i = axis + 1; i < cur.size(); ++i) inner *= cur[i];
+    const int64_t extent = cur[axis];
+    ggml_tensor* r3 = ggml_reshape_3d(gctx, raw, inner, extent, outer);
+    return ggml_repeat_4d(gctx, r3, inner, extent * count, outer, 1);
 }
 
 Tensor resolve_binary_shapes(const Tensor& a, const Tensor& b, int op_kind) {
@@ -118,16 +132,6 @@ Tensor resolve_binary_shapes(const Tensor& a, const Tensor& b, int op_kind) {
     Shape cout = out_shape;
     coalesce(ca, cb, cout);
 
-    auto expand_axis = [&](ggml_tensor* raw, const Shape& cur, size_t axis, int64_t target_ext) -> ggml_tensor* {
-        int64_t outer = 1;
-        int64_t inner = 1;
-        for (size_t i = 0; i < axis; ++i) outer *= cur[i];
-        for (size_t i = axis + 1; i < cur.size(); ++i) inner *= cur[i];
-        ggml_context* gctx = ctx.native_handle();
-        ggml_tensor* r3 = ggml_reshape_3d(gctx, raw, inner, 1, outer);
-        return ggml_repeat_4d(gctx, r3, inner, target_ext, outer, 1);
-    };
-
     while (cout.size() > GGML_MAX_DIMS) {
         size_t axis = 0;
         for (size_t i = 0; i < cout.size(); ++i) {
@@ -137,10 +141,10 @@ Tensor resolve_binary_shapes(const Tensor& a, const Tensor& b, int op_kind) {
             }
         }
         if (ca[axis] == 1 && cout[axis] > 1) {
-            ra = expand_axis(ra, ca, axis, cout[axis]);
+            ra = repeat_axis_raw(ctx.native_handle(), ra, ca, axis, cout[axis]);
             ca[axis] = cout[axis];
         } else {
-            rb = expand_axis(rb, cb, axis, cout[axis]);
+            rb = repeat_axis_raw(ctx.native_handle(), rb, cb, axis, cout[axis]);
             cb[axis] = cout[axis];
         }
         coalesce(ca, cb, cout);
@@ -284,6 +288,12 @@ Tensor Tensor::contiguous() const {
         return *this;
     }
     ggml_tensor* c = ggml_cont(ctx.native_handle(), raw_);
+    return Tensor(&ctx, c, shape_, true);
+}
+
+Tensor Tensor::clone() const {
+    Context& ctx = require_ctx("tensor::Tensor::clone");
+    ggml_tensor* c = ggml_dup(ctx.native_handle(), contiguous().raw());
     return Tensor(&ctx, c, shape_, true);
 }
 
@@ -440,6 +450,44 @@ Tensor Tensor::flatten(int start_dim, int end_dim) const {
     return reshape(std::move(next));
 }
 
+Tensor Tensor::unflatten(int dim, Shape sizes) const {
+    (void)require_ctx("tensor::Tensor::unflatten");
+    const int d = normalize_dim(dim);
+    if (sizes.empty()) {
+        throw std::invalid_argument("tensor::Tensor::unflatten: sizes cannot be empty");
+    }
+    const int64_t extent = shape_[static_cast<size_t>(d)];
+    int infer_idx = -1;
+    int64_t known_prod = 1;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (sizes[i] == -1) {
+            if (infer_idx != -1) {
+                throw std::invalid_argument("tensor::Tensor::unflatten: only one -1 dimension allowed");
+            }
+            infer_idx = static_cast<int>(i);
+        } else if (sizes[i] <= 0) {
+            throw std::invalid_argument("tensor::Tensor::unflatten: sizes must be positive or -1");
+        } else {
+            known_prod *= sizes[i];
+        }
+    }
+    if (infer_idx != -1) {
+        if (extent % known_prod != 0) {
+            throw std::invalid_argument("tensor::Tensor::unflatten: dimension is not divisible by sizes");
+        }
+        sizes[static_cast<size_t>(infer_idx)] = extent / known_prod;
+    } else if (known_prod != extent) {
+        throw std::invalid_argument("tensor::Tensor::unflatten: product of sizes does not match dimension");
+    }
+
+    Shape next;
+    next.reserve(shape_.size() - 1 + sizes.size());
+    for (int i = 0; i < d; ++i) next.push_back(shape_[static_cast<size_t>(i)]);
+    next.insert(next.end(), sizes.begin(), sizes.end());
+    for (int i = d + 1; i < ndim(); ++i) next.push_back(shape_[static_cast<size_t>(i)]);
+    return reshape(std::move(next));
+}
+
 Tensor Tensor::transpose(int dim0, int dim1) const {
     const int d0 = normalize_dim(dim0);
     const int d1 = normalize_dim(dim1);
@@ -447,6 +495,47 @@ Tensor Tensor::transpose(int dim0, int dim1) const {
     Shape order(static_cast<size_t>(ndim()));
     std::iota(order.begin(), order.end(), 0);
     std::swap(order[static_cast<size_t>(d0)], order[static_cast<size_t>(d1)]);
+    return permute(order);
+}
+
+Tensor Tensor::t() const {
+    (void)require_ctx("tensor::Tensor::t");
+    if (ndim() > 2) {
+        throw std::invalid_argument("tensor::Tensor::t: expects a tensor with <= 2 dimensions");
+    }
+    if (ndim() <= 1) {
+        return *this;
+    }
+    return transpose(0, 1);
+}
+
+Tensor Tensor::mT() const {
+    (void)require_ctx("tensor::Tensor::mT");
+    if (ndim() < 2) {
+        throw std::invalid_argument("tensor::Tensor::mT: expects a tensor with at least 2 dimensions");
+    }
+    return transpose(-2, -1);
+}
+
+Tensor Tensor::movedim(int source, int destination) const {
+    (void)require_ctx("tensor::Tensor::movedim");
+    const int n = ndim();
+    if (n == 0) {
+        throw std::out_of_range("tensor::Tensor::movedim: cannot move dimensions on 0D tensor");
+    }
+    const int src = normalize_dim(source);
+    const int dst = normalize_dim(destination);
+    if (src == dst) {
+        return *this;
+    }
+    Shape order;
+    order.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        if (i != src) {
+            order.push_back(i);
+        }
+    }
+    order.insert(order.begin() + dst, src);
     return permute(order);
 }
 
@@ -510,7 +599,9 @@ Tensor Tensor::permute(const Shape& raw_order) const {
     if (m <= GGML_MAX_DIMS) {
         ggml_context* gctx = ctx.native_handle();
         std::array<int64_t, 4> pt4 = {1, 1, 1, 1};
-        for (int i = 0; i < m; ++i) pt4[static_cast<size_t>(i)] = compact_src[static_cast<size_t>(i)];
+        for (int i = 0; i < m; ++i) {
+            pt4[static_cast<size_t>(GGML_MAX_DIMS - m + i)] = compact_src[static_cast<size_t>(i)];
+        }
         ggml_tensor* r4 = reshape_raw_to_ggml_4d(gctx, cur, pt4[0], pt4[1], pt4[2], pt4[3]);
 
         int ax[4] = {0, 1, 2, 3};
@@ -549,21 +640,112 @@ Tensor Tensor::permute(const Shape& raw_order) const {
     return Tensor(&ctx, cur, std::move(target_shape), true);
 }
 
-Tensor Tensor::slice(int dim, int64_t start, int64_t end) const {
+Tensor Tensor::expand(Shape sizes) const {
+    Context& ctx = require_ctx("tensor::Tensor::expand");
+    if (sizes.size() < shape_.size()) {
+        throw std::invalid_argument("tensor::Tensor::expand: target rank must be >= tensor rank");
+    }
+    const size_t out_rank = sizes.size();
+    const size_t pad_len = out_rank - shape_.size();
+    Shape padded(out_rank, 1);
+    for (size_t i = 0; i < shape_.size(); ++i) {
+        padded[pad_len + i] = shape_[i];
+    }
+
+    Shape out_shape(out_rank, 1);
+    for (size_t i = 0; i < out_rank; ++i) {
+        if (sizes[i] == -1) {
+            if (i < pad_len) {
+                throw std::invalid_argument("tensor::Tensor::expand: cannot use -1 for a prepended dimension");
+            }
+            out_shape[i] = padded[i];
+        } else if (sizes[i] <= 0) {
+            throw std::invalid_argument("tensor::Tensor::expand: expanded sizes must be positive");
+        } else if (padded[i] != sizes[i] && padded[i] != 1) {
+            throw std::invalid_argument(
+                "tensor::Tensor::expand: non-singleton dimension cannot be expanded to different size");
+        } else {
+            out_shape[i] = sizes[i];
+        }
+    }
+
+    if (out_shape == shape_) {
+        return *this;
+    }
+
+    Shape cur_shape = padded;
+    ggml_tensor* cur = contiguous().raw();
+    ggml_context* gctx = ctx.native_handle();
+    for (size_t i = 0; i < out_rank; ++i) {
+        if (cur_shape[i] == 1 && out_shape[i] > 1) {
+            cur = repeat_axis_raw(gctx, cur, cur_shape, i, out_shape[i]);
+            cur_shape[i] = out_shape[i];
+        }
+    }
+    return Tensor(&ctx, cur, std::move(out_shape), true);
+}
+
+Tensor Tensor::expand_as(const Tensor& other) const {
+    if (!other.defined()) {
+        throw std::invalid_argument("tensor::Tensor::expand_as: other tensor is undefined");
+    }
+    return expand(other.shape());
+}
+
+Tensor Tensor::repeat(Shape repeats) const {
+    Context& ctx = require_ctx("tensor::Tensor::repeat");
+    if (repeats.size() < shape_.size()) {
+        throw std::invalid_argument("tensor::Tensor::repeat: repeats rank must be >= tensor rank");
+    }
+    const size_t out_rank = repeats.size();
+    const size_t pad_len = out_rank - shape_.size();
+    Shape cur_shape(out_rank, 1);
+    for (size_t i = 0; i < shape_.size(); ++i) {
+        cur_shape[pad_len + i] = shape_[i];
+    }
+
+    Shape out_shape(out_rank, 1);
+    for (size_t i = 0; i < out_rank; ++i) {
+        if (repeats[i] <= 0) {
+            throw std::invalid_argument("tensor::Tensor::repeat: repeat counts must be positive");
+        }
+        out_shape[i] = cur_shape[i] * repeats[i];
+    }
+
+    if (out_shape == shape_) {
+        return *this;
+    }
+
+    ggml_tensor* cur = contiguous().raw();
+    ggml_context* gctx = ctx.native_handle();
+    for (size_t i = 0; i < out_rank; ++i) {
+        if (repeats[i] > 1) {
+            cur = repeat_axis_raw(gctx, cur, cur_shape, i, repeats[i]);
+            cur_shape[i] = out_shape[i];
+        }
+    }
+    return Tensor(&ctx, cur, std::move(out_shape), true);
+}
+
+Tensor Tensor::slice(int dim, int64_t start, int64_t end, int64_t step) const {
     Context& ctx = require_ctx("tensor::Tensor::slice");
+    if (step <= 0) {
+        throw std::invalid_argument("tensor::Tensor::slice: step must be positive");
+    }
     const int d = normalize_dim(dim);
     const int64_t extent = shape_[static_cast<size_t>(d)];
     if (start < 0) start += extent;
     if (end < 0) end += extent;
     start = std::clamp<int64_t>(start, 0, extent);
     end = std::clamp<int64_t>(end, start, extent);
-    const int64_t slice_len = end - start;
-    if (slice_len <= 0) {
+    const int64_t span = end - start;
+    if (span <= 0) {
         throw std::invalid_argument("tensor::Tensor::slice: empty slices are not supported in ggml");
     }
-    if (start == 0 && slice_len == extent) {
+    if (start == 0 && end == extent && step == 1) {
         return *this;
     }
+    const int64_t slice_len = (span + step - 1) / step;
 
     int64_t outer = 1, inner = 1;
     for (int i = 0; i < d; ++i) outer *= shape_[static_cast<size_t>(i)];
@@ -572,12 +754,64 @@ Tensor Tensor::slice(int dim, int64_t start, int64_t end) const {
     ggml_context* gctx = ctx.native_handle();
     ggml_tensor* t3 = ggml_reshape_3d(gctx, contiguous().raw(), inner, extent, outer);
     const size_t offset = static_cast<size_t>(start) * t3->nb[1];
-    ggml_tensor* view3 = ggml_view_3d(gctx, t3, inner, slice_len, outer, t3->nb[1], t3->nb[2], offset);
+    ggml_tensor* view3 = ggml_view_3d(
+        gctx, t3, inner, slice_len, outer, t3->nb[1] * static_cast<size_t>(step), t3->nb[2], offset);
     ggml_tensor* out = ggml_cont(gctx, view3);
 
     Shape next = shape_;
     next[static_cast<size_t>(d)] = slice_len;
     return Tensor(&ctx, out, std::move(next), true);
+}
+
+Tensor Tensor::narrow(int dim, int64_t start, int64_t length) const {
+    (void)require_ctx("tensor::Tensor::narrow");
+    if (length <= 0) {
+        throw std::invalid_argument("tensor::Tensor::narrow: length must be positive");
+    }
+    const int d = normalize_dim(dim);
+    const int64_t extent = shape_[static_cast<size_t>(d)];
+    if (start < 0) start += extent;
+    if (start < 0 || start + length > extent) {
+        throw std::out_of_range("tensor::Tensor::narrow: slice bounds out of range");
+    }
+    return slice(d, start, start + length);
+}
+
+Tensor Tensor::select(int dim, int64_t index) const {
+    (void)require_ctx("tensor::Tensor::select");
+    const int d = normalize_dim(dim);
+    const int64_t extent = shape_[static_cast<size_t>(d)];
+    if (index < 0) index += extent;
+    if (index < 0 || index >= extent) {
+        throw std::out_of_range("tensor::Tensor::select: index out of range");
+    }
+    return slice(d, index, index + 1).squeeze(d);
+}
+
+Tensor Tensor::index_select(int dim, const Tensor& index) const {
+    check_same_context(*this, index, "tensor::Tensor::index_select");
+    Context& ctx = require_ctx("tensor::Tensor::index_select");
+    const int d = normalize_dim(dim);
+    if (index.ndim() != 1 || index.numel() <= 0 || index.dtype() != GGML_TYPE_I32) {
+        throw std::invalid_argument(
+            "tensor::Tensor::index_select: index must be a non-empty 1D I32 tensor");
+    }
+    const int64_t extent = shape_[static_cast<size_t>(d)];
+    const int64_t k = index.size(0);
+    int64_t outer = 1, inner = 1;
+    for (int i = 0; i < d; ++i) outer *= shape_[static_cast<size_t>(i)];
+    for (int i = d + 1; i < ndim(); ++i) inner *= shape_[static_cast<size_t>(i)];
+
+    ggml_context* gctx = ctx.native_handle();
+    ggml_tensor* a3 = ggml_reshape_3d(gctx, contiguous().raw(), inner, extent, outer);
+    ggml_tensor* idx_raw = index.as_ggml_1d();
+    if (outer > 1) {
+        idx_raw = ggml_repeat_4d(gctx, idx_raw, k, outer, 1, 1);
+    }
+    ggml_tensor* res = ggml_get_rows(gctx, a3, idx_raw);
+    Shape out_shape = shape_;
+    out_shape[static_cast<size_t>(d)] = k;
+    return Tensor(&ctx, res, std::move(out_shape), true);
 }
 
 std::vector<Tensor> Tensor::chunk(int chunks, int dim) const {
@@ -587,16 +821,120 @@ std::vector<Tensor> Tensor::chunk(int chunks, int dim) const {
     }
     const int d = normalize_dim(dim);
     const int64_t extent = shape_[static_cast<size_t>(d)];
-    if (extent % chunks != 0) {
-        throw std::invalid_argument("tensor::Tensor::chunk: dimension is not evenly divisible by chunks");
-    }
-    const int64_t step = extent / chunks;
+    const int64_t step = (extent + chunks - 1) / chunks;
     std::vector<Tensor> parts;
     parts.reserve(static_cast<size_t>(chunks));
-    for (int i = 0; i < chunks; ++i) {
-        parts.push_back(slice(d, static_cast<int64_t>(i) * step, static_cast<int64_t>(i + 1) * step));
+    for (int64_t start = 0; start < extent; start += step) {
+        parts.push_back(slice(d, start, std::min(start + step, extent)));
     }
     return parts;
+}
+
+std::vector<Tensor> Tensor::split(int64_t split_size, int dim) const {
+    (void)require_ctx("tensor::Tensor::split");
+    if (split_size <= 0) {
+        throw std::invalid_argument("tensor::Tensor::split: split_size must be positive");
+    }
+    const int d = normalize_dim(dim);
+    const int64_t extent = shape_[static_cast<size_t>(d)];
+    std::vector<Tensor> parts;
+    for (int64_t start = 0; start < extent; start += split_size) {
+        parts.push_back(slice(d, start, std::min(start + split_size, extent)));
+    }
+    return parts;
+}
+
+std::vector<Tensor> Tensor::split(const std::vector<int64_t>& sections, int dim) const {
+    (void)require_ctx("tensor::Tensor::split");
+    if (sections.empty()) {
+        throw std::invalid_argument("tensor::Tensor::split: sections cannot be empty");
+    }
+    const int d = normalize_dim(dim);
+    const int64_t extent = shape_[static_cast<size_t>(d)];
+    int64_t total = 0;
+    for (int64_t sec : sections) {
+        if (sec <= 0) {
+            throw std::invalid_argument("tensor::Tensor::split: section sizes must be positive");
+        }
+        total += sec;
+    }
+    if (total != extent) {
+        throw std::invalid_argument("tensor::Tensor::split: sections do not sum to dimension extent");
+    }
+    std::vector<Tensor> parts;
+    parts.reserve(sections.size());
+    int64_t offset = 0;
+    for (int64_t sec : sections) {
+        parts.push_back(slice(d, offset, offset + sec));
+        offset += sec;
+    }
+    return parts;
+}
+
+std::vector<Tensor> Tensor::unbind(int dim) const {
+    (void)require_ctx("tensor::Tensor::unbind");
+    const int d = normalize_dim(dim);
+    const int64_t extent = shape_[static_cast<size_t>(d)];
+    std::vector<Tensor> parts;
+    parts.reserve(static_cast<size_t>(extent));
+    for (int64_t i = 0; i < extent; ++i) {
+        parts.push_back(select(d, i));
+    }
+    return parts;
+}
+
+Tensor Tensor::roll(int64_t shift, int dim) const {
+    (void)require_ctx("tensor::Tensor::roll");
+    const int d = normalize_dim(dim);
+    const int64_t extent = shape_[static_cast<size_t>(d)];
+    if (extent <= 1) {
+        return *this;
+    }
+    int64_t s = shift % extent;
+    if (s < 0) s += extent;
+    if (s == 0) {
+        return *this;
+    }
+    const int64_t split_at = extent - s;
+    return Tensor::cat({slice(d, split_at, extent), slice(d, 0, split_at)}, d);
+}
+
+Tensor Tensor::flip(const std::vector<int>& dims) const {
+    Context& ctx = require_ctx("tensor::Tensor::flip");
+    if (dims.empty()) {
+        return contiguous();
+    }
+    const int n = ndim();
+    std::vector<bool> seen(static_cast<size_t>(n), false);
+    std::vector<int> norm_dims;
+    norm_dims.reserve(dims.size());
+    for (int raw_d : dims) {
+        const int d = normalize_dim(raw_d);
+        if (seen[static_cast<size_t>(d)]) {
+            throw std::invalid_argument("tensor::Tensor::flip: duplicate dimension in dims");
+        }
+        seen[static_cast<size_t>(d)] = true;
+        norm_dims.push_back(d);
+    }
+
+    const ggml_type orig_dtype = dtype();
+    Tensor cur = *this;
+    for (int d : norm_dims) {
+        const int64_t extent = cur.size(d);
+        if (extent <= 1) {
+            continue;
+        }
+        std::vector<int32_t> rev(static_cast<size_t>(extent));
+        for (int64_t i = 0; i < extent; ++i) {
+            rev[static_cast<size_t>(i)] = static_cast<int32_t>(extent - 1 - i);
+        }
+        const Tensor idx = ctx.constant<int32_t>("", {extent}, rev);
+        cur = cur.index_select(d, idx);
+    }
+    if (cur.dtype() != orig_dtype) {
+        cur = cur.cast(orig_dtype);
+    }
+    return cur.contiguous();
 }
 
 Tensor Tensor::cat(const std::vector<Tensor>& tensors, int dim) {
@@ -637,6 +975,25 @@ Tensor Tensor::cat(const std::vector<Tensor>& tensors, int dim) {
     return Tensor(&ctx, acc, std::move(out_shape), true);
 }
 
+Tensor Tensor::stack(const std::vector<Tensor>& tensors, int dim) {
+    if (tensors.empty()) {
+        throw std::invalid_argument("tensor::Tensor::stack: empty tensor list");
+    }
+    const Tensor& first = tensors.front();
+    (void)first.require_ctx("tensor::Tensor::stack");
+    const int d = first.normalize_dim(dim, true);
+    std::vector<Tensor> expanded;
+    expanded.reserve(tensors.size());
+    for (const Tensor& t : tensors) {
+        check_same_context(first, t, "tensor::Tensor::stack");
+        if (t.shape() != first.shape()) {
+            throw std::invalid_argument("tensor::Tensor::stack: all tensors must have the same shape");
+        }
+        expanded.push_back(t.unsqueeze(d));
+    }
+    return Tensor::cat(expanded, d);
+}
+
 Tensor Tensor::unary_op(ggml_tensor* (*fn)(ggml_context*, ggml_tensor*), const char* op_name) const {
     Context& ctx = require_ctx(op_name);
     ggml_tensor* out = fn(ctx.native_handle(), as_ggml_1d());
@@ -645,12 +1002,75 @@ Tensor Tensor::unary_op(ggml_tensor* (*fn)(ggml_context*, ggml_tensor*), const c
 
 Tensor Tensor::silu() const { return unary_op(&ggml_silu, "tensor::Tensor::silu"); }
 Tensor Tensor::gelu() const { return unary_op(&ggml_gelu, "tensor::Tensor::gelu"); }
+Tensor Tensor::gelu_erf() const { return unary_op(&ggml_gelu_erf, "tensor::Tensor::gelu_erf"); }
+Tensor Tensor::gelu_quick() const { return unary_op(&ggml_gelu_quick, "tensor::Tensor::gelu_quick"); }
 Tensor Tensor::relu() const { return unary_op(&ggml_relu, "tensor::Tensor::relu"); }
+
+Tensor Tensor::leaky_relu(float negative_slope) const {
+    Context& ctx = require_ctx("tensor::Tensor::leaky_relu");
+    ggml_tensor* out = ggml_leaky_relu(ctx.native_handle(), as_ggml_1d(), negative_slope, false);
+    return Tensor(&ctx, out, shape_, true);
+}
+
+Tensor Tensor::elu() const { return unary_op(&ggml_elu, "tensor::Tensor::elu"); }
 Tensor Tensor::sigmoid() const { return unary_op(&ggml_sigmoid, "tensor::Tensor::sigmoid"); }
 Tensor Tensor::tanh() const { return unary_op(&ggml_tanh, "tensor::Tensor::tanh"); }
+Tensor Tensor::neg() const { return -(*this); }
 Tensor Tensor::exp() const { return unary_op(&ggml_exp, "tensor::Tensor::exp"); }
+Tensor Tensor::log() const { return unary_op(&ggml_log, "tensor::Tensor::log"); }
+Tensor Tensor::log1p() const { return ((*this) + 1.0f).log(); }
+Tensor Tensor::sin() const { return unary_op(&ggml_sin, "tensor::Tensor::sin"); }
+Tensor Tensor::cos() const { return unary_op(&ggml_cos, "tensor::Tensor::cos"); }
 Tensor Tensor::sqrt() const { return unary_op(&ggml_sqrt, "tensor::Tensor::sqrt"); }
+Tensor Tensor::rsqrt() const { return 1.0f / sqrt(); }
+Tensor Tensor::square() const { return unary_op(&ggml_sqr, "tensor::Tensor::square"); }
+
+Tensor Tensor::pow(float exponent) const {
+    Context& ctx = require_ctx("tensor::Tensor::pow");
+    if (exponent == 0.0f) {
+        Tensor ones_t = ctx.ones<float>("", shape_);
+        return dtype() == GGML_TYPE_F32 ? ones_t : ones_t.cast(dtype());
+    }
+    if (exponent == 1.0f) {
+        return contiguous();
+    }
+    if (exponent == 2.0f) {
+        return square();
+    }
+    if (exponent == 0.5f) {
+        return sqrt();
+    }
+    if (exponent == -1.0f) {
+        return 1.0f / (*this);
+    }
+    if (exponent == -0.5f) {
+        return rsqrt();
+    }
+    return (log() * exponent).exp();
+}
+
 Tensor Tensor::abs() const { return unary_op(&ggml_abs, "tensor::Tensor::abs"); }
+Tensor Tensor::round() const { return unary_op(&ggml_round, "tensor::Tensor::round"); }
+Tensor Tensor::floor() const { return unary_op(&ggml_floor, "tensor::Tensor::floor"); }
+Tensor Tensor::ceil() const { return unary_op(&ggml_ceil, "tensor::Tensor::ceil"); }
+Tensor Tensor::sign() const { return unary_op(&ggml_sgn, "tensor::Tensor::sign"); }
+
+Tensor Tensor::clamp(float min_val, float max_val) const {
+    Context& ctx = require_ctx("tensor::Tensor::clamp");
+    if (std::isnan(min_val) || std::isnan(max_val)) {
+        throw std::invalid_argument("tensor::Tensor::clamp: NaN bounds are not allowed");
+    }
+    ggml_tensor* out = ggml_clamp(ctx.native_handle(), as_ggml_1d(), min_val, max_val);
+    return Tensor(&ctx, out, shape_, true);
+}
+
+Tensor Tensor::clamp_min(float min_val) const {
+    return clamp(min_val, std::numeric_limits<float>::infinity());
+}
+
+Tensor Tensor::clamp_max(float max_val) const {
+    return clamp(-std::numeric_limits<float>::infinity(), max_val);
+}
 
 Tensor Tensor::cast(ggml_type target_type) const {
     Context& ctx = require_ctx("tensor::Tensor::cast");
@@ -677,10 +1097,131 @@ Tensor Tensor::softmax(int dim) const {
     return Tensor(&ctx, sm, moved.shape(), true).transpose(d, ndim() - 1);
 }
 
+Tensor Tensor::log_softmax(int dim) const {
+    return softmax(dim).log();
+}
+
+Tensor Tensor::reduce_dim_op(
+    int dim,
+    bool keepdim,
+    ggml_tensor* (*fn)(ggml_context*, ggml_tensor*),
+    const char* op_name
+) const {
+    Context& ctx = require_ctx(op_name);
+    if (shape_.empty()) {
+        if (dim != 0 && dim != -1) {
+            throw std::out_of_range("tensor::Tensor: dimension out of range");
+        }
+        ggml_tensor* out = fn(ctx.native_handle(), as_ggml_2d());
+        return Tensor(&ctx, out, Shape{}, true);
+    }
+    const int d = normalize_dim(dim);
+    Shape out_shape = shape_;
+    if (keepdim) {
+        out_shape[static_cast<size_t>(d)] = 1;
+    } else {
+        out_shape.erase(out_shape.begin() + d);
+    }
+    Tensor target = (d == ndim() - 1) ? *this : movedim(d, ndim() - 1);
+    ggml_tensor* out = fn(ctx.native_handle(), target.as_ggml_2d());
+    return Tensor(&ctx, out, std::move(out_shape), true);
+}
+
+Tensor Tensor::sum() const {
+    Context& ctx = require_ctx("tensor::Tensor::sum");
+    ggml_tensor* out = ggml_sum(ctx.native_handle(), as_ggml_1d());
+    return Tensor(&ctx, out, Shape{}, true);
+}
+
+Tensor Tensor::sum(int dim, bool keepdim) const {
+    return reduce_dim_op(dim, keepdim, &ggml_sum_rows, "tensor::Tensor::sum");
+}
+
+Tensor Tensor::mean() const {
+    return sum() / static_cast<float>(std::max<int64_t>(1, numel()));
+}
+
+Tensor Tensor::mean(int dim, bool keepdim) const {
+    return reduce_dim_op(dim, keepdim, &ggml_mean, "tensor::Tensor::mean");
+}
+
+Tensor Tensor::var(bool unbiased) const {
+    return flatten().var(0, unbiased, false);
+}
+
+Tensor Tensor::var(int dim, bool unbiased, bool keepdim) const {
+    (void)require_ctx("tensor::Tensor::var");
+    const int64_t extent = shape_.empty() ? 1 : size(normalize_dim(dim));
+    const int64_t denom = unbiased ? (extent - 1) : extent;
+    if (denom <= 0) {
+        throw std::invalid_argument(
+            "tensor::Tensor::var: degrees of freedom <= 0 (need size > 1 when unbiased=true)");
+    }
+    const Tensor centered = (*this) - mean(dim, true);
+    return centered.square().sum(dim, keepdim) / static_cast<float>(denom);
+}
+
+Tensor Tensor::std(bool unbiased) const {
+    return var(unbiased).sqrt();
+}
+
+Tensor Tensor::std(int dim, bool unbiased, bool keepdim) const {
+    return var(dim, unbiased, keepdim).sqrt();
+}
+
+Tensor Tensor::argmax() const {
+    return flatten().argmax(0, false);
+}
+
+Tensor Tensor::argmax(int dim, bool keepdim) const {
+    Context& ctx = require_ctx("tensor::Tensor::argmax");
+    if (shape_.empty()) {
+        if (dim != 0 && dim != -1) {
+            throw std::out_of_range("tensor::Tensor::argmax: dimension out of range");
+        }
+        return ctx.zeros<int32_t>("", {});
+    }
+    return reduce_dim_op(dim, keepdim, &ggml_argmax, "tensor::Tensor::argmax");
+}
+
+Tensor Tensor::cumsum(int dim) const {
+    Context& ctx = require_ctx("tensor::Tensor::cumsum");
+    const ggml_type orig_dtype = dtype();
+    if (shape_.empty()) {
+        if (dim != 0 && dim != -1) {
+            throw std::out_of_range("tensor::Tensor::cumsum: dimension out of range");
+        }
+        return contiguous();
+    }
+    const int d = normalize_dim(dim);
+    Tensor src = orig_dtype == GGML_TYPE_F32 ? *this : cast(GGML_TYPE_F32);
+    Tensor res;
+    if (d == ndim() - 1) {
+        ggml_tensor* out = ggml_cumsum(ctx.native_handle(), src.as_ggml_2d());
+        res = Tensor(&ctx, out, shape_, true);
+    } else {
+        Tensor moved = src.movedim(d, ndim() - 1);
+        ggml_tensor* out = ggml_cumsum(ctx.native_handle(), moved.as_ggml_2d());
+        res = Tensor(&ctx, out, moved.shape(), true).movedim(ndim() - 1, d);
+    }
+    return orig_dtype == GGML_TYPE_F32 ? res : res.cast(orig_dtype);
+}
+
 Tensor Tensor::matmul(const Tensor& other) const {
     check_same_context(*this, other, "tensor::Tensor::matmul");
-    if (ndim() < 2 || other.ndim() < 2) {
-        throw std::invalid_argument("tensor::Tensor::matmul: both operands must have at least 2 dimensions");
+    const int r1 = ndim();
+    const int r2 = other.ndim();
+    if (r1 == 0 || r2 == 0) {
+        throw std::invalid_argument("tensor::Tensor::matmul: 0D tensors are not supported");
+    }
+    if (r1 == 1 && r2 == 1) {
+        return unsqueeze(0).matmul(other.unsqueeze(-1)).reshape({});
+    }
+    if (r1 == 1 && r2 >= 2) {
+        return unsqueeze(0).matmul(other).squeeze(-2);
+    }
+    if (r1 >= 2 && r2 == 1) {
+        return matmul(other.unsqueeze(-1)).squeeze(-1);
     }
     const int64_t M = size(-2);
     const int64_t K = size(-1);
@@ -764,6 +1305,17 @@ Tensor Tensor::matmul(const Tensor& other) const {
     return Tensor(&ctx, res, std::move(res_shape), true);
 }
 
+Tensor Tensor::bmm(const Tensor& other) const {
+    check_same_context(*this, other, "tensor::Tensor::bmm");
+    if (ndim() != 3 || other.ndim() != 3) {
+        throw std::invalid_argument("tensor::Tensor::bmm: both tensors must be 3-dimensional");
+    }
+    if (size(0) != other.size(0)) {
+        throw std::invalid_argument("tensor::Tensor::bmm: batch dimension mismatch");
+    }
+    return matmul(other);
+}
+
 Tensor Tensor::binary_op(const Tensor& other, int op_kind) const {
     check_same_context(*this, other, "tensor::Tensor binary op");
     return resolve_binary_shapes(*this, other, op_kind);
@@ -800,6 +1352,27 @@ Tensor Tensor::operator/(float scalar) const {
         throw std::invalid_argument("tensor::Tensor::operator/: division by zero");
     }
     return (*this) * (1.0f / scalar);
+}
+
+Tensor operator-(float scalar, const Tensor& tensor_val) {
+    if (!tensor_val.defined() || tensor_val.ctx() == nullptr) {
+        throw std::invalid_argument("tensor::operator-: undefined or context-less tensor");
+    }
+    Context& ctx = *tensor_val.ctx();
+    ggml_tensor* out = ggml_scale_bias(ctx.native_handle(), tensor_val.as_ggml_1d(), -1.0f, scalar);
+    return Tensor::from_ggml(ctx, out, tensor_val.shape());
+}
+
+Tensor operator/(float scalar, const Tensor& tensor_val) {
+    if (!tensor_val.defined() || tensor_val.ctx() == nullptr) {
+        throw std::invalid_argument("tensor::operator/: undefined or context-less tensor");
+    }
+    Context& ctx = *tensor_val.ctx();
+    Tensor s = ctx.full<float>("", {1}, scalar);
+    if (tensor_val.dtype() != GGML_TYPE_F32) {
+        s = s.cast(tensor_val.dtype());
+    }
+    return s / tensor_val;
 }
 
 } // namespace tensor

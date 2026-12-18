@@ -153,6 +153,37 @@ public:
     }
 
     template <typename T>
+    Tensor ones(const std::string& name, const Shape& pt_shape) {
+        return full<T>(name, pt_shape, static_cast<T>(1));
+    }
+
+    template <typename T>
+    Tensor arange(const std::string& name, T start, T end, T step = static_cast<T>(1)) {
+        if (step == static_cast<T>(0)) {
+            throw std::invalid_argument("tensor::Context::arange: step cannot be zero");
+        }
+        std::vector<T> values;
+        if constexpr (std::is_floating_point_v<T>) {
+            for (T v = start; step > static_cast<T>(0) ? (v < end) : (v > end); v += step) {
+                values.push_back(v);
+            }
+        } else {
+            for (T v = start; step > static_cast<T>(0) ? (v < end) : (v > end); v = static_cast<T>(v + step)) {
+                values.push_back(v);
+            }
+        }
+        if (values.empty()) {
+            throw std::invalid_argument("tensor::Context::arange: empty range is not supported in ggml");
+        }
+        return constant<T>(name, {static_cast<int64_t>(values.size())}, values);
+    }
+
+    template <typename T>
+    Tensor arange(const std::string& name, T end) {
+        return arange<T>(name, static_cast<T>(0), end, static_cast<T>(1));
+    }
+
+    template <typename T>
     Tensor full(const std::string& name, const Shape& pt_shape, T value) {
         Tensor result = empty(name, pt_shape, type_of<T>());
         const size_t count = static_cast<size_t>(result.numel());
