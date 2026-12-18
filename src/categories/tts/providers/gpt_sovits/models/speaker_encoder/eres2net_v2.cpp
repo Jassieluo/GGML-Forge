@@ -3,7 +3,6 @@
 #include "gguf.h"
 #include "io/gguf.h"
 #include "io/load.h"
-#include "ops/ops.h"
 #include "runtime/executor.h"
 
 #include <algorithm>

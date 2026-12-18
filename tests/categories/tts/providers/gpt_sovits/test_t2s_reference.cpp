@@ -2,7 +2,7 @@
 // the original implementation, not by the native graph being checked.
 #include "providers/gpt_sovits/models/t2s/gpt_t2s.h"
 #include "ggml-backend.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 #include "runtime/executor.h"
 #include "tensor/context.h"
 #include "tensor/tensor.h"

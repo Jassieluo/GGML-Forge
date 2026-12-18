@@ -8,7 +8,6 @@
 #include "io/load.h"
 #include "nn/functional/attention.h"
 #include "nn/functional/linear.h"
-#include "ops/ops.h"
 #include "runtime/executor.h"
 #include "runtime/graph.h"
 #include "runtime/policy.h"

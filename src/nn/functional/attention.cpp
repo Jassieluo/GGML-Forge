@@ -1,6 +1,6 @@
 #include "nn/functional/attention.h"
 
-#include "ops/ops.h"
+#include "ops/builders.h"
 
 #include <cstring>
 #include <stdexcept>

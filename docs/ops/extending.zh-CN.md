@@ -17,7 +17,12 @@
 
 ```text
 include/ops/contracts/<op>.h          语义契约
-include/ops/ops.h                     虚拟 op id、验证路由、公共 API
+include/ops/virtual_ops.h             虚拟 op id 枚举与节点辅助
+include/ops/validation.h              契约验证路由
+include/ops/params.h                  节点参数结构与提取器
+include/ops/kernel.h                  kernel 注册、probe、分发、hook 生命周期
+include/ops/builders.h                公开 ggml_ops_* 构图函数声明
+include/ops/ops.h                     umbrella 头文件（包含以上全部）
 src/ops/core_ops/ops_<op>.cpp         公开构图函数与 fallback
 src/ops/ops-cpu/<op>.cpp              CPU kernel
 src/ops/ops-cuda/<op>.cu              CUDA kernel

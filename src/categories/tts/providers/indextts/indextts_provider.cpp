@@ -6,7 +6,6 @@
 #include "io/fs.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/workspace.h"
-#include "ops/ops.h"
 #include "providers/indextts/frontend/audio_features.h"
 #include "providers/indextts/frontend/tiktoken_tokenizer.h"
 #include "providers/indextts/models/bigvgan.h"

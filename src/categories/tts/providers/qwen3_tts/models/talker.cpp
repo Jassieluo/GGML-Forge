@@ -6,7 +6,6 @@
 #include "io/gguf.h"
 #include "io/gguf_metadata.h"
 #include "io/load.h"
-#include "ops/ops.h"
 #include "runtime/executor.h"
 #include "runtime/graph.h"
 #include "runtime/policy.h"

@@ -9,7 +9,7 @@
 #include "runtime/workspace.h"
 #include "cppjieba/Jieba.hpp"
 #include "ggml-backend.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 #include "symbols.h"
 #include <algorithm>
 #include <cctype>

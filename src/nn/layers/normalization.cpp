@@ -1,7 +1,7 @@
 #include "nn/layers/normalization.h"
 
 #include "nn/functional/normalization.h"
-#include "ops/ops.h"
+#include "ops/builders.h"
 
 #include <algorithm>
 #include <stdexcept>

@@ -1,5 +1,5 @@
 #include "runtime/graph.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 
 #include <cstring>
 #include <stdexcept>

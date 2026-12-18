@@ -8,7 +8,6 @@
 #include "providers/voxcpm2/frontend/spm_bpe_tokenizer.h"
 #include "providers/voxcpm2/models/audio_vae_v2.h"
 #include "providers/voxcpm2/models/voxcpm2_lm.h"
-#include "ops/ops.h"
 
 #include <algorithm>
 #include <cctype>

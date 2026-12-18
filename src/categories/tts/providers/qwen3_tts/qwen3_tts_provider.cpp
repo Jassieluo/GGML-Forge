@@ -8,7 +8,6 @@
 #include "frontend/bpe_tokenizer.h"
 #include "models/speech_tokenizer.h"
 #include "models/talker.h"
-#include "ops/ops.h"
 
 #include <algorithm>
 #include <cctype>

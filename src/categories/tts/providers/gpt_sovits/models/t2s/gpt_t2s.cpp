@@ -5,7 +5,7 @@
 #include "gguf.h"
 #include "io/gguf.h"
 #include "io/load.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 #include "nn/nn.h"
 #include "runtime/executor.h"
 #include <atomic>

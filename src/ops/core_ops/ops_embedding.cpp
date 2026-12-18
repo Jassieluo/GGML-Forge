@@ -1,4 +1,4 @@
-#include "ops/ops.h"
+#include "ops/builders.h"
 
 ggml_tensor* ggml_ops_embedding(ggml_context* ctx, ggml_tensor* weight,
                                 ggml_tensor* indices) {

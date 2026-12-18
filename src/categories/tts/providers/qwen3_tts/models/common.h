@@ -2,7 +2,6 @@
 
 #include "nn/nn.h"
 #include "nn/functional/attention.h"
-#include "ops/ops.h"
 
 #include <cmath>
 #include <cstdint>

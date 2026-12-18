@@ -11,9 +11,15 @@ public ggml_ops_* wrapper
         -> CPU / CUDA / SYCL registered kernel
 ```
 
-Use `include/ops/ops.h` for the public API and dispatcher types. Contracts live
-under `include/ops/contracts/`; kernels live under `src/ops/ops-cpu`,
-`ops-cuda`, and `ops-sycl`.
+The public surface is split into focused headers under `include/ops/`:
+`builders.h` (the `ggml_ops_*` graph builders), `kernel.h` (kernel
+registration, probing, dispatch, and hook lifecycle), `virtual_ops.h` (virtual
+op ids and node helpers), `validation.h` (contract validation routing used by
+backend probes), `params.h` (node parameter structs and `ops_extract_*`
+accessors), and `types.h` (shared request/status types). `ops.h` is the
+umbrella header that includes all of them. Contracts live under
+`include/ops/contracts/`; kernels live under `src/ops/ops-cpu`, `ops-cuda`, and
+`ops-sycl`.
 
 Native GGML remains the preferred implementation for MatMul/Linear, RoPE,
 ordinary Softmax, elementwise arithmetic, and other mature primitives. Forge

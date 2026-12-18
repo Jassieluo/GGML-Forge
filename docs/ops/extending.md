@@ -18,7 +18,12 @@ a Forge public semantic wrapper that intentionally keeps native GET_ROWS.
 
 ```text
 include/ops/contracts/<op>.h          semantic contract
-include/ops/ops.h                     virtual op id, validation routing, public API
+include/ops/virtual_ops.h             virtual op id enum and node helpers
+include/ops/validation.h              contract validation routing
+include/ops/params.h                  node parameter structs and extractors
+include/ops/kernel.h                  kernel registration, probe, dispatch, hook lifecycle
+include/ops/builders.h                public ggml_ops_* graph builder declarations
+include/ops/ops.h                     umbrella header (includes the above)
 src/ops/core_ops/ops_<op>.cpp         public graph builder and fallback
 src/ops/ops-cpu/<op>.cpp              CPU kernel
 src/ops/ops-cuda/<op>.cu              CUDA kernel

@@ -8,7 +8,7 @@
 #include "nn/functional/attention.h"
 #include "nn/functional/padding.h"
 #include "nn/functional/interpolation.h"
-#include "ops/ops.h"
+#include "ops/builders.h"
 #include "runtime/executor.h"
 #include "runtime/graph.h"
 #include "runtime/policy.h"

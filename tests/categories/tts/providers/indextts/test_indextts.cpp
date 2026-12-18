@@ -15,7 +15,6 @@
 #include "nn/nn.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/workspace.h"
-#include "ops/ops.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"

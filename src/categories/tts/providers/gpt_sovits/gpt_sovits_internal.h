@@ -1,7 +1,6 @@
 #pragma once
 
 #include "providers/gpt_sovits/models/models.h"
-#include "ops/ops.h"
 #include "runtime/workspace.h"
 #include "provider_types.h"
 #include "providers/gpt_sovits/frontend/text_frontend.h"

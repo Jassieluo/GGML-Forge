@@ -1,5 +1,5 @@
 #include "nn/functional/pooling.h"
-#include "ops/ops.h"
+#include "ops/builders.h"
 
 #include <stdexcept>
 

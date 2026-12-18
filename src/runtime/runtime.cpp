@@ -1,7 +1,7 @@
 #include "runtime/runtime_internal.h"
 
 #include "ops/cpu.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 
 #include <algorithm>
 #include <atomic>

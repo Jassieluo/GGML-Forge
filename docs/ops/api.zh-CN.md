@@ -11,8 +11,13 @@ public ggml_ops_* wrapper
         -> CPU / CUDA / SYCL registered kernel
 ```
 
-公开 API 与 dispatcher 类型在 `include/ops/ops.h`，契约在
-`include/ops/contracts/`，kernel 在 `src/ops/ops-cpu`、`ops-cuda`、`ops-sycl`。
+公开 API 拆分为 `include/ops/` 下的几个聚焦头文件：`builders.h`（`ggml_ops_*`
+构图函数）、`kernel.h`（kernel 注册、probe、分发与 hook 生命周期）、
+`virtual_ops.h`（虚拟 op id 与节点辅助）、`validation.h`（backend probe 用的
+契约校验路由）、`params.h`（节点参数结构与 `ops_extract_*` 访问器）、`types.h`
+（共享 request/status 类型）。`ops.h` 是包含以上全部内容的 umbrella 头文件。
+契约在 `include/ops/contracts/`，kernel 在 `src/ops/ops-cpu`、`ops-cuda`、
+`ops-sycl`。
 
 MatMul/Linear、RoPE、普通 Softmax、逐元素运算等成熟原语仍优先使用原生 GGML。
 Forge Ops 负责缺失语义、融合操作、量化直算 kernel，以及原生组合会产生不可接受

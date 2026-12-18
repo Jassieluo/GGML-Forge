@@ -5,7 +5,6 @@
 #include "io/gguf.h"
 #include "io/load.h"
 #include "nn/nn.h"
-#include "ops/ops.h"
 #include "runtime/executor.h"
 #include <iostream>
 #include <vector>

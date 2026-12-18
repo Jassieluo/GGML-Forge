@@ -1,5 +1,5 @@
 #include "runtime/executor.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 
 #include <algorithm>
 #include <cstring>

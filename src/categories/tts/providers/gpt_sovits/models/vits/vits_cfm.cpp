@@ -1,5 +1,5 @@
 #include "providers/gpt_sovits/models/vits/vits.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 #include "runtime/executor.h"
 #include <algorithm>
 #include <atomic>

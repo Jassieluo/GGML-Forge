@@ -1,10 +1,10 @@
 # Using Ops
 
-Custom operations are exposed through `include/ops/ops.h`. Most model code
-should use the corresponding `nn::functional` / `nn::layers` wrapper, which
-operates on `tensor::Tensor` and takes its context from the operands. Direct
-`ggml_ops_*` calls are intended for lower-level graph construction and backend
-work.
+Custom operations are exposed through `include/ops/builders.h` (or the
+`include/ops/ops.h` umbrella header). Most model code should use the
+corresponding `nn::functional` / `nn::layers` wrapper, which operates on
+`tensor::Tensor` and takes its context from the operands. Direct `ggml_ops_*`
+calls are intended for lower-level graph construction and backend work.
 
 ## Runtime lifecycle
 

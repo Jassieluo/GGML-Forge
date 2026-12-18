@@ -7,7 +7,6 @@
 #include "harness/backend_fixture.h"
 
 #include "ggml-backend.h"
-#include "ops/ops.h"
 
 #include <cmath>
 #include <fstream>

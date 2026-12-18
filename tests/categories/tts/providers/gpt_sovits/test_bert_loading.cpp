@@ -4,7 +4,7 @@
 
 #include "ggml-backend.h"
 #include "gguf.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 #include "runtime/workspace.h"
 
 #include <chrono>

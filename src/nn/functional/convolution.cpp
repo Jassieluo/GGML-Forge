@@ -1,7 +1,7 @@
 #include "nn/functional/activation.h"
 #include "nn/functional/convolution.h"
 
-#include "ops/ops.h"
+#include "ops/builders.h"
 
 #include <stdexcept>
 

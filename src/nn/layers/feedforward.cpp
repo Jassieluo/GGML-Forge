@@ -1,6 +1,6 @@
 #include "nn/layers/feedforward.h"
 
-#include "ops/ops.h"
+#include "ops/builders.h"
 
 #include <stdexcept>
 

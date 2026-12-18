@@ -7,7 +7,6 @@
 #include "providers/fish_speech/frontend/fish_tokenizer.h"
 #include "providers/fish_speech/models/dac_codec.h"
 #include "providers/fish_speech/models/dual_ar.h"
-#include "ops/ops.h"
 #include "runtime/workspace.h"
 
 #include <algorithm>

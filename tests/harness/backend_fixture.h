@@ -2,7 +2,7 @@
 
 #include "ggml-backend.h"
 #include "ggml.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 
 #include <algorithm>
 #include <string>

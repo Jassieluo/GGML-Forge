@@ -1,5 +1,5 @@
 #include "nn/nn.h"
-#include "ops/ops.h"
+#include "ops/kernel.h"
 #include "runtime/executor.h"
 #include "runtime/graph.h"
 #include "tensor/context.h"

@@ -9,6 +9,7 @@
 #include "runtime/workspace.h"
 #include "domains/audio/io/audio_io.h"
 #include "domains/audio/transforms/resample.h"
+#include "ops/kernel.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"
