@@ -223,6 +223,143 @@ __global__ void attention_tiled_quantized_prefill_kernel(
   }
 }
 
+// Quantized decode (seq_len_q <= 8): the streaming kernel assigns one warp per
+// query, which leaves almost all SMs idle. Split the KV range across blocks,
+// compute partial online-softmax states, then merge them with a small
+// reduction kernel.
+template <ggml_type QType, ggml_type KType, ggml_type VType>
+__global__ void attention_quantized_decode_split_kernel(
+    const void *q, const void *k, const void *v, const float *bias,
+    float *partials, int64_t head_dim, int64_t seq_len_q, int64_t seq_len_kv,
+    int64_t n_heads_q, int64_t n_heads_kv, int64_t n_splits, float scale,
+    size_t nb_q0, size_t nb_q1, size_t nb_q2, size_t nb_q3, size_t nb_k0,
+    size_t nb_k1, size_t nb_k2, size_t nb_k3, size_t nb_v0, size_t nb_v1,
+    size_t nb_v2, size_t nb_v3, size_t nb_bias0, size_t nb_bias1,
+    size_t nb_bias2, size_t nb_bias3) {
+  const int lane = threadIdx.x & 31;
+  const int64_t block = blockIdx.x;
+  const int64_t split = block % n_splits;
+  const int64_t group = block / n_splits;
+  const int64_t iq = group % seq_len_q;
+  const int64_t head_group = group / seq_len_q;
+  const int64_t h_q = head_group % n_heads_q;
+  const int64_t batch = head_group / n_heads_q;
+  const int64_t h_kv = h_q / (n_heads_q / n_heads_kv);
+
+  const int64_t chunk = (seq_len_kv + n_splits - 1) / n_splits;
+  const int64_t ik_begin = split * chunk;
+  const int64_t ik_end = ik_begin + chunk < seq_len_kv ? ik_begin + chunk : seq_len_kv;
+
+  const char *q_row = reinterpret_cast<const char *>(q) + batch * nb_q3 +
+                      h_q * nb_q2 + iq * nb_q1;
+
+  float accumulator[8] = {};
+  float running_max = -3.402823466e+38F;
+  float running_sum = 0.0f;
+
+  for (int64_t ik = ik_begin; ik < ik_end; ++ik) {
+    const char *k_row = reinterpret_cast<const char *>(k) + batch * nb_k3 +
+                        h_kv * nb_k2 + ik * nb_k1;
+    float dot = 0.0f;
+    for (int64_t d = lane; d < head_dim; d += 32) {
+      dot += attention_load<QType>(q_row, d, nb_q0, head_dim) *
+             attention_load<KType>(k_row, d, nb_k0, head_dim);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1)
+      dot += __shfl_down_sync(0xffffffff, dot, offset);
+
+    float score = __shfl_sync(0xffffffff, dot, 0) * scale;
+    if (lane == 0 && bias) {
+      const char *bias_value = reinterpret_cast<const char *>(bias) +
+                               batch * nb_bias3 + h_q * nb_bias2 +
+                               iq * nb_bias1 + ik * nb_bias0;
+      score += *reinterpret_cast<const float *>(bias_value);
+    }
+    score = __shfl_sync(0xffffffff, score, 0);
+    if (isinf(score) && score < 0.0f)
+      continue;
+
+    const float next_max = fmaxf(running_max, score);
+    const float previous_scale =
+        running_sum == 0.0f ? 0.0f : expf(running_max - next_max);
+    const float current_scale = expf(score - next_max);
+    running_sum = running_sum * previous_scale + current_scale;
+
+    const char *v_row = reinterpret_cast<const char *>(v) + batch * nb_v3 +
+                        h_kv * nb_v2 + ik * nb_v1;
+#pragma unroll
+    for (int slot = 0; slot < 8; ++slot) {
+      const int64_t d = lane + slot * 32;
+      if (d < head_dim) {
+        const float value = attention_load<VType>(v_row, d, nb_v0, head_dim);
+        accumulator[slot] =
+            accumulator[slot] * previous_scale + current_scale * value;
+      }
+    }
+    running_max = next_max;
+  }
+
+  float *partial = partials + (group * n_splits + split) * (2 + head_dim);
+  partial[0] = running_max;
+  partial[1] = running_sum;
+#pragma unroll
+  for (int slot = 0; slot < 8; ++slot) {
+    const int64_t d = lane + slot * 32;
+    if (d < head_dim)
+      partial[2 + d] = accumulator[slot];
+  }
+}
+
+template <ggml_type QType>
+__global__ void attention_quantized_decode_reduce_kernel(
+    const float *partials, void *dst, int64_t head_dim, int64_t seq_len_q,
+    int64_t n_heads_q, int64_t n_splits, size_t nb_dst0, size_t nb_dst1,
+    size_t nb_dst2, size_t nb_dst3) {
+  const int lane = threadIdx.x & 31;
+  const int64_t group = blockIdx.x;
+  const int64_t iq = group % seq_len_q;
+  const int64_t head_group = group / seq_len_q;
+  const int64_t h_q = head_group % n_heads_q;
+  const int64_t batch = head_group / n_heads_q;
+  char *dst_row = reinterpret_cast<char *>(dst) + batch * nb_dst3 +
+                  h_q * nb_dst2 + iq * nb_dst1;
+
+  const float *base = partials + group * n_splits * (2 + head_dim);
+  float M = -3.402823466e+38F;
+  float S = 0.0f;
+  float v[8] = {};
+  for (int64_t s = 0; s < n_splits; ++s) {
+    const float *p = base + s * (2 + head_dim);
+    const float m = p[0];
+    if (m == -3.402823466e+38F)
+      continue;
+    const float ns = p[1];
+    const float newM = fmaxf(M, m);
+    const float old_scale = expf(M - newM);
+    const float s_scale = expf(m - newM);
+    S = S * old_scale + ns * s_scale;
+#pragma unroll
+    for (int slot = 0; slot < 8; ++slot) {
+      const int64_t d = lane + slot * 32;
+      if (d < head_dim)
+        v[slot] = v[slot] * old_scale + p[2 + d] * s_scale;
+    }
+    M = newM;
+  }
+  const float inv_sum = S > 0.0f ? 1.0f / S : 0.0f;
+#pragma unroll
+  for (int slot = 0; slot < 8; ++slot) {
+    const int64_t d = lane + slot * 32;
+    if (d < head_dim) {
+      if constexpr (QType == GGML_TYPE_F32) {
+        *reinterpret_cast<float *>(dst_row + d * nb_dst0) = v[slot] * inv_sum;
+      } else {
+        *reinterpret_cast<half *>(dst_row + d * nb_dst0) = __float2half(v[slot] * inv_sum);
+      }
+    }
+  }
+}
+
 template <ggml_type QType, ggml_type KType, ggml_type VType>
 static void
 launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
@@ -235,6 +372,30 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
       VType == GGML_TYPE_Q4_0 || VType == GGML_TYPE_Q8_0;
   if constexpr (quantized_cache) {
     if (!valid_length && q->ne[0] <= 128) {
+      if (q->ne[1] <= 8) {
+        const int64_t n_splits =
+            std::max<int64_t>(1, std::min<int64_t>(32, k->ne[1] / 32));
+        const int64_t groups = q->ne[3] * q->ne[2] * q->ne[1];
+        ops_cuda_alloc<float> partials_alloc(stream);
+        if (partials_alloc.alloc(static_cast<size_t>(groups) * n_splits *
+                                 (2 + q->ne[0]))) {
+          attention_quantized_decode_split_kernel<QType, KType, VType>
+              <<<groups * n_splits, 32, 0, stream>>>(
+                  q->data, k->data, v->data,
+                  bias ? static_cast<const float *>(bias->data) : nullptr,
+                  partials_alloc.get(), q->ne[0], q->ne[1], k->ne[1], q->ne[2],
+                  k->ne[2], n_splits, scale, q->nb[0], q->nb[1], q->nb[2],
+                  q->nb[3], k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0],
+                  v->nb[1], v->nb[2], v->nb[3], bias ? bias->nb[0] : 0,
+                  bias ? bias->nb[1] : 0, bias ? bias->nb[2] : 0,
+                  bias ? bias->nb[3] : 0);
+          attention_quantized_decode_reduce_kernel<QType>
+              <<<groups, 32, 0, stream>>>(
+                  partials_alloc.get(), dst->data, q->ne[0], q->ne[1], q->ne[2],
+                  n_splits, dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+          return;
+        }
+      }
       constexpr int warps_per_block = 8;
       const int64_t query_tiles =
           (q->ne[1] + warps_per_block - 1) / warps_per_block;

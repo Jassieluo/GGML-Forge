@@ -1,4 +1,4 @@
-#include "common.hpp"
+﻿#include "common.hpp"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -25,7 +25,7 @@ struct SyclAttentionWorkspace {
 
   // Intentionally no freeing destructor: the workspace lives as a
   // thread_local, and at thread/process teardown the SYCL runtime (and the
-  // owning queue) may already be gone — sycl::free would then crash. The USM
+  // owning queue) may already be gone 鈥?sycl::free would then crash. The USM
   // allocations are reclaimed with the device context.
   ~SyclAttentionWorkspace() = default;
 
@@ -72,6 +72,24 @@ struct SyclAttentionWorkspace {
 class AttentionSoftmaxBiasSYCLKernel;
 class AttentionStreamingF32SYCLKernel;
 class AttentionTiledQuantizedPrefillSYCLKernel;
+class AttentionQuantizedDecodeSplitSYCLKernel;
+class AttentionQuantizedDecodeReduceSYCLKernel;
+
+struct SyclAttentionDecodePartials {
+  float *ptr = nullptr;
+  size_t size = 0;
+  ::sycl::queue *last_queue = nullptr;
+
+  void ensure(::sycl::queue *q, size_t required) {
+    if (last_queue == q && size >= required)
+      return;
+    if (ptr && last_queue)
+      ::sycl::free(ptr, *last_queue);
+    ptr = ::sycl::malloc_device<float>(required, *q);
+    size = required;
+    last_queue = q;
+  }
+};
 
 inline float attention_load_sycl(const char *row, int64_t index, size_t nb0,
                                  int64_t row_elements, int type) {
@@ -178,6 +196,167 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
     const bool quantized_cache =
         k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_Q8_0 ||
         v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0;
+    if (!attn_w && !valid_length_d && quantized_cache && seq_len_q <= 8 &&
+        head_dim <= 128) {
+      // Quantized decode: split the KV range across work-groups (each a
+      // 32-lane sub-group) so the device has enough parallelism, then merge
+      // the partial online-softmax states in a second pass.
+      const int64_t n_splits =
+          ::sycl::max<int64_t>(1, ::sycl::min<int64_t>(32, seq_len_kv / 32));
+      const int64_t groups = batch * n_heads_q * seq_len_q;
+      const size_t partial_floats = static_cast<size_t>(groups) * n_splits *
+                                    static_cast<size_t>(2 + head_dim);
+      static thread_local SyclAttentionDecodePartials partials;
+      partials.ensure(q_sycl, partial_floats);
+      float *partials_d = partials.ptr;
+      if (!partials_d)
+        return false;
+
+      q_sycl->submit([&](::sycl::handler &handler) {
+        handler.parallel_for<AttentionQuantizedDecodeSplitSYCLKernel>(
+            ::sycl::nd_range<1>(
+                ::sycl::range<1>(static_cast<size_t>(groups) * n_splits * 32),
+                ::sycl::range<1>(32)),
+            [=](::sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+              const int lane = static_cast<int>(item.get_local_id(0));
+              const int64_t block = static_cast<int64_t>(item.get_group(0));
+              const int64_t split = block % n_splits;
+              const int64_t group = block / n_splits;
+              const int64_t iq = group % seq_len_q;
+              const int64_t head_group = group / seq_len_q;
+              const int64_t h_q = head_group % n_heads_q;
+              const int64_t batch_index = head_group / n_heads_q;
+              const int64_t h_kv = h_q / group_size;
+
+              const int64_t chunk = (seq_len_kv + n_splits - 1) / n_splits;
+              const int64_t ik_begin = split * chunk;
+              const int64_t ik_end =
+                  ::sycl::min(seq_len_kv, ik_begin + chunk);
+
+              const char *q_row = reinterpret_cast<const char *>(q_raw) +
+                                  batch_index * nb_q3 + h_q * nb_q2 +
+                                  iq * nb_q1;
+              float accumulator[8] = {};
+              float running_max = -3.402823466e+38F;
+              float running_sum = 0.0f;
+              const auto subgroup = item.get_sub_group();
+
+              for (int64_t ik = ik_begin; ik < ik_end; ++ik) {
+                const char *k_row = reinterpret_cast<const char *>(k_raw) +
+                                    batch_index * nb_k3 + h_kv * nb_k2 +
+                                    ik * nb_k1;
+                float dot = 0.0f;
+                for (int64_t d = lane; d < head_dim; d += 32) {
+                  dot +=
+                      attention_load_sycl(q_row, d, nb_q0, head_dim, q_type) *
+                      attention_load_sycl(k_row, d, nb_k0, head_dim, k_type);
+                }
+                const float reduced =
+                    ::sycl::reduce_over_group(subgroup, dot, ::sycl::plus<float>());
+                float score = reduced * scale;
+                if (bias_d) {
+                  const char *bias_value =
+                      reinterpret_cast<const char *>(bias_d) +
+                      batch_index * nb_bias3 + h_q * nb_bias2 +
+                      iq * nb_bias1 + ik * nb_bias0;
+                  score += *reinterpret_cast<const float *>(bias_value);
+                }
+                if (::sycl::isinf(score) && score < 0.0f)
+                  continue;
+
+                const float next_max = ::sycl::fmax(running_max, score);
+                const float previous_scale =
+                    running_sum == 0.0f
+                        ? 0.0f
+                        : ::sycl::exp(running_max - next_max);
+                const float current_scale = ::sycl::exp(score - next_max);
+                running_sum = running_sum * previous_scale + current_scale;
+
+                const char *v_row = reinterpret_cast<const char *>(v_raw) +
+                                    batch_index * nb_v3 + h_kv * nb_v2 +
+                                    ik * nb_v1;
+                for (int slot = 0; slot < 8; ++slot) {
+                  const int64_t d = lane + slot * 32;
+                  if (d < head_dim) {
+                    const float value =
+                        attention_load_sycl(v_row, d, nb_v0, head_dim, v_type);
+                    accumulator[slot] = accumulator[slot] * previous_scale +
+                                        current_scale * value;
+                  }
+                }
+                running_max = next_max;
+              }
+
+              float *partial =
+                  partials_d + (group * n_splits + split) * (2 + head_dim);
+              if (lane == 0) {
+                partial[0] = running_max;
+                partial[1] = running_sum;
+              }
+              for (int slot = 0; slot < 8; ++slot) {
+                const int64_t d = lane + slot * 32;
+                if (d < head_dim)
+                  partial[2 + d] = accumulator[slot];
+              }
+            });
+      });
+
+      q_sycl->submit([&](::sycl::handler &handler) {
+        handler.parallel_for<AttentionQuantizedDecodeReduceSYCLKernel>(
+            ::sycl::nd_range<1>(
+                ::sycl::range<1>(static_cast<size_t>(groups) * 32),
+                ::sycl::range<1>(32)),
+            [=](::sycl::nd_item<1> item) {
+              const int lane = static_cast<int>(item.get_local_id(0));
+              const int64_t group = static_cast<int64_t>(item.get_group(0));
+              const int64_t iq = group % seq_len_q;
+              const int64_t head_group = group / seq_len_q;
+              const int64_t h_q = head_group % n_heads_q;
+              const int64_t batch_index = head_group / n_heads_q;
+              char *dst_row = reinterpret_cast<char *>(dst_raw) +
+                              batch_index * nb_dst3 + h_q * nb_dst2 +
+                              iq * nb_dst1;
+
+              const float *base =
+                  partials_d + group * n_splits * (2 + head_dim);
+              float M = -3.402823466e+38F;
+              float S = 0.0f;
+              float v[8] = {};
+              for (int64_t s = 0; s < n_splits; ++s) {
+                const float *p = base + s * (2 + head_dim);
+                const float m = p[0];
+                if (m == -3.402823466e+38F)
+                  continue;
+                const float ns = p[1];
+                const float newM = ::sycl::fmax(M, m);
+                const float old_scale = ::sycl::exp(M - newM);
+                const float s_scale = ::sycl::exp(m - newM);
+                S = S * old_scale + ns * s_scale;
+                for (int slot = 0; slot < 8; ++slot) {
+                  const int64_t d = lane + slot * 32;
+                  if (d < head_dim)
+                    v[slot] = v[slot] * old_scale + p[2 + d] * s_scale;
+                }
+                M = newM;
+              }
+              const float inv_sum = S > 0.0f ? 1.0f / S : 0.0f;
+              for (int slot = 0; slot < 8; ++slot) {
+                const int64_t d = lane + slot * 32;
+                if (d < head_dim) {
+                  if (q_type == GGML_TYPE_F32) {
+                    *reinterpret_cast<float *>(dst_row + d * nb_dst0) =
+                        v[slot] * inv_sum;
+                  } else {
+                    *reinterpret_cast<::sycl::half *>(dst_row + d * nb_dst0) =
+                        static_cast<::sycl::half>(v[slot] * inv_sum);
+                  }
+                }
+              }
+            });
+      });
+      return true;
+    }
+
     if (!attn_w && !valid_length_d && quantized_cache &&
         head_dim <= 128) {
       constexpr int warps_per_group = 16;
@@ -286,7 +465,7 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
                   for (int slot = 0; slot < 4; ++slot) {
                     const int64_t d = lane + slot * 32;
                     // select_from_group is a sub-group collective and must be
-                    // reached by every lane — keep it outside the d guard so
+                    // reached by every lane 鈥?keep it outside the d guard so
                     // head_dim values that are not multiples of 32 stay valid.
                     float tile_value = 0.0f;
                     for (int key_offset = 0; key_offset < valid_keys;
