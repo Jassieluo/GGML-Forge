@@ -388,8 +388,16 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
 
     const int gemm_cols = C_out_group * kW;
     const bool use_gemm = C_in_group >= 16 && gemm_cols >= 16 && L_in >= 16;
-    std::vector<float> prepared_weights((size_t)C_in * gemm_cols);
-    for (int c_in = 0; c_in < C_in; ++c_in) {
+    // Unpacked ConvT weights are [kW][C_out_group][C_in] (contiguous), so
+    // w[ic][m] with m = oc*kW + kw is already the B operand of an NN GEMM.
+    // Feeding it directly avoids the whole-matrix transpose the old path did
+    // on every call (~500 us of the ~690 us 256x64 k3 ConvT benchmark).
+    const bool direct_gemm = use_gemm &&
+        w->nb[0] == sizeof(float) &&
+        w->nb[1] == static_cast<size_t>(kW) * sizeof(float) &&
+        w->nb[2] == static_cast<size_t>(gemm_cols) * sizeof(float);
+    std::vector<float> prepared_weights(direct_gemm ? 0 : static_cast<size_t>(C_in) * gemm_cols);
+    for (int c_in = 0; c_in < C_in && !direct_gemm; ++c_in) {
         for (int c_out = 0; c_out < C_out_group; ++c_out) {
             for (int kw = 0; kw < kW; ++kw) {
                 const size_t offset = c_in * w->nb[2] + c_out * w->nb[1] + kw * w->nb[0];
@@ -406,7 +414,9 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
         }
     }
     const std::vector<float> empty_weights;
-    const std::vector<float>& w_gemm = use_gemm ? prepared_weights : empty_weights;
+    const float* w_gemm = direct_gemm
+        ? static_cast<const float*>(w->data)
+        : prepared_weights.data();
     const std::vector<float>& w_dequant = use_gemm ? empty_weights : prepared_weights;
 
     if (use_gemm) {
@@ -423,13 +433,23 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
                     }
                 }
 
-                ops_matmul_f32(
-                    L_in, gemm_cols, C_in_group,
-                    x_gemm.data(),
-                    w_gemm.data() + (size_t)g * gemm_cols * C_in_group,
-                    col.data(),
-                    omp_threads
-                );
+                if (direct_gemm) {
+                    ops_matmul_f32_nn(
+                        L_in, gemm_cols, C_in_group,
+                        x_gemm.data(),
+                        w_gemm + (size_t)g * gemm_cols * C_in_group,
+                        col.data(),
+                        omp_threads
+                    );
+                } else {
+                    ops_matmul_f32(
+                        L_in, gemm_cols, C_in_group,
+                        x_gemm.data(),
+                        w_gemm + (size_t)g * gemm_cols * C_in_group,
+                        col.data(),
+                        omp_threads
+                    );
+                }
 
                 #pragma omp parallel for num_threads(omp_threads)
                 for (int c_out_in_group = 0; c_out_in_group < C_out_group; ++c_out_in_group) {
