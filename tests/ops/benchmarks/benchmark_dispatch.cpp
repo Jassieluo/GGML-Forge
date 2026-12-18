@@ -98,6 +98,16 @@ int main() {
     const stats direct = measure([&]() { ggml_ops_ext::execute_ops_kernel(backend, cur); },
                                  5, direct_repeats);
 
+    // Direct dispatch while this thread already holds the backend lane: the
+    // path taken by GPU vtable adapters inside ops_backend_graph_compute.
+    stats direct_lane_held;
+    {
+        ggml_ops_ext::ops_backend_lane_guard lane(backend);
+        ggml_ops_ext::execute_ops_kernel(backend, cur); // warm-up
+        direct_lane_held = measure([&]() { ggml_ops_ext::execute_ops_kernel(backend, cur); },
+                                   5, direct_repeats);
+    }
+
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
 
@@ -130,6 +140,8 @@ int main() {
               << " ns/node, median " << ops_graph.median_s * 1e9 / n_nodes << " ns/node\n";
     std::cout << "direct execute_ops_kernel: best " << direct.best_s * 1e9
               << " ns/call, median " << direct.median_s * 1e9 << " ns/call\n";
+    std::cout << "execute_ops_kernel, lane held: best " << direct_lane_held.best_s * 1e9
+              << " ns/call, median " << direct_lane_held.median_s * 1e9 << " ns/call\n";
     std::cout << "native ggml_silu graph: best " << native_stats.best_s * 1e9 / n_nodes
               << " ns/node, median " << native_stats.median_s * 1e9 / n_nodes << " ns/node\n";
 
