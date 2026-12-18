@@ -1,58 +1,89 @@
 # Using NN
 
-Include `nn/nn.h` for the complete public NN surface, or include individual
-headers when a smaller dependency boundary is preferred.
+Include `nn/nn.h` for the complete public NN surface, or individual headers
+when a smaller dependency boundary is preferred. See
+[api.md](api.md) for the reference and [tensor/README.md](../tensor/README.md)
+for shape conventions.
 
 ## Build and execute a graph
 
-`nn::Context` owns graph metadata and input bindings. `nn::Executor` owns the
-backend graph allocator and executes one prepared graph.
-
 ```cpp
 #include "nn/nn.h"
+#include "runtime/executor.h"
+#include "runtime/graph.h"
 
-#include <array>
+tensor::Context ctx(backend);
+nn::Linear projection(4, 8);
 
-ggml_backend_t backend = /* application-owned backend */;
-std::array<float, 4> input_values = {1, 2, 3, 4};
-std::array<float, 4> output_values = {};
+projection.weight.bind(ctx.constant<float>("projection.weight", {4, 8}, w));
+projection.bias.bind(ctx.constant<float>("projection.bias", {8}, b));
 
-nn::Context context(1024 * 1024);
-ggml_tensor* input = context.input<float>(
-    "input", {4}, nn::data::borrow(input_values));
-ggml_tensor* output = ggml_sqr(context.native_handle(), input);
-ggml_cgraph* graph = context.build(output);
+tensor::Tensor x = ctx.input<float>("x", {2, 4});
+tensor::Tensor y = projection(x).silu();
 
-nn::Executor executor(backend);
-executor.prepare(context, graph);
-executor.compute(context, graph);
-context.read(output, output_values.data(), output_values.size());
+runtime::Executor executor(backend);
+runtime::Graph graph = executor.build(ctx, y);
+
+graph.set_input(x, std::vector<float>{/* 8 values */});
+graph.run();
+std::vector<float> out = graph.read_output<float>(y);
 ```
 
-The backend must outlive the executor. Borrowed input memory must remain valid
-through `compute`; use `nn::data::copy` when the context should own a copy.
-Every required input must be bound before execution.
-
-Call `prepare` again after rebuilding or resetting a graph.
+The `tensor::Context` owns graph metadata, the backend pointer, and the compute
+policy. `runtime::Executor` builds a `runtime::Graph` from one or more outputs;
+`set_input`, `run`, and `read_output` execute and read it. For repeated calls
+with static shapes, build with `BuildOptions{.persistent = true}` (see
+[runtime/README.md](../runtime/README.md)).
 
 ## Define modules
 
-Derive from `nn::Module<Derived>`, register parameters with `parameter`, and
-register owned child modules with `submodule`. Parameter names form the
-canonical state-dictionary path, so they must match the converter and model
-schema.
+Aggregate modules derive from `nn::Module` and implement `forward`; their
+fields are discovered by C++23 reflection. Classes with custom constructors
+use `NN_MODULE(...)` instead.
 
 ```cpp
-class Block : public nn::Module<Block> {
-public:
-    nn::Linear& projection = submodule<nn::Linear>("projection");
+struct Block final : public nn::Module {
+    nn::Linear projection{4, 4};
+    nn::LayerNorm norm{nn::LayerNormOptions{.normalized_dim = 4}};
+    nn::SiLU act;
 
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input) {
-        return projection(context, input);
+    tensor::Tensor forward(const tensor::Tensor& x) {
+        return act(norm(projection(x)));
     }
 };
 ```
 
-Use `nn::io::load_into` with an `nn::io::Source` to validate and attach model
-state to a module. Model-category and provider decisions do not belong in NN
-modules.
+Field names become canonical parameter paths: `projection.weight`,
+`projection.bias`, `norm.gamma`, `norm.beta`. Use `nn::Sequential`,
+`nn::ModuleDict<T>`, `std::vector<Block>`, or `std::optional` for dynamic
+collections. Construct the final module tree before loading weights.
+
+## Load weights
+
+```cpp
+#include "io/gguf.h"
+#include "io/load.h"
+
+Block model;
+io::GGUFSource source(path);
+io::LoadResult loaded = io::load_into(model, source, backend);
+if (!loaded) {
+    throw std::runtime_error(loaded.error);
+}
+```
+
+`load_into` validates missing, unexpected, duplicate, shape-mismatched, and
+unsupported-storage parameters before attaching the `StateDict` to the module.
+Use `model.schema()` (or `io::ModelSchema::from(model)`) to inspect the
+expected paths, logical shapes, and storage capabilities before conversion.
+For a custom artifact format implement `io::Source`; see
+[runtime/README.md](../runtime/README.md).
+
+## Boundaries
+
+- Model-category and provider decisions (tokenizers, version policy, pipeline
+  layout) do not belong in NN modules.
+- `forward` builds graph nodes only; persistent mutable state such as
+  `nn::KVCache` is a separate runtime object.
+- Prefer `nn::functional` and `nn::Module` over direct `ggml_ops_*` calls; add
+  an operator only when GGML cannot express the semantics efficiently.

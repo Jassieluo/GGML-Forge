@@ -1,65 +1,74 @@
 # Quantization Runtime
 
-The runtime separates artifact storage from backend compute representation.
+Artifact storage is kept separate from backend compute representation. The
+loader validates storage against a parameter's declared usage; it never
+dequantizes or guesses a layout.
 
-Runtime ConvND storage includes Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q4_0, Q4_1,
-Q5_0, Q5_1, Q8_0, IQ4_NL, IQ4_XS, and MXFP4. The common Python exporter can
-currently encode Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q8_0, and MXFP4. Q4_K_M is an
-export policy that uses Q4_K with Q8_0/F16 fallbacks; it is not a separate GGML
-tensor type.
+## Parameter storage contract
 
-## Weight contract
+`Parameter::Usage` maps to `ggml_ops_ext::ops_direct_storage_capability(usage)`
+in `include/ops/contracts/quantization.h`, which returns the accepted direct
+storage types and one `ops_weight_layout`:
 
-GGUF tensors keep their artifact storage type and shape in `WeightDescriptor`.
-Quantized convolution tensors use:
+| Usage | Direct storage types | Layout |
+| --- | --- | --- |
+| `linear_weight`, `opaque_storage` | all 16 types below | `native` |
+| `embedding_weight` | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, BF16, F16, F32 | `native` |
+| `conv1d_weight`, `conv_transpose1d_weight` | all 16 | `channel_rows` |
+| `conv2d_weight` | all 16 | `flexible_rows` (channel or flattened) |
+| `conv_transpose2d_weight`, `conv3d_weight`, `conv_transpose3d_weight` | all 16 | `flattened_rows` |
+| `generic`, `relative_position` | F16, F32 | `native` |
+| `bias`, `norm_affine`, `scalar`, `lookup_table` | F32 | `native` |
 
-- `tts.weights.conv1d_quant_layout = "channel_rows"`
-- `tts.weights.packed_convolution_tensors = [...]`
+The 16 direct storage types are Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q4_0, Q4_1,
+Q5_0, Q5_1, Q8_0, IQ4_NL, IQ4_XS, MXFP4, BF16, F16, F32. The list is an
+execution contract, not an export preference: every listed type is consumed
+directly by the operator on its supported backends. Q4_K_M is an export policy
+(Q4_K with Q8_0/F16 fallbacks), not a GGML tensor type.
 
-The tensor list is mandatory when the layout key is present. This prevents the
-runtime from guessing a tensor layout from its dtype or name.
+`Parameter::storage_capability()` / `supports_direct_storage(type)` expose the
+same contract; `io::ModelSchema` records it for converters and diagnostics.
 
-For packed Conv1D and ConvTranspose1D weights, GGUF stores
-`[channel, kernel, outer]` so each quantization row is block aligned. The generic
-loader preserves this shape and the original packed storage type. CPU,
-CUDA, and SYCL Conv1D/ConvTranspose1D kernels decode only the blocks needed by
-the current calculation and accumulate in F32. They never create a complete
-F16/F32 copy of a compressed convolution tensor.
+## Layouts
 
-Conv2D accepts `flattened_rows` or channel-row storage according to its schema.
-Flattened quantized kernels are stored as
-`[kernel_width * kernel_height * input_channels, output_channels]`, while
-`nn.logical_shape.*` metadata preserves the original four-dimensional kernel
-shape. CPU, CUDA, and SYCL consume either layout directly without constructing
-an im2col activation tensor. Kernels whose selected row is not block aligned
-fall back through compatible storage types and finally F16.
+- `native` — GGML's native row layout, no transform.
+- `channel_rows` — Conv1D weight logical `[K, Cin, Cout]` is stored as
+  `[Cin, K, Cout]` (layout axes `{1, 0, 2}`) so each quantization row is block
+  aligned.
+- `flattened_rows` — spatial kernel dims and input channels are flattened into
+  the row dimension; the logical shape is preserved in `logical_shape`
+  metadata.
+- `flexible_rows` — 2D convolution accepts either channel-row or
+  flattened-row storage.
+
+`io::TensorInfo` carries `storage_type`, `storage_shape`, `logical_shape`, and
+`tensor::Layout`; the loader compares the logical shape with the parameter
+expectation and rejects wrong layouts, non-block-aligned quantized rows, and
+storage types outside the capability list.
 
 ## Compute policy
 
-- Q4/Q8 linear weights remain quantized and are consumed by backend matmul.
-- CUDA and SYCL consume F16 linear weights directly.
-- CPU promotes F16 linear weights and F16 linear inputs to F32 when required by
-  its matmul kernels.
-- Conv1D and ConvTranspose1D consume Q4_0/Q4_K/Q8_0/F16 weights directly and
-  always execute through the project-owned CPU, CUDA, or SYCL implementation.
-- CPU low-bit and F16 convolution paths use AVX2/FMA block dot or AXPY loops;
-  CUDA and SYCL decode blocks inside their device kernels.
-- Activations are F32 by default. Operators may preserve F16 activations where
-  supported, but low-bit activation quantization is not used.
-- Attention Q/K scores, normalization statistics, softmax, and matmul
-  accumulation remain F32. KV values may remain F16.
+`runtime::ComputePolicy` selects graph-time numeric behavior:
 
-`GGUFModel` owns descriptors and backend-resident weights. Sessions only share
-these immutable model-replica resources; no process-global cache is keyed by a
-tensor data pointer.
+- activations default to F32 (`activation_type`);
+- `cast_f16_weights_on_cpu` / `cast_f16_inputs_on_cpu` promote F16 to F32 on
+  CPU where matmul kernels need it;
+- `accumulation_precision` (`GGML_PREC_F32` by default) keeps matmul and
+  normalization accumulation in F32;
+- presets: `default_policy()`, `fast_cpu()`, `gpu_f16()`,
+  `for_backend(backend, prefer_f16_on_gpu)`.
 
-Model-specific immutable transforms use the same `ModelTensorArena` through
-`prepared_weights`. This includes BERT embedding dequantization, HuBERT
-WeightNorm folding, and repeated BigVGAN anti-alias filters. Staged host data is
-released immediately after the arena is uploaded.
+KV cache storage accepts F32, F16, Q8_0, and Q4_0 when `head_dim` satisfies
+the format block size. Low-bit activations are not used.
 
-Mutable inputs are not allowed in `prepared_weights`. BERT and HuBERT create
-their inputs in each execution graph. VITS currently uses a separate
-`runtime_tensors` arena while the pipeline serializes inference; moving that
-arena into `ITTSSession` is required before removing the pipeline inference
-mutex.
+## Loading rules
+
+- `io::load_into` is strict by default: missing required parameters, unexpected
+  source tensors, duplicates, logical shape mismatches, and unsupported
+  storage are errors.
+- Optional parameters may be absent; tied parameters resolve after binding.
+- Weights are uploaded into backend-resident storage owned by the attached
+  `io::StateDict`; model sessions share only these immutable weights.
+- A backend that cannot consume a stored type directly must either get kernel
+  support or conversion must pick another storage type. There is no hidden
+  dequantization fallback.

@@ -28,8 +28,8 @@ Concrete model implementations are provider-owned:
 ```text
 providers/gpt_sovits/models/{bert,hubert,speaker_encoder,t2s,vits}
 providers/gpt_sovits/frontend
-providers/chat_tts/models/...
 providers/qwen3_tts/models/...
+providers/<other>/models/...
 ```
 
 Directories do not claim that every TTS architecture has SSL, text, language

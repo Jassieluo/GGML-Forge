@@ -1,27 +1,29 @@
 # GGML-Forge Documentation
 
-Project documentation is classified by subsystem. Source, model, and script
-directories should not contain project README files; third-party provenance
-and generated upstream documentation are the only exceptions.
+GGML-Forge is a C++23 inference foundation built on GGML. Documentation is
+grouped by subsystem; shared layers stay provider-independent and each model
+category owns its own lifecycle.
 
 ## Architecture
 
-- [Repository layout](architecture/repository-layout.md)
-- [Runtime assets](architecture/runtime-assets.md)
+- [Repository layout](architecture/repository-layout.md) — directories, layers, dependency direction
+- [Runtime assets](architecture/runtime-assets.md) — model and asset placement
 
 ## Execution foundation
 
-- [NN documentation index](nn/README.md) / [NN 中文索引](nn/README.zh-CN.md)
-- [NN public API](nn/api.md) / [NN 公共接口](nn/api.zh-CN.md)
-- [Extending NN](nn/extending.md) / [扩展 NN](nn/extending.zh-CN.md)
-- [NN architecture](nn/architecture.md)
-- [Using NN](nn/usage.md)
-- [Quantization runtime](nn/quantization.md)
-- [Ops documentation index](ops/README.md) / [Ops 中文索引](ops/README.zh-CN.md)
-- [Ops public API](ops/api.md) / [Ops 公共接口](ops/api.zh-CN.md)
-- [Extending Ops](ops/extending.md) / [扩展 Ops](ops/extending.zh-CN.md)
-- [Ops runtime](ops/runtime.md)
-- [Using Ops](ops/usage.md)
+- [Tensor and Context](tensor/README.md) — `tensor::Context` / `tensor::Tensor`, shape conventions, graph construction
+- [Runtime and IO](runtime/README.md) — `runtime::Executor` / `Graph`, workspaces, schemas, strict weight loading
+- [Ops](ops/README.md) / [Ops 中文索引](ops/README.zh-CN.md)
+  - [Ops public API](ops/api.md) / [Ops 公共接口](ops/api.zh-CN.md)
+  - [Using Ops](ops/usage.md)
+  - [Extending Ops](ops/extending.md) / [扩展 Ops](ops/extending.zh-CN.md)
+  - [Ops runtime](ops/runtime.md)
+- [NN](nn/README.md) / [NN 中文索引](nn/README.zh-CN.md)
+  - [NN architecture](nn/architecture.md)
+  - [NN public API](nn/api.md) / [NN 公共接口](nn/api.zh-CN.md)
+  - [Using NN](nn/usage.md)
+  - [Extending NN](nn/extending.md) / [扩展 NN](nn/extending.zh-CN.md)
+  - [Quantization runtime](nn/quantization.md)
 
 ## Model categories
 

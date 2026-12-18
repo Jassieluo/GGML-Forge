@@ -10,11 +10,10 @@
 - 常用操作需要统一的 CPU/CUDA/SYCL 行为和 shape 规则；
 - 否则模型代码中会出现 backend 分支。
 
-不能仅仅为了让名字看起来像 PyTorch，就给成熟的 GGML 原生算子增加虚拟 op。此时只需要通过 `nn::functional` 暴露。Embedding 就是一个有 Forge 公开语义包装、但刻意继续使用原生 GET_ROWS kernel 的例子。
+不能仅仅为了让名字像 PyTorch，就给成熟的 GGML 原生算子增加虚拟 op；此时通过
+`nn::functional` 暴露即可。Embedding 是保留原生 GET_ROWS kernel 的 Forge 公开语义包装。
 
 ## 涉及的文件
-
-一个完整的新算子通常会修改：
 
 ```text
 include/ops/contracts/<op>.h          语义契约
@@ -26,75 +25,61 @@ src/ops/ops-sycl/<op>.cpp             SYCL kernel
 src/ops/ops-*/ops_*.{cpp,cu}          声明、probe、registry entry
 src/ops/ops-*/CMakeLists.txt           backend 源文件列表
 src/ops/CMakeLists.txt                 core wrapper 源文件
-tests/ops/<domain>/test_<op>.cpp    参考实现与后端测试
+tests/ops/<domain>/test_<op>.cpp     参考实现与后端测试
 tests/ops/CMakeLists.txt              测试注册
 include/nn/functional/...              可选 NN 接口
 docs/ops/api*.md                       中英文 API 更新
 ```
 
-算子可以有意使用原生 GGML，也可以暂时只支持部分后端，但这种决定和 fallback 行为必须明确并经过测试。
+算子可以有意使用原生 GGML 或只支持部分后端，但这种决定和 fallback 行为必须明确
+并经过测试。
 
 ## 1. 定义语义与参数编码
 
-Contract 是以下规则的唯一来源：
-
-- 输入顺序和 optional 输入；
-- 逻辑张量布局；
-- 输出 shape 推导；
-- 各后端共享的 dtype 和量化存储规则；
-- 公开 config 验证；
-- 紧凑 `op_params` 编码/解码；
-- 输出验证。
+Contract 是以下规则的唯一来源：输入顺序与 optional 输入、逻辑布局、输出 shape
+推导、共享的 dtype/量化存储规则、公开 config 验证、`op_params` 编解码、输出验证。
 
 ```cpp
 // include/ops/contracts/example.h
 namespace ggml_ops_ext {
 
-struct ops_example_config {
-    int32_t axis = 0;
-    float scale = 1.0f;
-};
-
-struct ops_example_encoded_params {
-    int32_t axis = 0;
-    float scale = 1.0f;
-};
+struct ops_example_config { int32_t axis = 0; float scale = 1.0f; };
+struct ops_example_encoded_params { int32_t axis = 0; float scale = 1.0f; };
 static_assert(sizeof(ops_example_encoded_params) <= 64);
 
 inline bool ops_encode_example(
-    const ops_example_config& config,
-    ops_example_encoded_params& encoded) {
+    const ops_example_config& config, ops_example_encoded_params& encoded) {
     if (config.axis < 0 || config.axis >= GGML_MAX_DIMS) return false;
     encoded = {config.axis, config.scale};
     return true;
 }
 
-inline ops_status ops_validate_example(
-    const ops_request& request) {
+inline ops_status ops_validate_example(const ops_request& request) {
     if (!request.srcs || request.n_srcs < 1 || !request.srcs[0]) {
-        return ops_status::error(
-            ops_status_code::invalid_request, "Example input is missing");
+        return ops_status::error(ops_status_code::invalid_request, "Example input is missing");
     }
-    // 解码参数、检查输入 shape/type；request.output 非空时检查输出。
+    // 解码参数，校验源张量 shape/type；request.output 非空时也校验输出。
     return ops_status::ok();
 }
 
 } // namespace ggml_ops_ext
 ```
 
-GGML 为 `op_params` 保留 64 字节。这里不能存指针、只在主机存在的对象、`size_t` 或依赖 ABI 的结构。使用固定宽度字段，并通过 `memcpy` 搬运 float/integer bit；缩窄前检查溢出。
+GGML 为 `op_params` 保留 64 字节：不能存放指针、host 对象、`size_t` 或依赖 ABI 的
+结构。使用定宽字段和 `memcpy` 传递位模式；缩窄前检查溢出。各 backend 必须调用同一
+契约：CUDA 或 SYCL kernel 不能接受 CPU 拒绝的形状，也不能自行解释 axis/padding 顺序。
 
-所有后端必须调用共享 contract。CUDA/SYCL 不能悄悄接受 CPU 拒绝的 shape，也不能重新解释 axis 或 padding 顺序。
+## 2. 保留虚拟算子 ID
 
-## 2. 分配虚拟算子 ID
-
-在 `ops_virt_op_type` 的 `GGML_OP_OPS_VIRT_COUNT` 之前增加值。虚拟 ID 从 2000 开始，避免与 GGML core op 冲突。该值会跨共享库边界，修改 enum 后必须重编全部 Forge Ops backend。
-
-属于通用验证路由的算子要加入 `ops_validate_request_contract`。ConvND、PoolND、PadND、ResizeND 这类几何家族可以使用专门 probe。
+在 `ops_virt_op_type` 中 `GGML_OP_OPS_VIRT_COUNT` 之前增加一个值。虚拟 ID 从 2000
+开始。该枚举跨共享库边界，修改后必须重建所有 Forge Ops backend。在
+`ops_validate_request_contract` 中加入验证分支，或像 ConvND、PoolND、PadND、ResizeND
+那样使用专用 probe。
 
 ## 3. 实现公开构图函数
 
-Core wrapper 负责验证输入/config、探测目标 backend、创建输出 shape、写入编码参数并定义 fallback。
+core wrapper 验证输入/config、探测所选 backend、创建输出 shape、保存编码参数并
+确定 fallback 策略。
 
 ```cpp
 ggml_tensor* ggml_ops_example(
@@ -119,17 +104,18 @@ ggml_tensor* ggml_ops_example(
         return output;
     }
 
-    // 存在语义等价 GGML 组合时返回组合，否则返回 nullptr。
-    // 不能偷偷把算子移动到 CPU。
+    // 有语义等价的 GGML 组合时返回它；否则返回 nullptr。
+    // 绝不把算子静默移到 CPU。
     return nullptr;
 }
 ```
 
-Fallback 顺序属于这里，不能散落在模型代码中。Fallback 必须保持 shape、dtype、mask、mutation 和 dependency 语义。不能仅仅为了不返回 `nullptr`，就重新引入已知会产生巨大 workspace 的路径。
+fallback 顺序属于这里，而不是模型代码。fallback 必须保持 shape、dtype、masking、
+mutation 和 dependency 语义，也不能为了不返回 `nullptr` 而制造过大的 workspace。
 
-## 4. 实现后端 kernel
+## 4. 实现 backend kernel
 
-最简单的形式是由 `make_ops_kernel` 适配的 bool 入口：
+便捷形式是布尔入口，由 `make_ops_kernel` 适配：
 
 ```cpp
 bool ops_cpu_op_example(ggml_backend_t backend, ggml_tensor* node) {
@@ -144,42 +130,25 @@ bool ops_cpu_op_example(ggml_backend_t backend, ggml_tensor* node) {
 }
 ```
 
-需要更丰富错误或 `ops_execution_context` 资源时，直接实现返回 `ops_status` 的 `ops_kernel_execute_t`。
+需要更丰富错误或 `ops_execution_context` 资源时，直接实现返回 `ops_status` 的
+`ops_kernel_execute_t`。
 
-### CPU 规则
+- **CPU**：用 `ggml_ops_ext::cpu::backend_thread_count(backend)` 读取线程数（不用
+  进程级设置）；并行化外层独立工作；每个 worker/tile 的临时存储有界；dtype 和
+  量化分支放在热循环外；不要展开完整量化权重。
+- **CUDA**：从 `ops_cuda_common.cuh` 获取 device/stream；launch 前设置 device；
+  用 stream 有序的临时分配；报告 launch 错误但不在 op 内
+  `cudaDeviceSynchronize`；按能力路由，不检查产品名或 PCI ID。
+- **SYCL**：通过 `ops_sycl.h` bridge 获取 queue；异步提交；local memory/work-group
+  大小受目标架构保证；探测 subgroup 假设；Forge kernel 留在 `ggml_ops_ext_sycl`，
+  不要修改上游 GGML。
 
-- 通过 `ggml_ops_ext::cpu::backend_thread_count(backend)` 获取线程数，不能使用进程级线程配置。
-- 并行化外层独立任务，临时内存限制在每 worker/tile 的固定范围。
-- 在热循环外完成 dtype 和量化 dispatch。
-- 适用时复用现有 AVX2/F16C 和量化 block helper。
-- 不能通过展开完整量化权重来“临时支持”某种格式。
+所有 backend 都必须支持跨 tile 边界的非平凡长度，并精确实现边界语义。
 
-### CUDA 规则
+## 5. 增加 probe 与注册项
 
-- 通过 `ops_cuda_common.cuh` 获取 device 和 stream。
-- launch 前设置 device，并提交到 backend stream。
-- 需要 workspace 时使用 stream-ordered 临时分配。
-- 报告 launch error，但不能在算子内调用 `cudaDeviceSynchronize`。
-- 按 capability/shape/type 路由，不能按产品名或 PCI ID 路由。
-
-### SYCL 规则
-
-- 通过 `ops_sycl.h` bridge 获取 queue。
-- 异步 submit，不能在每个算子内部 `queue.wait()`。
-- local memory 和 work-group size 必须受目标架构类别保证。
-- 除非 kernel 明确请求并探测，否则不能依赖固定 subgroup。
-- Forge kernel 留在 `ggml_ops_ext_sycl`，不能为了 Forge 专用算子修改上游 GGML。
-
-所有后端都必须支持跨 tile 的非整齐长度，并精确实现首尾 tile 的 padding/有效域语义。
-
-## 5. 增加 Probe 和 Registry Entry
-
-每个 backend 的 `ops_cpu.cpp`、`ops_cuda.cu`、`ops_sycl.cpp` 需要：
-
-1. kernel 入口声明；
-2. probe 函数或共享 contract probe；
-3. 命名 kernel 表项；
-4. 在对应 CMake 源文件列表中加入实现。
+每个 backend 文件（`ops_cpu.cpp`、`ops_cuda.cu`、`ops_sycl.cpp`）需要：入口声明、
+probe（或共享 contract probe）、具名 kernel 表项，以及该 backend CMake 列表中的源文件。
 
 ```cpp
 static ops_probe_result supports_example(const ops_request& request) {
@@ -191,52 +160,52 @@ static ops_probe_result supports_example(const ops_request& request) {
 
 static const ops_kernel_entry CPU_KERNELS[] = {
     make_ops_kernel<ops_cpu_op_example>(
-        GGML_OP_OPS_VIRT_EXAMPLE,
-        "cpu.example", supports_example, 100),
+        GGML_OP_OPS_VIRT_EXAMPLE, "cpu.example", supports_example, 100),
 };
 ```
 
-Kernel 名称应是稳定的诊断标识。Priority 用于从多个兼容实现中选择；support check 不能进行基准测试或读取具体产品名称。
-
-注册按 `CPU`、`CUDA`、`SYCL` 这样的 `backend_name_prefix` 匹配，同一个前缀不能注册两次。
+kernel 名是稳定的诊断标识。priority 在多个兼容实现间选择；probe 不应做基准测试
+或检查产品名。注册按 `backend_name_prefix`（如 `CPU`、`CUDA`、`SYCL`）匹配，同一
+前缀不能注册两次。
 
 ## 6. 量化存储
 
-算子接受权重时：
+如果算子接受权重：定义语义权重布局；在热循环外调用一次
+`ops_describe_quantization`；在 contract/probe 中强制行 block 对齐；只解码当前工作
+需要的 tile/block；除非有明确策略，否则用 F32 累加；新的参数族还需要转换器与 NN
+`Parameter::Usage` 支持。“支持量化”指直接消费打包存储，展开全部权重不算支持。
 
-1. 定义语义 weight layout；
-2. 在热循环外调用一次 `ops_describe_quantization`；
-3. 在 contract/probe 中检查量化行 block 对齐；
-4. 只解码当前计算需要的 tile/block；
-5. 除非有明确策略，reduction 使用 F32 累加；
-6. 新参数家族还要增加 converter 和 NN `Parameter::Usage` 支持。
+## 7. 通过 NN 暴露
 
-“支持量化”意味着直接从 packed storage 执行。在模型加载或每次调用时展开全部权重不算量化支持。
+模型代码不应包含 backend kernel 头文件。增加返回 `tensor::Tensor` 的
+`nn::functional` 重载：
 
-## 7. 从 NN 暴露
+```cpp
+tensor::Tensor example(const tensor::Tensor& x, ...) {
+    tensor::Context& ctx = tensor::require_context(x);
+    ggml_tensor* out = ggml_ops_example(ctx.native_handle(), x.raw(), ..., ctx.backend());
+    if (!out) throw std::runtime_error("nn::F::example returned nullptr");
+    return tensor::Tensor::from_ggml(ctx, out);
+}
+```
 
-通用模型代码不应包含后端 kernel 头文件。为算子增加 `nn::functional` 包装；涉及状态时再增加 `nn::Module` Layer。NN 负责方便的默认参数和模型侧布局，Ops 仍然是语义/后端边界。
+涉及状态时再增加 `nn::Module` 层。NN 负责方便的默认参数与模型侧布局；Ops 仍是
+语义/backend 边界。
 
-## 8. 正确测试
+## 8. 测试与验证
 
 新算子测试必须：
 
-- 动态 backend 构建中调用 `ggml_backend_load_all`；
-- 初始化链接的 Forge backend library 并 acquire Ops hook；
-- 要求至少真正执行一个设备，禁止空设备枚举导致假通过；
-- 枚举 CPU/CUDA/SYCL，但不能匹配具体 GPU 型号；
-- 覆盖所有承诺的 dtype 和量化类型；
-- 按适用情况测试极小、奇数、边界、跨 tile、batch、groups 和非默认参数；
-- 对照独立主机参考或可信语义组合；
-- 性能计时前后同步 backend；
-- 容差按 dtype/量化设置，不能按设备型号设置；
-- 融合算子要与旧组合路径比较性能，并拒绝明显退化。
+- 在动态 backend 构建中加载 backend，初始化已链接的 Forge 库并 acquire hook；
+- 要求至少存在一个设备，枚举 CPU/CUDA/SYCL，不匹配具体型号；
+- 覆盖所有承诺的 dtype 与量化类型；
+- 覆盖极小、奇数、边界、多 tile、batch、group 与非默认参数；
+- 与独立 host 参考或可信组合比较；
+- 计时前同步；按 dtype 而不是设备型号区分容差；
+- 对比融合前后的性能并拒绝明显回退。
 
-测试要加入 `tests/ops/CMakeLists.txt` 中的 `_ops_simple_tests`（多 suite 测试需加入 `_ops_dev_targets` 以纳入 `forge-ops-dev`）。
-
-## 9. 构建与验证
-
-使用项目 preset 和专门的 Ops 开发目标：
+在 `tests/ops/CMakeLists.txt` 的 `_ops_simple_tests` 注册测试（或向
+`_ops_dev_targets` 追加自定义目标以进入 `forge-ops-dev`）。
 
 ```powershell
 cmake --preset x64-windows-cuda-sycl-cpu-dl-release-f16
@@ -246,17 +215,17 @@ ctest --preset x64-windows-cuda-sycl-cpu-dl-release-f16-ops-dev --output-on-fail
 git diff --check
 ```
 
-修改公共 Ops 头文件会重编很多依赖。只修改一个 CUDA/SYCL 源文件时，应只重编较小的 Forge backend library，而不是上游 GGML。单元测试通过后，如果算子位于真实推理链路，还要运行对应 provider 端到端模型。
+修改公开 Ops 头文件会重编大量依赖；只改一个 CUDA/SYCL 源文件应只重编对应的小型
+Forge backend 库。算子位于真实推理路径时，再运行端到端 provider 测试。
 
 ## 完成清单
 
-- 写 kernel 前已经确定语义和 layout。
-- 编码参数使用固定宽度且不超过 64 字节。
-- 所有 backend 使用相同 contract 并验证输出。
-- 不支持情况明确，不存在静默 CPU 传输。
-- Fallback 语义和 workspace 成本合理。
-- 量化权重保持 packed。
-- Kernel 异步提交并使用 backend 所有的 stream/queue。
-- 路由中没有具体设备型号检查。
-- CPU/CUDA/SYCL 正确性和性能均已测量。
-- NN 包装与中英文文档同步更新。
+- 语义与布局先于 kernel 代码写清楚。
+- 编码参数定宽且不超过 64 字节。
+- 所有 backend 使用同一 contract 并校验输出。
+- 不支持的情况显式失败，没有静默 CPU 转移。
+- fallback 语义与 workspace 成本可接受。
+- 量化权重保持打包；kernel 异步提交。
+- 路由不含具体设备型号检查。
+- CPU/CUDA/SYCL 的正确性与性能均已测量。
+- NN 包装与中英文文档已更新。

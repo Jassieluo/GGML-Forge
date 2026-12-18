@@ -1,146 +1,138 @@
 # 扩展 NN
 
-## 先确定正确层级
+## 代码放在哪里
 
-新增代码前先判断需求属于哪一层：
-
-| 需求 | 放置位置 |
+| 需求 | 位置 |
 | --- | --- |
-| 基于现有 NN/Ops/GGML 的无状态组合 | `include/nn/functional/`、`src/nn/functional/` |
+| 由 tensor/ops/GGML 调用组成的无状态组合 | `include/nn/functional/`、`src/nn/functional/` |
 | 带参数或子模块的可复用对象 | `include/nn/layers/`、`src/nn/layers/` |
-| 可复用的可变执行状态 | `include/nn/runtime/`、`src/nn/runtime/` |
-| 模型制品解析或权重绑定 | `include/nn/io/`、`src/nn/io/` 和 schema |
-| 新融合语义或缺少高效后端实现 | 先扩展 Ops，再从 NN 暴露 |
-| 模型版本、provider、tokenizer 或 pipeline 策略 | provider，而不是 NN |
+| 可复用的可变执行状态 | `include/nn/cache/` 或专门的 runtime 对象 |
+| 新的张量级操作 | `include/tensor/tensor.h`、`src/tensor/tensor.cpp` |
+| 新的融合语义或后端 kernel | 先扩展 Ops，再通过 NN 暴露 |
+| 模型制品解析、schema、权重绑定 | `include/io/`、`src/io/` |
+| 模型版本、provider、tokenizer、pipeline 策略 | provider，而非 NN |
 
-不要仅仅为了给已有 GGML 算子换名字就创建 Forge 虚拟算子。GGML 已经具备正确且优化过的后端支持时，一层轻量 NN 包装就足够。
+不要仅仅为了让名字像 PyTorch 就新增 Forge 虚拟算子；一个小的 `nn::functional`
+包装即可。Embedding 就是保留原生 GET_ROWS kernel 的公开 NN 包装示例。
 
-## 新增 Functional 函数
+## 新增 functional 构建函数
 
-1. 在 `include/nn/functional/` 对应头文件中声明无状态构图函数。
+1. 在 `include/nn/functional/` 对应头文件中声明
+   `tensor::Tensor name(const tensor::Tensor&, ...)`。
 2. 在 `src/nn/functional/` 中实现。
-3. Forge 拥有语义或路由时调用公开 `ggml_ops_*`；否则组合原生 GGML 节点。
-4. 底层必要调用不受支持时，原样返回 `nullptr`。
-5. 新源文件加入 `src/nn/CMakeLists.txt`。
-6. 通用头文件加入 `include/nn/nn.h`。
+3. 用 `tensor::require_context(x)`（或 `tensor::require_same_context(a, b, ...)`）
+   取得 context；把 `ctx.native_handle()`、`ctx.backend()`、`ctx.compute_policy()`
+   传给底层构建器。
+4. 校验形状；误用时抛出清晰的 `std::invalid_argument`。
+5. 用 `tensor::Tensor::from_ggml(ctx, raw[, shape])` 返回：不传 shape 时按 GGML
+   节点推断逻辑形状；传 shape 时元素数必须一致。
+6. 新源文件加入 `src/nn/CMakeLists.txt`；通用接口从 `include/nn/nn.h` 导出。
+7. 在 `tests/nn/` 增加测试。
 
 ```cpp
 // include/nn/functional/example.h
-ggml_tensor* example(
-    ggml_context* ctx, ggml_tensor* input,
-    ggml_backend_t backend = nullptr);
+namespace nn::functional {
+tensor::Tensor example(const tensor::Tensor& x);
+}
 
 // src/nn/functional/example.cpp
-ggml_tensor* nn::functional::example(
-    ggml_context* ctx, ggml_tensor* input, ggml_backend_t backend) {
-    if (!ctx || !input) return nullptr;
-    return ggml_ops_example(ctx, input, backend);
+#include "nn/functional/example.h"
+
+namespace nn::functional {
+tensor::Tensor example(const tensor::Tensor& x) {
+    tensor::Context& ctx = tensor::require_context(x);
+    ggml_tensor* out = ggml_sqr(ctx.native_handle(), x.raw());
+    return tensor::Tensor::from_ggml(ctx, out);
+}
 }
 ```
 
-Functional 层负责公开 shape 约定和默认参数。kernel 细节、stream、同步以及设备名称判断都不能放在这里。
+需要 backend 或 policy 的原始辅助函数放在 `detail` 命名空间（例如
+`nn::functional::detail::linear`）；模型代码只应调用公开的 `tensor::Tensor`
+重载。后端 kernel 细节、stream 和 device 名称判断不属于 NN。
 
-## 新增有状态 Layer
+## 新增有状态层
 
-继承 `Module<Derived>`，把参数和子模块注册为成员引用，并通过 Functional 函数实现 `forward`。
+继承 `nn::Module`，把参数和子模块暴露为字段，并通过 functional 构建器实现
+`forward`。聚合模块无需宏；带自定义构造函数的类使用 `NN_MODULE(...)`。
 
 ```cpp
-class AffineActivation : public nn::Module<AffineActivation> {
+class AffineActivation final : public nn::Module {
 public:
-    nn::Parameter& weight = parameter(
-        "weight", nn::Parameter::required(
-            std::nullopt, nn::Parameter::Usage::linear_weight));
-    nn::Parameter& bias = parameter(
-        "bias", nn::Parameter::optional(
-            std::nullopt, nn::Parameter::Usage::bias));
+    nn::Parameter weight = nn::Parameter::required(
+        std::nullopt, nn::Parameter::Usage::linear_weight);
+    nn::Parameter bias = nn::Parameter::optional(
+        std::nullopt, nn::Parameter::Usage::bias);
 
-    ggml_tensor* forward(
-        nn::Context& context, ggml_tensor* input,
-        ggml_backend_t backend = nullptr) {
-        ggml_context* ctx = context.native_handle();
-        ggml_tensor* value = nn::F::linear(
-            ctx, input, weight.tensor(), bias.local_tensor(), backend);
-        return value ? ggml_relu(ctx, value) : nullptr;
+    NN_MODULE(weight, bias)
+
+    tensor::Tensor forward(const tensor::Tensor& x) {
+        tensor::Context& ctx = tensor::require_context(x);
+        ggml_tensor* out = functional::detail::linear(
+            ctx.native_handle(), x.raw(), weight.tensor(), bias.local_tensor(),
+            resolve_backend(ctx), ctx.compute_policy());
+        if (!out) throw std::runtime_error("AffineActivation::forward returned nullptr");
+        return tensor::Tensor::from_ggml(ctx, out, x.shape());
     }
 };
 ```
 
 规则：
 
-- Module 的入口（`forward`/`prefill`/`decode`）统一接收 `nn::Context&`；只有无状态的
-  `nn::functional` 层接收裸 `ggml_context*`。调用 functional 或原生 GGML 构图函数时用
-  `context.native_handle()` 解包。
-- 加上父模块前缀后，Parameter 名称必须与转换器/GGUF 张量路径一致。
-- optional 参数使用 `local_tensor()`；required 或 tied 参数需要解析时使用 `tensor()`。
-- 声明最具体的 `Parameter::Usage`，不能为了绕过加载检查而把卷积或 Embedding 权重标记成 generic。
-- 不要用裸指针手工拥有子模块，`submodule` 同时完成所有权和注册。
-- Module 必须保持不可复制、不可移动；运行时数量的集合使用模块容器。
-- `forward` 只构建计算图。持久可变 buffer 应放在 runtime 对象里，不能放进临时 Context 或进程全局变量。
+- 字段名构成规范参数路径（`layers.0.attn.q_proj.weight`），必须与转换器和 GGUF
+  张量名一致。
+- 可选参数用 `local_tensor()`；`tensor()` 用于解析 required/tied 参数，未绑定时抛错。
+- 选择最具体的 `Parameter::Usage`；不要为了绕过 loader 校验把卷积或 embedding
+  权重标成 `generic`。
+- 字段可以是 `nn::Parameter`、子 `nn::Module`、`std::optional`、
+  `unique_ptr`/`shared_ptr`、`std::vector`、`std::array` 或字符串键 map。
+- 模块不可拷贝、可移动；不要让容器移动已注册字段而改变其地址。
+- `forward` 只构建图节点。持久可变缓冲属于 runtime 对象（如 `nn::KVCache`），
+  不要放进 context 或全局变量。
 
 ## 动态模块结构
 
-重复编号 block 使用 `ModuleList<T>`，命名变体使用 `ModuleDict<T>`，重复参数使用 `ParameterList`。自动生成的名称会成为 state path，例如 `layers.0.*`、`experts.router.*`。
+`nn::Sequential` 串联步骤（`add<T>(name, args...)`、`emplace_back<T>(args...)`，
+或 `std::function<tensor::Tensor(tensor::Tensor)>`）。`nn::ModuleDict<T>` 保存
+命名变体（`emplace(name, args...)`、`at(name)`）。`std::vector<Block>` 字段会被
+反射遍历，下标成为路径（`layers.0.*`）。在加载权重前构造最终模块树。
 
-```cpp
-nn::ModuleList<Block>& layers =
-    submodule<nn::ModuleList<Block>>("layers");
+## 参数存储策略
 
-for (int i = 0; i < count; ++i) {
-    layers.emplace_back(/* constructor args */);
-}
-```
+存储能力由 `include/ops/contracts/quantization.h` 中的 `ops_parameter_usage` 与
+`ops_storage_capability` 定义。新增参数族时：
 
-加载权重前必须构建最终模块树。`load_into` 之后改变模块树会破坏预期 schema，并让新参数处于未绑定状态。
+1. 增加语义化的 usage 值；不要按张量名区分策略。
+2. 定义可接受的直接存储类型和量化布局。
+3. 在 NN 层设置 usage。
+4. 让转换器输出满足策略的 storage shape、logical shape 与 layout 元数据。
+5. 为接受和拒绝的制品增加严格 loader 测试。
 
-## 扩展 Parameter 存储类型
+loader 不会反量化或猜测布局：不支持的存储类型必须由转换或后端 kernel 解决。
 
-Parameter 存储策略由 `include/ops/contracts/quantization.h` 中的 `ops_parameter_usage` 和 `ops_storage_capability` 定义。
+## 自定义模型源
 
-新的参数家族需要独立布局或类型策略时：
+权重不是 GGUF 时实现 `io::Source`：稳定的 `TensorInfo`、唯一查找名、精确字节数
+和有边界的 `read`。格式/版本策略留在 provider 或转换器；`io::load_into` 只看到
+通用张量源。详见 [runtime/README.md](../runtime/README.md)。
 
-1. 增加语义 usage，不能按张量名称匹配策略。
-2. 定义允许直接执行的存储类型和量化布局。
-3. 在 NN Layer 中使用该 usage。
-4. 让转换器输出满足策略的 `storage_shape`、`logical_shape` 和 `Layout` 元数据。
-5. 为允许和拒绝的制品分别增加严格加载测试。
+## 测试与评审清单
 
-加载器不会偷偷反量化不支持的权重，也不会猜测布局。后端不能直接消费某种存储时，应由转换选择其他类型，或者给 Ops 后端补上支持。
+至少覆盖：规范参数路径与 `ModelSchema`；required、optional、tied、缺失、多余和
+重复参数；逻辑/存储形状与布局校验；与主机参考结果的对比；各 CPU/CUDA/SYCL
+路径；借用/复制输入的生命周期。
 
-## 新增模型制品 Source
+- 代码放在 NN 而不是 provider 或 backend，是否有具体理由？
+- 参数路径是否稳定并与转换器兼容？
+- 逻辑形状和存储布局是否保持分离？
+- 错误是否明确？不支持的情况是否被拒绝而不是静默退回 CPU？
+- 模型与 functional 代码中是否没有 backend/device 名称分支？
 
-权重不是 GGUF 时实现 `nn::io::Source`。实现必须提供稳定的 `TensorInfo`、唯一名称查找、精确字节数和有边界的 `read`。格式和版本策略留在 provider 或转换器中，`load_into` 应继续只看到通用张量 Source。
-
-## 测试
-
-至少覆盖：
-
-- 规范参数路径和 `ModelSchema` 输出；
-- required、optional、tied、缺失、多余和重复参数；
-- 逻辑形状、存储形状和布局检查；
-- 与主机参考或可靠 GGML 组合一致的图输出；
-- NN 功能暴露 Forge 算子时的 CPU/CUDA/SYCL 路由；
-- borrowed/copied 输入及异步执行的生命周期。
-
-NN 测试放在 `tests/nn/`。算子数值和后端测试放在 `tests/ops/`；不能只通过一个大型 provider 模型间接测试 kernel。
-
-## 构建检查
-
-只有 NN 改动时构建 NN library 和对应测试。涉及 Ops 时先使用专门的 Ops preset：
+NN 改动可构建对应测试目标，例如：
 
 ```powershell
-cmake --preset x64-windows-cuda-sycl-cpu-dl-release-f16
-cmake --build --preset x64-windows-cuda-sycl-cpu-dl-release-f16-ops-dev --target <test-target> -j 32
-ctest --preset x64-windows-cuda-sycl-cpu-dl-release-f16-ops-dev --output-on-failure
+cmake --build --preset x64-windows-cuda-sycl-cpu-dl-release-f16 --target test_nn_blocks
+ctest --test-dir build-x64-windows-cuda-sycl-cpu-dl-release-f16 -R "^nn\\." --output-on-failure
 ```
 
-修改真实模型使用的 Layer 后，还要运行对应 provider 的端到端测试。
-
-## Review 清单
-
-- 代码放在 NN 而不是 provider 或 backend 是否有明确理由？
-- 参数路径是否稳定并与转换器兼容？
-- 逻辑 shape 与存储 layout 是否分离？
-- 不支持的构图是否返回 `nullptr` 或清晰错误？
-- 模型和 Functional 代码中是否没有 backend/device-name 分支？
-- 所有权和可变状态是否明确？
-- 中英文 API/扩展文档是否同步更新？
+修改真实模型使用的层后，再跑一次端到端 provider 测试。

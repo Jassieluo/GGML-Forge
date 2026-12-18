@@ -1,216 +1,145 @@
 # NN public API reference
 
-## Scope and include paths
+Include `nn/nn.h` for the complete surface, or individual headers under
+`include/nn/` for a narrower dependency. `nn::F` aliases `nn::functional`.
 
-The NN layer sits between provider models and Ops:
+NN builders take and return `tensor::Tensor`; the owning `tensor::Context` is
+taken from the operands. Shapes follow the logical PyTorch order described in
+[tensor/README.md](../tensor/README.md). Builders only create graph nodes —
+nothing runs until `runtime::Executor::build(...)` returns a `Graph` and
+`Graph::run()` is called.
 
-```text
-provider model -> nn::layers / nn::functional -> Forge Ops or native GGML
-```
+## Module
 
-Include `nn/nn.h` for the complete API. Individual headers under
-`include/nn/` may be used to keep dependencies narrow. `nn::F` is an alias for
-`nn::functional`.
+`nn::Module` is an empty base class (no virtual functions, no data members).
+A module implements `forward(...) -> tensor::Tensor`; `operator()` forwards to
+it. Fields of these types are discovered automatically:
 
-NN objects build GGML graphs; they do not execute eagerly. Tensor dimensions
-follow GGML order, with dimension 0 contiguous. A backend passed to an NN
-function is used for capability routing while the graph is built. The backend,
-weight storage, graph context, and borrowed input data must remain alive for
-their documented lifetimes.
+- `nn::Parameter`;
+- `nn::Module` subclasses;
+- `std::optional`, `std::unique_ptr`, `std::shared_ptr`;
+- `std::vector`, `std::array`, and `std::string`-keyed maps.
 
-## Context and tensor bindings
+Aggregate modules need no macro. Classes with user-defined constructors use
+`NN_MODULE(field1, field2, ...)` to expose their fields. Field names joined
+with `.` are the canonical parameter paths (`layers.0.attn.q_proj.weight`).
 
-`nn::Context` owns or borrows a `ggml_context`, tracks tensors created through
-it, and uploads bound input data before execution.
+Common members:
 
 | API | Purpose |
 | --- | --- |
-| `Context(bytes, no_alloc)` | Own a GGML metadata context. `no_alloc=true` is the normal backend-execution mode. |
-| `Context::borrow(ctx)` | Wrap an existing `ggml_context` without taking ownership. |
-| `empty(name, shape, type)` | Create an uninitialized tensor. |
-| `input<T>(...)` | Create an input that must be bound before execution. |
-| `constant<T>(..., data::copy(...))` | Copy host data into context-owned staging storage. |
-| `tensor<T>(..., data::borrow(...))` | Bind host storage without copying it. |
-| `zeros<T>` / `full<T>` | Create staged constant data. |
-| `bind`, `write`, `read` | Bind or transfer typed tensor data. |
-| `view` / `view_bytes` | Create validated tensor views. Use byte offsets for quantized storage. |
-| `create_graph`, `build`, `expand` | Create and populate a forward graph. |
-| `materialize()` | Upload dirty bound inputs. `Executor::compute` calls it automatically. |
-| `reset()` | Invalidate tensors and bindings, then reset the GGML context. |
+| `for_each_parameter`, `find_parameter`, `parameter_count` | Walk or look up parameters by path. |
+| `for_each_module`, `apply`, `for_each_buffer`, `find_buffer` | Walk the module tree and non-parameter buffers. |
+| `schema()` | Return an `io::ModelSchema` describing every parameter. |
+| `to(backend)`, `set_backend`, `backend`, `resolve_backend(ctx)` | Propagate or read the module backend. |
+| `state_dict()`, `attach_state_dict(state)` | Owned loaded weight state (`std::shared_ptr<const io::StateDict>`). |
+| `register_parameter`, `register_module`, `register_buffer` | Register fields held outside the reflected member list. |
 
-`nn::data::borrow` does not extend the source lifetime. The source must remain
-valid through `materialize()` or `compute()`. `nn::data::copy` is safer for
-temporary containers. Rvalue vectors cannot be borrowed.
-
-```cpp
-std::vector<float> values(256);
-nn::Context context(2 * 1024 * 1024);
-ggml_tensor* input = context.input<float>(
-    "input", {64, 4}, nn::data::borrow(values));
-ggml_tensor* output = ggml_sqr(context.native_handle(), input);
-ggml_cgraph* graph = context.build(output);
-```
-
-## Executor
-
-`nn::Executor` owns a GGML graph allocator for one application-owned backend.
-The backend must outlive the executor. It is a single-backend convenience: code
-that needs scheduler-based multi-backend graph splitting (`ggml_backend_sched_t`)
-should manage its own allocation instead.
-
-```cpp
-nn::Executor executor(backend);
-executor.prepare(context, graph);
-executor.compute(context, graph);
-context.read(output, result.data(), result.size());
-```
-
-- `prepare` allocates the graph and binds the exact `Context`/graph pair.
-- `compute` materializes inputs and uses `ops_backend_graph_compute`, so Forge
-  virtual operators are dispatched correctly.
-- `synchronize` waits for the backend to finish outstanding work.
-- Rebuilds and `Context::reset()` require another `prepare`.
-- `buffer_size()` reports the graph allocator buffer size.
-
-## Modules and parameter paths
-
-Stateful layers derive from `nn::Module<Derived>` and implement `forward`.
-`Module::operator()` forwards directly to `forward`.
-
-Parameters and owned children must be registered through the protected
-`parameter` and `submodule` helpers. Registration creates canonical dot paths
-used by schemas and loaders.
-
-```cpp
-class ProjectionBlock : public nn::Module<ProjectionBlock> {
-public:
-    nn::Linear& projection = submodule<nn::Linear>("projection");
-    nn::Parameter& scale = parameter(
-        "scale", nn::Parameter::optional(
-            std::nullopt, nn::Parameter::Usage::scalar));
-
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* input) {
-        ggml_context* ctx = context.native_handle();
-        ggml_tensor* value = projection(context, input);
-        return scale.is_bound() ? ggml_mul(ctx, value, scale.tensor()) : value;
-    }
-};
-```
-
-Child and parameter names must be one path segment and must not contain `.`.
-Modules are non-copyable and non-movable because registered members store stable
-addresses. Use `ModuleList<T>`, `ModuleDict<T>`, and `ParameterList` for dynamic
-collections.
-
-`ModuleBase` provides:
-
-- `for_each_parameter`, `find_parameter`, and `parameter_count`;
-- `schema()` for a loader-visible `ModelSchema`;
-- `to(backend)` to propagate a backend pointer to the module tree;
-- `attach_state_dict` and `state_dict` for immutable loaded weight ownership.
+Modules are non-copyable and movable; registered fields keep stable addresses.
 
 ## Parameter
 
-`nn::Parameter` describes presence, logical shape, and storage usage separately
-from the bound tensor.
+`nn::Parameter` describes presence, logical shape, usage, and sensitivity
+separately from the bound tensor.
 
 ```cpp
-nn::Parameter::required(
-    nn::Shape{768, 768}, nn::Parameter::Usage::linear_weight);
-nn::Parameter::optional(std::nullopt, nn::Parameter::Usage::bias);
+nn::Parameter weight = nn::Parameter::required(
+    tensor::Shape{768, 768}, nn::Parameter::Usage::linear_weight);
+nn::Parameter bias = nn::Parameter::optional(
+    std::nullopt, nn::Parameter::Usage::bias);
 ```
 
-Important methods:
+- `required(shape, usage, sensitivity)` / `optional(...)`;
+- `spec()`, `is_bound()`, `is_required()`, `is_tied()`, `sensitivity()`;
+- `bind(ggml_tensor*)`, `bind(const tensor::Tensor&)`, `bind(tensor, shape, layout, owner)`;
+- `tensor()` (resolves a tied parameter), `local_tensor()`, `clear()`;
+- `tie(other)`, `resolve_tie()`;
+- `logical_shape()`, `layout()`, `storage_type()`, `storage_capability()`,
+  `supports_direct_storage(type)`.
 
-- `bind(tensor)` or `bind(tensor, logical_shape, layout)`;
-- `tensor()` to resolve and return a bound or tied parameter;
-- `local_tensor()` to inspect only local binding;
-- `tie(other)` and `resolve_tie()` for shared weights;
-- `supports_direct_storage(type)` and `storage_capability()` for loader checks;
-- `logical_shape()`, `layout()`, and `storage_type()` for artifact/runtime
-  separation.
+`Parameter::Usage` is `ggml_ops_ext::ops_parameter_usage`: `generic`,
+`opaque_storage`, `linear_weight`, `embedding_weight`, `conv1d_weight`,
+`conv2d_weight`, `conv_transpose1d_weight`, `conv_transpose2d_weight`,
+`conv3d_weight`, `conv_transpose3d_weight`, `bias`, `norm_affine`, `scalar`,
+`relative_position`, `lookup_table`. It drives loader validation and the
+accepted storage types/layout — see [quantization.md](quantization.md).
 
-`Parameter::Usage` comes from the Ops quantization contract. Use the most
-specific value (`linear_weight`, `embedding_weight`, `conv1d_weight`,
-`conv2d_weight`, `norm_affine`, `bias`, and so on), because it controls accepted
-storage types and quantized layouts.
+## Containers
 
-## State dictionaries, schemas, and loading
+- `nn::Sequential` — `add<T>(name, args...)`, `emplace_back<T>(args...)`, or
+  `add(name, std::function<tensor::Tensor(tensor::Tensor)>)`; `forward` threads
+  the tensor through every step. Also `size()`, `empty()`, `clear()`.
+- `nn::ModuleDict<T>` — `emplace(name, args...)`, `at(name)`, `contains(name)`,
+  `size()`, `empty()`, `clear()`. Names become path segments.
+- `std::vector<Block>` fields work through reflection: indices become path
+  segments (`layers.0.attn`).
 
-`ModelSchema::from(module)` or `module.schema()` produces a list of canonical
-parameter paths, required/optional presence, logical shapes, storage
-capabilities, and quantized layout requirements. `to_json()` is suitable for
-conversion tooling and diagnostics.
+## Functional API (`nn::functional` / `nn::F`)
 
-`nn::io::Source` is the artifact abstraction. It exposes tensor metadata,
-lookup, and ranged reads. `GGUFSource` implements it for GGUF files.
-
-```cpp
-nn::io::GGUFSource source(path);
-nn::io::LoadResult loaded = nn::io::load_into(model, source, backend);
-if (!loaded) {
-    throw std::runtime_error(loaded.error);
-}
-```
-
-Loading is strict: required tensors must exist, unexpected tensors are rejected,
-names must be unique, logical shapes must match, quantized rows must be block
-aligned, and storage/layout must be directly executable. A successful
-`StateDict` owns the backend buffer and remains attached to the module.
-
-## Functional API
-
-Functional calls are stateless graph builders. They may create a Forge virtual
-node, compose native GGML nodes, or do both through capability routing.
-
-| Header | Public functions |
+| Header | Functions |
 | --- | --- |
 | `functional/linear.h` | `linear` |
 | `functional/activation.h` | `mish`, `gated_tanh_sigmoid`, `alias_free_activation1d`, `swiglu`, `geglu`, `reglu` |
-| `functional/attention.h` | `attention`, `relative_position_keys`, `relative_position_values` |
-| `functional/convolution.h` | Conv/ConvTranspose 1D, 2D, and packed 3D |
+| `functional/attention.h` | `attention`, `causal_mask` |
+| `functional/convolution.h` | `conv1d`, `conv_transpose1d`, `conv2d` |
 | `functional/normalization.h` | `layer_norm`, `rms_norm`, `group_norm`, `l2_normalize` |
-| `functional/pooling.h` | Max/Avg and adaptive Max/Avg pool 1D/2D/3D |
-| `functional/padding.h` | Pad 1D/2D/3D |
-| `functional/interpolation.h` | legacy interpolation plus native Resize 1D/2D/3D |
-| `functional/positional.h` | sinusoidal position embedding |
-| `functional/elementwise.h` | scalar elementwise helpers |
+| `functional/pooling.h` | max/avg pool 1D–3D, adaptive max/avg pool 1D–3D |
+| `functional/padding.h` | `pad1d`, `pad2d`, `pad3d` |
+| `functional/interpolation.h` | `resize1d/2d/3d`, `interpolate_nearest`, `interpolate_linear`, `interpolate_nearest_2x` |
+| `functional/elementwise.h` | `add_scalar` |
+| `functional/positional.h` | `sinusoidal_position_embedding` |
 
-Passing `backend=nullptr` is valid only when the called function has a native
-GGML composition fallback. Direct-only Forge operators return `nullptr` when
-the concrete backend, dtype, layout, or shape is unsupported.
+Builders validate their inputs and throw on invalid shapes/context. Detailed
+signatures and configuration structs (`ops_conv_nd_config`,
+`ops_pool_nd_config`, …) live in the headers and
+`include/ops/contracts/`.
 
-## Layer API
+## Layers
 
-Reusable stateful layers include:
+- Linear, Embedding.
+- Conv1d, ConvTranspose1d, CausalConv1d, CausalConvTranspose1d, Conv2d,
+  ConvTranspose2d, Conv3d, ConvTranspose3d.
+- LayerNorm, RMSNorm, GroupNorm, InstanceNorm, AdaLN, AdaLayerNormZero,
+  LayerScale, AdaIN1d.
+- SiLU, GELU, ReLU, Mish, Snake, SnakeBeta, PReLU, GLU.
+- FeedForward, SwiGLU.
+- MultiHeadAttention, KVHeadAttention.
+- TransformerEncoderLayer, TransformerDecoderLayer, DiTBlock,
+  TransformerEncoder, TransformerDecoder.
+- GRUCell, GRU, LSTM, BiLSTM.
 
-- `Linear`, `Embedding`;
-- `Conv1d`, `ConvTranspose1d`, `Conv2d`, `ConvTranspose2d`, `Conv3d`, and
-  `ConvTranspose3d`;
-- `LayerNorm`, `InstanceNorm`, `AdaLN`, and `AdaLayerNormZero`;
-- `Snake`, `PReLU`, and `GLU`;
-- `FeedForward`, `MultiHeadAttention`, and `KVHeadAttention`;
-- encoder, decoder, and DiT transformer blocks.
-
-Layer fields intentionally expose architecture configuration. Providers remain
-responsible for assigning head counts, dimensions, strides, padding, and model
-version policy before graph construction.
+Layer fields expose architecture configuration; constructors accept option
+structs where provided (for example `nn::LayerNormOptions`,
+`nn::GroupNormOptions`).
 
 ## KV cache
 
-`nn::KVCache` owns backend-resident K/V tensors. `allocate` accepts F32, F16,
-Q8_0, or Q4_0 key/value storage when `head_dim` satisfies the format block size.
-`prefill_attention` and `decode_attention` build cache update and attention
-nodes for a selected layer. The cache and its backend must outlive every graph
-that references it.
+`nn::KVCache::allocate(backend, head_dim, max_len, n_heads, n_layers,
+KVCacheConfig{key_type, value_type})` allocates backend-resident K/V tensors.
+F32, F16, Q8_0, and Q4_0 storage is accepted when `head_dim` satisfies the
+format block size. `prefill_attention(layer, q, new_k, new_v, scale, mask)` and
+`decode_attention(layer, q, new_k, new_v, position, valid_length, scale, mask)`
+build cache updates and attention nodes for one layer. The cache and backend
+must outlive every graph that references them.
+
+## Diffusion helpers
+
+`nn::diffusion` (host code, no graph): `sinusoidal_timestep_embedding`,
+`make_linear_schedule`, `apply_cfg`, `euler_step`, `midpoint_integrate`,
+`heun_integrate`.
+
+## Schemas and loading
+
+`module.schema()` returns an `io::ModelSchema`; `io::load_into(module, source,
+backend)` validates and attaches weights. See
+[runtime/README.md](../runtime/README.md).
 
 ## Failure and lifetime rules
 
-- Exceptions report API misuse, allocation failure, missing bindings, and
-  loader validation errors.
-- A `nullptr` graph tensor from a functional/Ops wrapper means unsupported or
-  invalid graph construction; never add it to a graph.
-- `ggml_context` metadata must outlive its tensors and graphs.
-- Model `StateDict`, mutable KV cache, backend, and graph buffers have separate
-  ownership and must not be conflated.
-- NN does not silently move an unsupported operation to CPU.
+- Misuse (shape/context mismatch, invalid axis, missing input) throws
+  `std::invalid_argument`, `std::logic_error`, `std::out_of_range`, or
+  `std::runtime_error` from the public `tensor::Tensor` wrappers.
+- A `tensor::Context` must outlive the tensors created from it; the backend
+  outlives the context and executor; a `StateDict` and a `KVCache` outlive
+  graphs that reference them.
+- NN never silently moves an unsupported operation to CPU.
