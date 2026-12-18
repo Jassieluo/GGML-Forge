@@ -38,9 +38,9 @@ enum ops_virt_op_type {
     GGML_OP_OPS_VIRT_LAYER_NORM,
     GGML_OP_OPS_VIRT_DOUBLE_SWISH,
 
-    // Reserved slot with no implementation anywhere (no builder, contract, or
-    // kernel); probes reject it. Do NOT remove — that would renumber every
-    // op id after it. Implement or repurpose in place when needed.
+    // Originally reserved slots; now implemented. Keep these ids stable:
+    // removing or reordering them renumbers every op id after it and breaks
+    // the shared ABI between the core and backend libraries.
     GGML_OP_OPS_VIRT_FUSED_ATTN,
     GGML_OP_OPS_VIRT_FUSED_NORM_ACT,
     GGML_OP_OPS_VIRT_POS_ENCODING,

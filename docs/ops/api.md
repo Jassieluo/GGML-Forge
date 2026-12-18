@@ -20,8 +20,8 @@ ordinary Softmax, elementwise arithmetic, and other mature primitives. Forge
 Ops covers missing semantics, fused operations, quantized direct kernels, and
 cases where a native composition would create unacceptable intermediate memory.
 
-See [usage.md](usage.md) for the hook acquire/release lifecycle and examples:
-the first acquire freezes the kernel registry, and there is no automatic CPU
+See [usage.md](usage.md) for the hook acquire/release lifecycle and examples.
+Register backend kernels before acquiring the hook; there is no automatic CPU
 fallback.
 
 ## Capability and dispatch API

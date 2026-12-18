@@ -18,8 +18,8 @@ MatMul/Linear、RoPE、普通 Softmax、逐元素运算等成熟原语仍优先�
 Forge Ops 负责缺失语义、融合操作、量化直算 kernel，以及原生组合会产生不可接受
 中间内存的场景。
 
-hook 的 acquire/release 生命周期与示例见 [usage.md](usage.md)：首次 acquire 冻结
-kernel 注册表，不存在自动 CPU 回退。
+hook 的 acquire/release 生命周期与示例见 [usage.md](usage.md)：应在 acquire hook
+前注册 backend kernel；不存在自动 CPU 回退。
 
 ## 能力与分发 API
 
