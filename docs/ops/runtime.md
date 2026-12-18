@@ -55,6 +55,9 @@ Batched Conv3D keeps logical five-dimensional geometry without changing
 `GGML_MAX_DIMS`: the volume is flattened into one contiguous spatial dimension
 and the contract carries width, height, depth, channels, groups, and batch.
 
+See [quantization-audit.md](quantization-audit.md) for the measured quantized
+path coverage, benchmarks, and the fixes applied.
+
 ## Backend notes
 
 - **CPU** — F32 pointwise convolution uses the stored `[Cout,Cin] x [Cin,spatial]`

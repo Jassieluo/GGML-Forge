@@ -1,0 +1,96 @@
+# Quantization coverage and performance audit
+
+This note records the quantized operator coverage of the Forge ops library and
+the performance work done after measuring the CPU, CUDA and SYCL paths.
+
+## Storage coverage
+
+`include/ops/contracts/quantization.h` is the single source of truth:
+
+- `ops_is_supported_quant_weight` lists the 13 quantized weight types:
+  Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL,
+  IQ4_XS, MXFP4.
+- Conv weights (`conv1d_weight`, `conv_transpose1d_weight`, `conv2d_weight`,
+  `conv_transpose2d_weight`, `conv3d_weight`, `conv_transpose3d_weight`)
+  accept all 13 quantized types plus BF16/F16/F32. Layouts: channel rows for
+  Conv1D/ConvTranspose1D, flexible rows for Conv2D, flattened rows for the
+  remaining ConvND variants.
+- Attention KV caches and `kv_cache_update` accept F32, F16, Q8_0 and Q4_0
+  (`ops_validate_fused_attention` / `ops_validate_kv_cache_update`).
+- Other ops take F32/F16 (BF16 on selected CPU/CUDA paths) only; capability
+  probes remain the authority.
+
+`tests/ops/conv_pool/test_ops_quantized_conv.cpp` covers all 13 types for
+Conv1D/ConvTranspose1D on CPU/CUDA/SYCL (F32 and F16 activations plus grouped
+ConvT), and `tests/ops/conv_pool/test_conv_nd.cpp` covers ConvND with the same
+quantized families.
+
+## Backend paths
+
+- **CPU Conv1D**: quantized weights go through the tiled GEMM path: the weight
+  tile is decoded with `ggml_type_traits::to_float` and fed to
+  `ops_matmul_f32` (MKL SGEMM when BLAS is enabled). Small shapes use the AVX2
+  microtile or generic decode paths.
+- **CPU ConvND**: `execute_forward_tiled_gemm` / `execute_transposed_tiled_gemm`
+  decode the weights once per call and run one MKL GEMM per position tile.
+  Pointwise (k=1) quantized convolution has its own decode + GEMM path.
+- **CPU attention**: quantized prefill goes through ggml-cpu's tiled flash
+  attention (KV tiles are dequantized into the existing F32 scratch); decode
+  uses the streaming kernel (vec_dot for K, `to_float` for V). The ops
+  attention kernel dequantizes a compressed prefill cache once and then uses
+  the materialized F32 kernel.
+- **CUDA attention**: `attention_tiled_quantized_prefill_kernel` (8 warps per
+  block, shared-memory K/V tiles) for prefill and, since the split-KV change,
+  `attention_quantized_decode_split_kernel` + reduction for decode.
+- **SYCL attention**: `AttentionTiledQuantizedPrefillSYCLKernel` (16 warps per
+  group) for prefill; `AttentionQuantizedDecodeSplitSYCLKernel` +
+  `AttentionQuantizedDecodeReduceSYCLKernel` for decode. F32 and quantized
+  prefill use the composed path because it is faster than the SYCL flash
+  attention kernel for these shapes (F16 KV stays on flash).
+
+## Measured findings and fixes
+
+Numbers from `tests/ops/benchmarks/benchmark_attention.cpp` on the development
+machine (CPU, RTX 4060 Laptop, Intel SYCL device); they vary with machine
+load but the relative gaps were reproducible.
+
+| Path | Before | After |
+|---|---:|---:|
+| CPU attention prefill Q4_0 KV | ~5.8 ms | ~0.62 ms |
+| CUDA attention decode Q4_0 KV | 315 us | 34 us |
+| SYCL attention decode Q4_0 KV | 3263 us | ~450 us |
+| SYCL attention prefill Q4_0 KV | 4.16 ms | 1.62 ms |
+| CPU F32 ConvTranspose1D 256x64 k3 | 0.69 ms | 0.17 ms |
+| CPU F32 ConvTranspose1D 512x256 k7 | 13.8 ms | 4.45 ms |
+| CPU F32 conv2d 32x32x64 k3 forward | 1.64 ms | 1.47 ms |
+| CPU F32 conv2d 32x32x64 k3 transpose | 1.60 ms | 1.18 ms |
+
+- **Quantized KV attention** (`1a0c48d`, `71ab0b6`, `8e80348`): CPU prefill
+  was falling into ggml-cpu's scalar one_chunk flash attention because the
+  tiled path only accepted F32/F16 KV; extended the tiled path to quantized
+  KV. CUDA/SYCL quantized decode used the single-warp streaming kernel; added
+  split-KV partial (M, S, V) kernels and a reduction pass. SYCL prefill now
+  avoids the slower flash attention kernel for F32/quantized KV.
+- **F32 ConvTranspose1D** (`87d4a87`): the F32 path transposed the whole
+  `[kW][C_out][C_in]` weight into a prepared buffer every call (~500 us of
+  ~690 us). A contiguous unpacked weight already is the NN GEMM B operand, so
+  it is passed directly via `ops_matmul_f32_nn`.
+- **conv_nd F32 fill/store** (`05fc431`): the tiled GEMM paths ran the F32
+  input-tile fill and transposed output store single-threaded while F16/BF16
+  were already parallel.
+- **conv_nd position map** (`759314c`): replaced the per-position div/mod map
+  build with nested spatial loops (~50 us -> ~12 us on 32x32x64 k3).
+
+## Known remaining gaps
+
+- CPU quantized conv is still slower than F32 on the dev machine (e.g.
+  Conv1D 256x64 k3: Q4_0 ~0.21 ms vs F32 ~0.13 ms). Profiling shows the MKL
+  SGEMM on dequantized weights dominates (~60-190 us) while dequantization is
+  only ~20-40 us. A quantized `vec_dot` GEMM (ggml-cpu traits) was tried and
+  was not faster (AVX2 build vs MKL's runtime AVX512 dispatch), so it was not
+  kept.
+- CUDA decode Q4_0 (34 us) and SYCL decode Q4_0 (~450 us) are still slower
+  than the F32 path (18 us / 288 us).
+- SYCL Q4_0 prefill is at parity with the baseline (dequantize + composed
+  path), not faster; the ops-sycl tiled quantized kernel measured slower for
+  that shape (5.7 ms).
