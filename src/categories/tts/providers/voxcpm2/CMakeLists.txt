@@ -15,5 +15,5 @@ target_include_directories(voxcpm2_models PUBLIC
 target_link_libraries(voxcpm2_models PUBLIC
     ggml
     ggml_nn_ext
-    forge_audio_dsp
+    domain_audio
 )

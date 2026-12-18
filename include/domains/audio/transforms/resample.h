@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace forge::media {
+namespace domains::audio {
 
 bool valid_mono_audio(const float* samples, size_t sample_count, int32_t sample_rate);
 
@@ -13,4 +13,4 @@ bool valid_mono_audio(const float* samples, size_t sample_count, int32_t sample_
 std::vector<float> resample_mono(const float* samples, size_t sample_count,
                                  int32_t source_rate, int32_t target_rate);
 
-} // namespace forge::media
+} // namespace domains::audio

@@ -510,15 +510,32 @@ bool ggml_cuda_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
       nb_v3 == (size_t)n_heads_kv * nb_v2 && nb_dst3 == (size_t)n_heads_q * nb_dst2;
 
   // 2. Compute dot products: scores = scale * K^T @ Q
-  if (group_size == 1 && packed_batch) {
-    // Fast path: use a single batched Sgemm call
+  if (packed_batch) {
     float alpha = scale;
     float beta = 0.0f;
-
-    CUBLAS_CHECK(cublasSgemmStridedBatched(
-        cublas, CUBLAS_OP_T, CUBLAS_OP_N, seq_len_kv, seq_len_q, head_dim,
-        &alpha, k_d, nb_k1 / 4, nb_k2 / 4, q_d, nb_q1 / 4, nb_q2 / 4, &beta,
-        scores_d, seq_len_kv, seq_len_q * seq_len_kv, batch * n_heads_q));
+    if (group_size == 1) {
+      // Fast path: single strided-batched Sgemm across all (batch, head) pairs
+      CUBLAS_CHECK(cublasSgemmStridedBatched(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N, seq_len_kv, seq_len_q, head_dim,
+          &alpha, k_d, nb_k1 / 4, nb_k2 / 4, q_d, nb_q1 / 4, nb_q2 / 4, &beta,
+          scores_d, seq_len_kv, seq_len_q * seq_len_kv, batch * n_heads_q));
+    } else {
+      // GQA packed-batch path: group_size strided-batched launches (batch * n_heads_kv each)
+      const long long int stride_q =
+          static_cast<long long int>((group_size * nb_q2) / 4);
+      const long long int stride_scores =
+          static_cast<long long int>(group_size * seq_len_q * seq_len_kv);
+      for (int64_t g = 0; g < group_size; ++g) {
+        const float *ptr_q_g =
+            reinterpret_cast<const float *>(reinterpret_cast<const char *>(q_d) + g * nb_q2);
+        float *ptr_scores_g = scores_d + g * seq_len_q * seq_len_kv;
+        CUBLAS_CHECK(cublasSgemmStridedBatched(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N, seq_len_kv, seq_len_q, head_dim,
+            &alpha, k_d, nb_k1 / 4, nb_k2 / 4, ptr_q_g, nb_q1 / 4, stride_q,
+            &beta, ptr_scores_g, seq_len_kv, stride_scores,
+            batch * n_heads_kv));
+      }
+    }
   } else {
     // Fallback path: loop over heads and batches
     for (int64_t b = 0; b < batch; ++b) {
@@ -557,16 +574,33 @@ bool ggml_cuda_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
   CUDA_CHECK(cudaGetLastError());
 
   // 4. Compute weighted sum: dst = V @ scores
-  if (group_size == 1 && packed_batch) {
-    // Fast path: use a single batched Sgemm call
+  if (packed_batch) {
     float alpha = 1.0f;
     float beta = 0.0f;
-
-    CUBLAS_CHECK(cublasSgemmStridedBatched(
-        cublas, CUBLAS_OP_N, CUBLAS_OP_N, head_dim, seq_len_q, seq_len_kv,
-        &alpha, v_d, nb_v1 / 4, nb_v2 / 4, scores_d, seq_len_kv,
-        seq_len_q * seq_len_kv, &beta, dst_d, nb_dst1 / 4, nb_dst2 / 4,
-        batch * n_heads_q));
+    if (group_size == 1) {
+      // Fast path: single strided-batched Sgemm across all (batch, head) pairs
+      CUBLAS_CHECK(cublasSgemmStridedBatched(
+          cublas, CUBLAS_OP_N, CUBLAS_OP_N, head_dim, seq_len_q, seq_len_kv,
+          &alpha, v_d, nb_v1 / 4, nb_v2 / 4, scores_d, seq_len_kv,
+          seq_len_q * seq_len_kv, &beta, dst_d, nb_dst1 / 4, nb_dst2 / 4,
+          batch * n_heads_q));
+    } else {
+      // GQA packed-batch path: group_size strided-batched launches (batch * n_heads_kv each)
+      const long long int stride_scores =
+          static_cast<long long int>(group_size * seq_len_q * seq_len_kv);
+      const long long int stride_dst =
+          static_cast<long long int>((group_size * nb_dst2) / 4);
+      for (int64_t g = 0; g < group_size; ++g) {
+        const float *ptr_scores_g = scores_d + g * seq_len_q * seq_len_kv;
+        float *ptr_dst_g =
+            reinterpret_cast<float *>(reinterpret_cast<char *>(dst_d) + g * nb_dst2);
+        CUBLAS_CHECK(cublasSgemmStridedBatched(
+            cublas, CUBLAS_OP_N, CUBLAS_OP_N, head_dim, seq_len_q, seq_len_kv,
+            &alpha, v_d, nb_v1 / 4, nb_v2 / 4, ptr_scores_g, seq_len_kv,
+            stride_scores, &beta, ptr_dst_g, nb_dst1 / 4, stride_dst,
+            batch * n_heads_kv));
+      }
+    }
   } else {
     // Fallback path: loop over heads and batches
     for (int64_t b = 0; b < batch; ++b) {

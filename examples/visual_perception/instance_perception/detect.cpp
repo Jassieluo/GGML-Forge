@@ -1,5 +1,5 @@
 #include "categories/visual_perception/instance_perception.h"
-#include "image/image_io.h"
+#include "domains/vision/io/image_io.h"
 
 #include <cstdlib>
 #include <iomanip>
@@ -12,9 +12,9 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    forge::media::Image decoded;
+    domains::vision::Image decoded;
     std::string error;
-    if (!forge::media::load_image(argv[2], decoded, error)) {
+    if (!domains::vision::load_image(argv[2], decoded, error)) {
         std::cerr << "failed to load image: " << error << '\n';
         return 1;
     }

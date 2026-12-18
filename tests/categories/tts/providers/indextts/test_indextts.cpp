@@ -1,5 +1,5 @@
-#include "audio/audio_io.h"
-#include "audio/resample.h"
+#include "domains/audio/io/audio_io.h"
+#include "domains/audio/transforms/resample.h"
 #include "categories/tts/tts.h"
 #include "providers/indextts/frontend/audio_features.h"
 #include "providers/indextts/frontend/tiktoken_tokenizer.h"
@@ -60,9 +60,9 @@ int run_parity(const std::vector<std::string>& args) {
         std::vector<float> wav;
         uint32_t sr = 0;
         std::string err;
-        if (!forge::media::load_wav_mono(std::filesystem::u8path(args[3]), wav, sr, err)) return 1;
-        auto w16 = (sr == 16000) ? wav : forge::media::resample_mono(wav.data(), wav.size(), static_cast<int32_t>(sr), 16000);
-        auto w22 = (sr == 22050) ? wav : forge::media::resample_mono(wav.data(), wav.size(), static_cast<int32_t>(sr), 22050);
+        if (!domains::audio::load_wav_mono(std::filesystem::u8path(args[3]), wav, sr, err)) return 1;
+        auto w16 = (sr == 16000) ? wav : domains::audio::resample_mono(wav.data(), wav.size(), static_cast<int32_t>(sr), 16000);
+        auto w22 = (sr == 22050) ? wav : domains::audio::resample_mono(wav.data(), wav.size(), static_cast<int32_t>(sr), 22050);
         int sf = 0, kf = 0, mf = 0;
         const auto s_f = indextts::dsp::extract_seamless_fbank(w16.data(), w16.size(), sf);
         const auto k_f = indextts::dsp::extract_kaldi_fbank(w16.data(), w16.size(), kf);

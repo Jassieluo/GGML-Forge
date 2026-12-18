@@ -9,7 +9,7 @@
 // as a "tool" message and the LLM is asked again, up to kMaxAgentRounds.
 
 #include "core/platform/async.h"
-#include "image/image_io.h"
+#include "domains/vision/io/image_io.h"
 #include "pages/state.h"
 #include "services/engine_service.h"
 #include "services/tool_calls.h"
@@ -77,9 +77,9 @@ inline void chooseChatImage() {
     const std::string path = eui::platform::chooseFile(
         {tr("选择要发送的图片", "Choose an image to send"), {".png", ".jpg", ".jpeg", ".webp"}});
     if (path.empty()) return;
-    forge::media::Image image;
+    domains::vision::Image image;
     std::string error;
-    if (!forge::media::load_image(std::filesystem::u8path(path), image, error)) {
+    if (!domains::vision::load_image(std::filesystem::u8path(path), image, error)) {
         return finishTaskError(error.empty() ? tr("无法读取图片", "Unable to read image") : error);
     }
     state.chat_attachment_path = path;
@@ -115,7 +115,7 @@ inline void chooseTtsReference() {
     std::vector<float> audio;
     uint32_t sample_rate = 0;
     std::string error;
-    if (!forge::media::load_wav_mono(
+    if (!domains::audio::load_wav_mono(
             std::filesystem::u8path(path), audio, sample_rate, error)) {
         return finishTaskError(error.empty() ? tr("无法读取参考 WAV", "Unable to read reference WAV") : error);
     }
@@ -134,7 +134,7 @@ inline void chooseAsrAudio() {
     std::vector<float> audio;
     uint32_t sample_rate = 0;
     std::string error;
-    if (!forge::media::load_wav_mono(
+    if (!domains::audio::load_wav_mono(
             std::filesystem::u8path(path), audio, sample_rate, error)) {
         return finishTaskError(error.empty() ? tr("无法读取 WAV", "Unable to read WAV") : error);
     }

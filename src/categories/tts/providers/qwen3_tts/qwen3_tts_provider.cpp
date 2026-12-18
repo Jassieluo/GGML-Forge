@@ -1,7 +1,7 @@
-#include "common/provider_utils.h"
+#include "shared/provider_utils.h"
 #include "provider.h"
 
-#include "audio/resample.h"
+#include "domains/audio/transforms/resample.h"
 #include "runtime/runtime_internal.h"
 #include "frontend/bpe_tokenizer.h"
 #include "models/speech_tokenizer.h"
@@ -121,7 +121,7 @@ std::vector<std::string> split_long_sentences(const std::string& text) {
 }
 
 struct Qwen3SharedState {
-    tts::common::BackendPool backends;
+    tts::shared::BackendPool backends;
     qwen3_tts::ByteLevelBPETokenizer tokenizer;
     qwen3_tts::Qwen3TTSTalkerModel talker;
     qwen3_tts::Qwen3TTSSpeechTokenizer12Hz speech_tokenizer;
@@ -154,7 +154,7 @@ public:
         if (ref.sample_rate == 24000) {
             ref_audio_24k_ = ref.audio;
         } else {
-            ref_audio_24k_ = forge::media::resample_mono(
+            ref_audio_24k_ = domains::audio::resample_mono(
                 ref.audio.data(), ref.audio.size(), ref.sample_rate, 24000);
         }
         ref_text_ = ref.text;
@@ -378,7 +378,7 @@ private:
 
         std::filesystem::path cache_file;
         if (!cache_dir.empty()) {
-            const uint64_t h = tts::common::fnv1a_hash(ref_audio_24k_.data(), ref_audio_24k_.size(), ref_text_);
+            const uint64_t h = tts::shared::fnv1a_hash(ref_audio_24k_.data(), ref_audio_24k_.size(), ref_text_);
             cache_file = std::filesystem::u8path(cache_dir) / ("qwen3_ref_" + std::to_string(h) + ".bin");
             if (std::filesystem::is_regular_file(cache_file)) {
                 std::ifstream in(cache_file, std::ios::binary);

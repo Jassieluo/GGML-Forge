@@ -7,7 +7,7 @@ target_include_directories(forge_test_harness INTERFACE
     ${CMAKE_SOURCE_DIR}/tests
 )
 
-add_subdirectory(common/media)
+add_subdirectory(domains)
 add_subdirectory(ops)
 add_subdirectory(nn)
 add_subdirectory(categories)

@@ -25,11 +25,11 @@ StaticGraph::StaticGraph(StaticGraph&& other) noexcept
       host_ctx_(std::exchange(other.host_ctx_, nullptr)),
       host_buf_(std::exchange(other.host_buf_, nullptr)),
       host_ptrs_(std::move(other.host_ptrs_)),
-      host_out_(std::exchange(other.host_out_, nullptr)),
+      host_out_ptrs_(std::move(other.host_out_ptrs_)),
       graph_ctx_(std::move(other.graph_ctx_)),
       graph_(std::exchange(other.graph_, nullptr)),
       graph_uid_(std::exchange(other.graph_uid_, 0)),
-      output_(std::exchange(other.output_, nullptr)),
+      outputs_(std::move(other.outputs_)),
       executor_(std::move(other.executor_)) {}
 
 StaticGraph& StaticGraph::operator=(StaticGraph&& other) noexcept {
@@ -43,11 +43,11 @@ StaticGraph& StaticGraph::operator=(StaticGraph&& other) noexcept {
     host_ctx_ = std::exchange(other.host_ctx_, nullptr);
     host_buf_ = std::exchange(other.host_buf_, nullptr);
     host_ptrs_ = std::move(other.host_ptrs_);
-    host_out_ = std::exchange(other.host_out_, nullptr);
+    host_out_ptrs_ = std::move(other.host_out_ptrs_);
     graph_ctx_ = std::move(other.graph_ctx_);
     graph_ = std::exchange(other.graph_, nullptr);
     graph_uid_ = std::exchange(other.graph_uid_, 0);
-    output_ = std::exchange(other.output_, nullptr);
+    outputs_ = std::move(other.outputs_);
     executor_ = std::move(other.executor_);
     return *this;
 }
@@ -56,10 +56,10 @@ void StaticGraph::reset() noexcept {
     executor_.reset();
     graph_ = nullptr;
     graph_uid_ = 0;
-    output_ = nullptr;
+    outputs_.clear();
     graph_ctx_.reset();
     host_ptrs_.clear();
-    host_out_ = nullptr;
+    host_out_ptrs_.clear();
     if (host_buf_) {
         ggml_backend_buffer_free(host_buf_);
         host_buf_ = nullptr;
@@ -140,13 +140,29 @@ bool StaticGraph::compile(
     Workspace* shared_workspace,
     bool enable_pinned_staging
 ) {
-    if (!graph_ctx_ || !backend_ || !output) return false;
+    if (!output) return false;
+    return compile(std::vector<ggml_tensor*>{output}, max_nodes, shared_workspace, enable_pinned_staging);
+}
+
+bool StaticGraph::compile(
+    const std::vector<ggml_tensor*>& outputs,
+    size_t max_nodes,
+    Workspace* shared_workspace,
+    bool enable_pinned_staging
+) {
+    if (!graph_ctx_ || !backend_ || outputs.empty()) return false;
+    for (ggml_tensor* o : outputs) {
+        if (!o) return false;
+    }
     if (!inputs_.empty() && !dev_buf_ && !allocate_inputs()) return false;
 
-    output_ = output;
-    ggml_set_output(output_);
-    graph_ = graph_ctx_->build(output_, max_nodes);
+    outputs_ = outputs;
+    graph_ = graph_ctx_->create_graph(max_nodes);
     if (!graph_) return false;
+    for (ggml_tensor* out_t : outputs_) {
+        ggml_set_output(out_t);
+        graph_ctx_->expand(graph_, out_t);
+    }
     graph_uid_ = ggml_ops_ext::assign_graph_uid(graph_);
 
     executor_ = std::make_unique<Executor>(backend_, shared_workspace, policy_);
@@ -157,25 +173,32 @@ bool StaticGraph::compile(
         ggml_backend_dev_t dev = ggml_backend_get_device(backend_);
         ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
         if (host_buft) {
-            const size_t n_tensors = inputs_.size() + 1;
+            const size_t n_tensors = inputs_.size() + outputs_.size();
             ggml_init_params h_init{ggml_tensor_overhead() * (n_tensors + 4), nullptr, true};
             host_ctx_ = ggml_init(h_init);
             if (host_ctx_) {
-                std::vector<std::pair<ggml_tensor*, ggml_tensor*>> pairs;
-                pairs.reserve(inputs_.size());
+                std::vector<std::pair<ggml_tensor*, ggml_tensor*>> in_pairs;
+                in_pairs.reserve(inputs_.size());
                 for (ggml_tensor* in_t : inputs_) {
                     ggml_tensor* h_t = ggml_new_tensor(
                         host_ctx_, in_t->type, ggml_n_dims(in_t), in_t->ne);
-                    pairs.emplace_back(in_t, h_t);
+                    in_pairs.emplace_back(in_t, h_t);
                 }
-                ggml_tensor* h_out = ggml_new_tensor(
-                    host_ctx_, output_->type, ggml_n_dims(output_), output_->ne);
+                std::vector<std::pair<ggml_tensor*, ggml_tensor*>> out_pairs;
+                out_pairs.reserve(outputs_.size());
+                for (ggml_tensor* out_t : outputs_) {
+                    ggml_tensor* h_out = ggml_new_tensor(
+                        host_ctx_, out_t->type, ggml_n_dims(out_t), out_t->ne);
+                    out_pairs.emplace_back(out_t, h_out);
+                }
                 host_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(host_ctx_, host_buft);
                 if (host_buf_) {
-                    for (const auto& p : pairs) {
+                    for (const auto& p : in_pairs) {
                         host_ptrs_[p.first] = p.second->data;
                     }
-                    host_out_ = h_out->data;
+                    for (const auto& p : out_pairs) {
+                        host_out_ptrs_[p.first] = p.second->data;
+                    }
                 } else {
                     ggml_free(host_ctx_);
                     host_ctx_ = nullptr;
@@ -210,14 +233,26 @@ void StaticGraph::synchronize() {
     executor_->synchronize();
 }
 
-void StaticGraph::read_output(void* dst, size_t nbytes) {
-    if (!output_ || !dst || nbytes == 0) return;
-    if (host_out_) {
-        ggml_backend_tensor_get(output_, host_out_, 0, nbytes);
-        std::memcpy(dst, host_out_, nbytes);
+void StaticGraph::read_output(ggml_tensor* target, void* dst, size_t nbytes) {
+    if (!target || !dst || nbytes == 0) return;
+    if (auto it = host_out_ptrs_.find(target); it != host_out_ptrs_.end() && it->second != nullptr) {
+        ggml_backend_tensor_get(target, it->second, 0, nbytes);
+        std::memcpy(dst, it->second, nbytes);
     } else {
-        ggml_backend_tensor_get(output_, dst, 0, nbytes);
+        ggml_backend_tensor_get(target, dst, 0, nbytes);
     }
+}
+
+void StaticGraph::read_output_at(size_t index, void* dst, size_t nbytes) {
+    if (index >= outputs_.size()) {
+        throw std::out_of_range("StaticGraph::read_output_at: output index out of range");
+    }
+    read_output(outputs_[index], dst, nbytes);
+}
+
+void StaticGraph::read_output(void* dst, size_t nbytes) {
+    if (outputs_.empty()) return;
+    read_output(outputs_.front(), dst, nbytes);
 }
 
 void StaticGraph::compute_and_read(void* dst, size_t nbytes) {

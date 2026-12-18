@@ -1,11 +1,11 @@
-#include "image/preprocess.h"
+#include "domains/vision/transforms/preprocess.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <utility>
 
-namespace forge::media {
+namespace domains::vision {
 namespace {
 
 struct Contributors {
@@ -221,4 +221,4 @@ bool resize_shortest_center_crop_rgb8(
     return true;
 }
 
-} // namespace forge::media
+} // namespace domains::vision

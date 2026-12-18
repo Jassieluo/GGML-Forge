@@ -1,7 +1,7 @@
-#include "common/provider_utils.h"
+#include "shared/provider_utils.h"
 #include "providers/voxcpm2/provider.h"
 
-#include "audio/resample.h"
+#include "domains/audio/transforms/resample.h"
 #include "runtime/runtime_internal.h"
 #include "providers/voxcpm2/frontend/spm_bpe_tokenizer.h"
 #include "providers/voxcpm2/models/audio_vae_v2.h"
@@ -43,7 +43,7 @@ std::string collapse_whitespace(const std::string& s) {
 }
 
 struct VoxCPM2SharedState {
-    tts::common::BackendPool backends;
+    tts::shared::BackendPool backends;
     voxcpm2::SpmBpeTokenizer tokenizer;
     voxcpm2::VoxCPM2LMModel lm;
     voxcpm2::AudioVAEV2 audio_vae;
@@ -75,7 +75,7 @@ public:
         if (reference.sample_rate == target_sr) {
             ref_audio_16k_ = reference.audio;
         } else {
-            ref_audio_16k_ = forge::media::resample_mono(
+            ref_audio_16k_ = domains::audio::resample_mono(
                 reference.audio.data(), reference.audio.size(), reference.sample_rate, target_sr);
         }
         ref_text_ = reference.text;
@@ -288,7 +288,7 @@ private:
         const int D = shared_->lm.config.feat_dim;
 
         if (!cache_dir.empty() && !ref_prepared_) {
-            const uint64_t h = tts::common::fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
+            const uint64_t h = tts::shared::fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
             const auto path = std::filesystem::u8path(cache_dir) / ("voxcpm2_ref_" + std::to_string(h) + ".bin");
             if (std::filesystem::is_regular_file(path)) {
                 std::ifstream in(path, std::ios::binary);
@@ -326,7 +326,7 @@ private:
         }
 
         if (!cache_dir.empty()) {
-            const uint64_t h = tts::common::fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
+            const uint64_t h = tts::shared::fnv1a_hash(ref_audio_16k_.data(), ref_audio_16k_.size(), ref_text_);
             const auto path = std::filesystem::u8path(cache_dir) / ("voxcpm2_ref_" + std::to_string(h) + ".bin");
             std::filesystem::create_directories(path.parent_path());
             std::ofstream out(path, std::ios::binary);

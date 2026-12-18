@@ -1,4 +1,4 @@
-#include "image/image_io.h"
+#include "domains/vision/io/image_io.h"
 
 #include <fstream>
 #include <limits>
@@ -17,7 +17,7 @@
 #define STB_IMAGE_WRITE_STATIC
 #include "stb_image_write.h"
 
-namespace forge::media {
+namespace domains::vision {
 
 bool decode_image(const uint8_t* encoded, size_t encoded_size, Image& output,
                   std::string& error) {
@@ -96,4 +96,4 @@ bool save_png(const std::filesystem::path& path, uint32_t width, uint32_t height
     return true;
 }
 
-} // namespace forge::media
+} // namespace domains::vision

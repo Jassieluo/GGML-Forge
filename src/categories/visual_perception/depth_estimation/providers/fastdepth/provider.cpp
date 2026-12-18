@@ -1,6 +1,6 @@
 #include "providers/depth_provider.h"
 #include "providers/fastdepth/model.h"
-#include "image/preprocess.h"
+#include "domains/vision/transforms/preprocess.h"
 
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
@@ -100,7 +100,7 @@ public:
     bool run(const ::depth::Request& request, ::depth::Result& result) {
         if (!request.image || request.task != DEPTH_TASK_MONOCULAR || request.right) return false;
         std::vector<float> pixels;
-        if (!forge::media::resize_rgb8_planar(request.image->data, request.image->width,
+        if (!domains::vision::resize_rgb8_planar(request.image->data, request.image->width,
                 request.image->height, request.image->channels, config_.width, config_.height,
                 pixels)) return false;
         try {

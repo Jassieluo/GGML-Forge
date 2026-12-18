@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace forge::media {
+namespace domains::vision {
 
 // Decoded, tightly packed RGB8 pixels. File formats and source channel counts
 // are deliberately hidden from inference categories.
@@ -22,4 +22,4 @@ bool load_image(const std::filesystem::path& path, Image& output, std::string& e
 bool save_png(const std::filesystem::path& path, uint32_t width, uint32_t height,
               uint32_t channels, const uint8_t* pixels, std::string& error);
 
-} // namespace forge::media
+} // namespace domains::vision

@@ -12,7 +12,8 @@ namespace {
 template <typename T> class InstanceNormSubgroupKernel;
 
 template <typename T>
-void launch(::sycl::queue* queue, const T* input, const void* gamma, int gamma_type, const void* beta, int beta_type,
+void launch(::sycl::queue* queue, const T* input, const void* gamma, int gamma_type, bool gamma_batched,
+            const void* beta, int beta_type, bool beta_batched,
             T* output, int64_t length, int64_t channels, int64_t groups, float eps) {
     constexpr size_t subgroup_size = 32;
     constexpr size_t workgroup_size = 256;
@@ -43,14 +44,16 @@ void launch(::sycl::queue* queue, const T* input, const void* gamma, int gamma_t
                 const float variance = ::sycl::fmax(squared_sum / static_cast<float>(length) - mean * mean, 0.0f);
                 const float inverse_std = ::sycl::rsqrt(variance + eps);
                 const int64_t channel = group % channels;
+                const int64_t gamma_idx = gamma_batched ? group : channel;
+                const int64_t beta_idx = beta_batched ? group : channel;
                 const float scale = !gamma ? 1.0f
                                     : gamma_type == 0
-                                        ? static_cast<const float*>(gamma)[channel]
-                                        : static_cast<float>(static_cast<const ::sycl::half*>(gamma)[channel]);
+                                        ? static_cast<const float*>(gamma)[gamma_idx]
+                                        : static_cast<float>(static_cast<const ::sycl::half*>(gamma)[gamma_idx]);
                 const float shift = !beta ? 0.0f
                                     : beta_type == 0
-                                        ? static_cast<const float*>(beta)[channel]
-                                        : static_cast<float>(static_cast<const ::sycl::half*>(beta)[channel]);
+                                        ? static_cast<const float*>(beta)[beta_idx]
+                                        : static_cast<float>(static_cast<const ::sycl::half*>(beta)[beta_idx]);
                 T* output_group = output + group * length;
                 for (int64_t index = lane; index < length; index += subgroup_size) {
                     output_group[index] =
@@ -76,16 +79,18 @@ bool ggml_sycl_op_instance_norm(ggml_backend_t backend, ggml_tensor* node) {
     const int64_t groups = ggml_nelements(params.x) / length;
     const int gamma_type = params.gamma && params.gamma->type == GGML_TYPE_F16 ? 1 : 0;
     const int beta_type = params.beta && params.beta->type == GGML_TYPE_F16 ? 1 : 0;
+    const bool gamma_batched = params.gamma && params.gamma->ne[1] > 1;
+    const bool beta_batched = params.beta && params.beta->ne[1] > 1;
     if (params.x->type == GGML_TYPE_F32) {
         launch(queue, static_cast<const float*>(params.x->data), params.gamma ? params.gamma->data : nullptr,
-               gamma_type, params.beta ? params.beta->data : nullptr, beta_type, static_cast<float*>(node->data),
-               length, channels, groups, params.eps);
+               gamma_type, gamma_batched, params.beta ? params.beta->data : nullptr, beta_type, beta_batched,
+               static_cast<float*>(node->data), length, channels, groups, params.eps);
         return true;
     }
     if (params.x->type == GGML_TYPE_F16) {
         launch(queue, static_cast<const ::sycl::half*>(params.x->data), params.gamma ? params.gamma->data : nullptr,
-               gamma_type, params.beta ? params.beta->data : nullptr, beta_type, static_cast<::sycl::half*>(node->data),
-               length, channels, groups, params.eps);
+               gamma_type, gamma_batched, params.beta ? params.beta->data : nullptr, beta_type, beta_batched,
+               static_cast<::sycl::half*>(node->data), length, channels, groups, params.eps);
         return true;
     }
     return false;

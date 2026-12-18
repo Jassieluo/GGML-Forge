@@ -20,5 +20,5 @@ target_include_directories(indextts_models PUBLIC
 target_link_libraries(indextts_models PUBLIC
     ggml
     ggml_nn_ext
-    forge_audio_dsp
+    domain_audio
 )

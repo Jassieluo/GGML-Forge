@@ -1,7 +1,7 @@
 #include "providers/moss_tts_nano/provider.h"
 
-#include "audio/resample.h"
-#include "categories/tts/common/provider_utils.h"
+#include "domains/audio/transforms/resample.h"
+#include "categories/tts/shared/provider_utils.h"
 #include "providers/moss_tts_nano/frontend/spm_tokenizer.h"
 #include "providers/moss_tts_nano/models/audio_tokenizer.h"
 #include "providers/moss_tts_nano/models/moss_lm.h"
@@ -23,7 +23,7 @@ namespace tts::moss_tts_nano_provider {
 namespace {
 
 struct MossTTSNanoSharedState {
-    tts::common::BackendPool backends;
+    tts::shared::BackendPool backends;
     moss_tts_nano::SpmTokenizer tokenizer;
     moss_tts_nano::MossTTSNanoLM lm;
     moss_tts_nano::MossAudioTokenizerModel audio_tokenizer;
@@ -55,7 +55,7 @@ public:
         if (reference.sample_rate == target_sr) {
             ref_audio_48k_ = reference.audio;
         } else {
-            ref_audio_48k_ = forge::media::resample_mono(
+            ref_audio_48k_ = domains::audio::resample_mono(
                 reference.audio.data(), reference.audio.size(), reference.sample_rate, target_sr);
         }
         ref_text_ = reference.text;
@@ -247,7 +247,7 @@ private:
         const int n_vq = shared_->audio_tokenizer.config.n_vq;
         std::filesystem::path cache_file;
         if (!cache_dir.empty()) {
-            const uint64_t key = tts::common::fnv1a_hash(ref_audio_48k_.data(), ref_audio_48k_.size(), ref_text_);
+            const uint64_t key = tts::shared::fnv1a_hash(ref_audio_48k_.data(), ref_audio_48k_.size(), ref_text_);
             cache_file = std::filesystem::u8path(cache_dir) / ("moss_nano_ref_" + std::to_string(key) + ".bin");
             if (std::filesystem::is_regular_file(cache_file)) {
                 std::ifstream in(cache_file, std::ios::binary | std::ios::ate);

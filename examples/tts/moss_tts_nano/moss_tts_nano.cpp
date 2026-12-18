@@ -1,5 +1,5 @@
 #include "categories/tts/tts.h"
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 
 #include <chrono>
 #include <cmath>
@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
         std::vector<float> ref_wav;
         uint32_t ref_sr = 0;
         std::string media_err;
-        if (!forge::media::load_wav_mono(
+        if (!domains::audio::load_wav_mono(
                 std::filesystem::u8path(ref_audio_path), ref_wav, ref_sr, media_err)) {
             std::cerr << "Failed to load reference WAV: " << media_err << '\n';
             return 1;
@@ -199,7 +199,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path out_p = std::filesystem::u8path(output_path);
     if (out_p.has_parent_path()) std::filesystem::create_directories(out_p.parent_path());
     std::string io_err;
-    if (!forge::media::save_wav_pcm16_mono(out_p, audio_vec.data(), audio_vec.size(), static_cast<uint32_t>(sample_rate), io_err)) {
+    if (!domains::audio::save_wav_pcm16_mono(out_p, audio_vec.data(), audio_vec.size(), static_cast<uint32_t>(sample_rate), io_err)) {
         std::cerr << "Failed to save WAV: " << io_err << '\n';
         return 1;
     }

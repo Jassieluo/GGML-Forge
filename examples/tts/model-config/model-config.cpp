@@ -1,5 +1,5 @@
 #include "categories/tts/tts.h"
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 
 #include <iostream>
 #include <chrono>
@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
         std::vector<float> reference;
         uint32_t reference_rate = 0;
         std::string media_error;
-        if (!forge::media::load_wav_mono(
+        if (!domains::audio::load_wav_mono(
                 std::filesystem::u8path(argv[3]), reference, reference_rate, media_error) ||
             !tts_session_set_reference(first_session, reference.data(), reference.size(), static_cast<int32_t>(reference_rate), "hello", "en") ||
             !tts_session_set_reference(second_session, reference.data(), reference.size(), static_cast<int32_t>(reference_rate), "hello", "en")) {

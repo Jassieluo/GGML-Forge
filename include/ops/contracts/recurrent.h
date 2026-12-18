@@ -22,17 +22,15 @@ namespace ggml_ops_ext {
 //   c' = f * c + i * g;  h' = o * tanh(c')
 //
 // srcs (all F32, contiguous):
-//   [0] x         [input_dim, steps]      single sequence (batch = 1 for now)
-//   [1] weight_ih [input_dim, G * hidden] row g*hidden+j maps input -> gate g
+//   [0] x         [input_dim, steps, batch] (batch = ne[2] >= 1)
+//   [1] weight_ih [input_dim, G * hidden]   row g*hidden+j maps input -> gate g
 //   [2] weight_hh [hidden, G * hidden]
-//   [3] bias_ih   [G * hidden]            (optional; pass with bias_hh or not at all)
+//   [3] bias_ih   [G * hidden]              (optional; pass with bias_hh or not at all)
 //   [4] bias_hh   [G * hidden]
-//   [5] h0        [hidden]                (optional initial state, zeros if absent)
-//   [6] c0        [hidden]                (LSTM only, optional, zeros if absent)
+//   [5] h0        [hidden] or [hidden, batch] (optional initial state, zeros if absent)
+//   [6] c0        [hidden] or [hidden, batch] (LSTM only, optional, zeros if absent)
 // Optional srcs may only be omitted from the tail.
-// Output: [hidden, steps] — every hidden state; the final state is the last
-// column. LSTM cell state is internal (re-run with saved h/c columns for
-// streaming once that lands).
+// Output: [hidden, steps] if batch == 1 else [hidden, steps, batch].
 //
 // op_params: { int32 reverse } — process timesteps last-to-first while
 // writing outputs at their original positions; a bidirectional layer is the
@@ -42,6 +40,13 @@ struct ops_recurrent_params {
     int32_t reverse = 0;
 };
 static_assert(sizeof(ops_recurrent_params) == sizeof(int32_t));
+
+inline bool ops_validate_recurrent_state_shape(const ggml_tensor* state, int64_t hidden, int64_t batch) {
+    if (!state || state->ne[0] != hidden || state->ne[2] != 1 || state->ne[3] != 1) {
+        return false;
+    }
+    return state->ne[1] == 1 || state->ne[1] == batch;
+}
 
 inline bool ops_validate_recurrent(const ops_request& request, bool lstm) {
     const int gates = lstm ? 4 : 3;
@@ -65,19 +70,20 @@ inline bool ops_validate_recurrent(const ops_request& request, bool lstm) {
     }
     const int64_t input_dim = x->ne[0];
     const int64_t steps = x->ne[1];
-    if (input_dim < 1 || steps < 1 || x->ne[2] != 1 || x->ne[3] != 1) return false;
+    const int64_t batch = x->ne[2];
+    if (input_dim < 1 || steps < 1 || batch < 1 || x->ne[3] != 1) return false;
     const int64_t hidden = w_hh->ne[0];
     if (hidden < 1 || w_hh->ne[1] != gates * hidden) return false;
     if (w_ih->ne[0] != input_dim || w_ih->ne[1] != gates * hidden) return false;
     if (n_srcs > 3 &&
         (n_srcs < 5 || ggml_nelements(request.srcs[3]) != gates * hidden)) return false;
     if (n_srcs > 4 && ggml_nelements(request.srcs[4]) != gates * hidden) return false;
-    if (n_srcs > 5 && ggml_nelements(request.srcs[5]) != hidden) return false;
-    if (n_srcs > 6 && ggml_nelements(request.srcs[6]) != hidden) return false;
+    if (n_srcs > 5 && !ops_validate_recurrent_state_shape(request.srcs[5], hidden, batch)) return false;
+    if (n_srcs > 6 && !ops_validate_recurrent_state_shape(request.srcs[6], hidden, batch)) return false;
     if (!request.output) return true;
     return request.output->type == GGML_TYPE_F32 &&
            request.output->ne[0] == hidden && request.output->ne[1] == steps &&
-           request.output->ne[2] == 1 && request.output->ne[3] == 1;
+           request.output->ne[2] == batch && request.output->ne[3] == 1;
 }
 
 inline bool ops_validate_gru(const ops_request& request) {

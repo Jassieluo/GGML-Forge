@@ -1,8 +1,9 @@
 #pragma once
 
+#include "domains/text/tokenizers/sentencepiece.h"
+
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace moss_tts_nano {
@@ -11,13 +12,18 @@ class SpmTokenizer {
 public:
     SpmTokenizer() = default;
 
-    bool load_from_path(const std::string& path, std::string& error);
-    bool is_loaded() const noexcept { return loaded_; }
+    bool load_from_path(const std::string& path, std::string& error) {
+        return spm_.load_from_path(path, error);
+    }
+    bool is_loaded() const noexcept { return spm_.is_loaded(); }
 
-    // Raw SentencePiece BPE encoding matching MossTTSNanoSentencePieceTokenizer
-    std::vector<int32_t> encode(const std::string& text) const;
-    std::string decode(const std::vector<int32_t>& ids) const;
-    size_t vocab_size() const noexcept { return pieces_.size(); }
+    std::vector<int32_t> encode(const std::string& text) const {
+        return spm_.encode(text);
+    }
+    std::string decode(const std::vector<int32_t>& ids) const {
+        return spm_.decode(ids);
+    }
+    size_t vocab_size() const noexcept { return spm_.vocab_size(); }
 
     // Prompt builders matching prompting.py & modeling_moss_tts_nano.py
     std::vector<int32_t> build_user_prompt_prefix(int im_start_id) const;
@@ -58,27 +64,7 @@ public:
     static constexpr int32_t kAudioPadId = 1024;
 
 private:
-    struct PieceInfo {
-        std::string text;
-        float score = 0.0f;
-        int type = 1; // 1=normal, 2=unknown, 3=control, 4=user_defined, 6=byte
-    };
-
-    bool loaded_ = false;
-    bool add_dummy_prefix_ = true;
-    bool remove_extra_whitespaces_ = true;
-    bool escape_whitespaces_ = true;
-
-    std::vector<PieceInfo> pieces_;
-    std::unordered_map<std::string, int32_t> piece_to_id_;
-    std::vector<std::string> user_defined_sorted_;
-    int32_t byte_token_ids_[256]{};
-
-    std::vector<uint32_t> xcda_array_;
-    std::string prefix_replacements_;
-
-    std::string normalize_text(const std::string& input) const;
-    void bpe_encode_segment(const std::string& seg, std::vector<int32_t>& out) const;
+    domains::text::SentencePieceTokenizer spm_;
 };
 
 } // namespace moss_tts_nano

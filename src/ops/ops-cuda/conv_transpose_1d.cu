@@ -426,22 +426,24 @@ bool ggml_cuda_op_conv_transpose_1d(
 
         if (is_1x1) {
             // 1x1 Transposed Convolution Shortcut: direct GEMM into destination, 0-Workspace.
-            // dst[ow, c] = sum_k x[ow, k] * w[c, k]  → m=W (position-innermost), n=C, ldc=W,
+            // dst[ow, c, n] = sum_k x[ow, k, n] * w[c, k] -> m=W, n=C, ldc=W,
             // matching the [OW, C, N] layout used by the col2im path and add_bias_1d_kernel.
-            for (int64_t n = 0; n < N; ++n) {
-                CUBLAS_CHECK(cublasGemmEx(
-                    cublas,
-                    CUBLAS_OP_N, CUBLAS_OP_T,
-                    W, C, K,
-                    &alpha,
-                    (const char*)x_d + n * (K * W * x_elem_size), x_type, W,
-                    w_d_actual, w_type_actual, C,
-                    &beta,
-                    (char*)dst_d + n * (C * W * dst_elem_size), dst_type, W,
-                    gemm_compute,
-                    CUBLAS_GEMM_DEFAULT
-                ));
-            }
+            const long long int strideA = static_cast<long long int>(K * W);
+            const long long int strideB = 0;
+            const long long int strideC = static_cast<long long int>(C * W);
+            CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                cublas,
+                CUBLAS_OP_N, CUBLAS_OP_T,
+                W, C, K,
+                &alpha,
+                x_d, x_type, W, strideA,
+                w_d_actual, w_type_actual, C, strideB,
+                &beta,
+                dst_d, dst_type, W, strideC,
+                N,
+                gemm_compute,
+                CUBLAS_GEMM_DEFAULT
+            ));
         } else {
             // Chunked GEMM transposed convolution to balance VRAM usage and speed
             // Clear destination buffer first since we accumulate using atomicAdd

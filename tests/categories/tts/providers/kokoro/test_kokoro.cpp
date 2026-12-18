@@ -2,7 +2,7 @@
 #include "providers/kokoro/models/kokoro_model.h"
 #include "categories/tts/tts.h"
 #include "runtime/runtime_internal.h"
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"
@@ -47,7 +47,7 @@ int run_parity(const std::vector<std::string>& args) {
         const auto wav = model.synthesize_tokens(ids, ref_s, 1.0f, b, rng, &ws, true, args[7]);
         if (wav.empty()) return 1;
         std::string err;
-        return forge::media::save_wav_pcm16_mono(
+        return domains::audio::save_wav_pcm16_mono(
             std::filesystem::u8path(args[6]), wav.data(), wav.size(),
             static_cast<uint32_t>(model.config.sample_rate), err) ? 0 : 1;
     }

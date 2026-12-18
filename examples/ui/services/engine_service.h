@@ -10,8 +10,8 @@
 #include "categories/asr/asr.h"
 #include "categories/tts/tts.h"
 #include "categories/visual_generation/visual_generation.h"
-#include "audio/audio_io.h"
-#include "image/image_io.h"
+#include "domains/audio/io/audio_io.h"
+#include "domains/vision/io/image_io.h"
 #include "core/platform/async.h"
 #include "ggml-backend.h"
 #include "pages/state.h"
@@ -237,7 +237,7 @@ public:
         result.path = outputPath("speech-" + timestamp() + ".wav");
         result.seconds = sample_rate > 0 ? static_cast<double>(sample_count) / sample_rate : 0.0;
         const bool written = samples && sample_count > 0 &&
-            forge::media::save_wav_pcm16_mono(
+            domains::audio::save_wav_pcm16_mono(
                 std::filesystem::u8path(result.path), samples,
                 static_cast<size_t>(sample_count), static_cast<uint32_t>(sample_rate), error);
         setProgress(progress, 1.0f);
@@ -255,7 +255,7 @@ public:
 
         std::vector<float> audio;
         uint32_t sample_rate = 0;
-        if (!forge::media::load_wav_mono(
+        if (!domains::audio::load_wav_mono(
                 std::filesystem::u8path(audio_path), audio, sample_rate, error)) {
             return core::async::failure<AsrResult>(
                 error.empty() ? "Failed to read the input WAV" : error);
@@ -331,7 +331,7 @@ public:
             result.height = static_cast<int>(images[0].height);
         }
         std::string write_error;
-        const bool written = generated && image_count > 0 && forge::media::save_png(
+        const bool written = generated && image_count > 0 && domains::vision::save_png(
             std::filesystem::u8path(result.path), images[0].width, images[0].height,
             images[0].channels, images[0].data, write_error);
         visual_free_images(images, image_count);
@@ -565,7 +565,7 @@ private:
         }
         uint32_t voice_rate = 0;
         std::vector<float> voice;
-        if (!forge::media::load_wav_mono(
+        if (!domains::audio::load_wav_mono(
                 std::filesystem::u8path(voice_path), voice, voice_rate, error) ||
             !tts_session_set_reference(ttsEngine().session, voice.data(), voice.size(),
                                        static_cast<int32_t>(voice_rate), voice_text.c_str(),

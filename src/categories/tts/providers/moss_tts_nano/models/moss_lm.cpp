@@ -1,5 +1,5 @@
 #include "providers/moss_tts_nano/models/moss_lm.h"
-#include "categories/tts/common/sampling.h"
+#include "categories/tts/shared/sampling.h"
 
 #include "ggml-alloc.h"
 #include "gguf.h"
@@ -56,7 +56,7 @@ int32_t sample_logits_top_k_top_p(
 ) {
     if (!logits || vocab_size <= 0) return 0;
     if (!do_sample || temperature <= 1e-6f) {
-        return tts::common::argmax_finite(logits, vocab_size);
+        return tts::shared::argmax_finite(logits, vocab_size);
     }
 
     work_buf.clear();
@@ -116,7 +116,7 @@ int32_t sample_logits_top_k_top_p(
         sum_w += w;
     }
     if (sum_w <= 0.0) return work_buf[0].second;
-    const int32_t picked = tts::common::sample_categorical(weights.data(), keep, sum_w, rng);
+    const int32_t picked = tts::shared::sample_categorical(weights.data(), keep, sum_w, rng);
     return work_buf[static_cast<size_t>(picked)].second;
 }
 
@@ -676,7 +676,7 @@ MossLMGenerateResult MossTTSNanoLM::generate(
                     dump_f32(params.dump_dir, "lm_audio0_logits.bin", audio_logits.data(), audio_logits.size());
                 }
 
-                tts::common::apply_repetition_penalty(
+                tts::shared::apply_repetition_penalty(
                     audio_logits.data(),
                     audio_vocab,
                     channel_histories[static_cast<size_t>(ch)],

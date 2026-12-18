@@ -9,6 +9,7 @@ add_library(ggml_nn_ext STATIC
     schema/model_schema.cpp
     io/load.cpp
     io/gguf_source.cpp
+    io/gguf_metadata.cpp
     layers/embedding.cpp
     layers/linear.cpp
     layers/rnn.cpp
@@ -26,6 +27,7 @@ add_library(ggml_nn_ext STATIC
     layers/attention.cpp
     execution/kv_cache.cpp
     execution/static_graph.cpp
+    diffusion/flow_matching.cpp
     layers/transformer.cpp
     functional/positional.cpp
     functional/elementwise.cpp

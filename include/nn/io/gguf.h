@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nn/io/gguf_metadata.h"
 #include "nn/io/source.h"
 
 #include <memory>

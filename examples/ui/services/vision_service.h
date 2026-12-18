@@ -5,7 +5,7 @@
 #include "categories/visual_perception/instance_perception.h"
 #include "categories/visual_perception/semantic_segmentation.h"
 #include "core/platform/async.h"
-#include "image/image_io.h"
+#include "domains/vision/io/image_io.h"
 #include "pages/state.h"
 
 #include <algorithm>
@@ -33,9 +33,9 @@ public:
         VisionTask task, const std::string& model_path, const std::string& input_path,
         const std::string& right_path, int backend, float score_threshold,
         float iou_threshold, std::atomic<float>* progress) {
-        forge::media::Image image;
+        domains::vision::Image image;
         std::string error;
-        if (!forge::media::load_image(std::filesystem::u8path(input_path), image, error)) {
+        if (!domains::vision::load_image(std::filesystem::u8path(input_path), image, error)) {
             return core::async::failure<VisionResult>("无法读取图片: " + error);
         }
         if (progress) progress->store(0.10f);
@@ -48,9 +48,9 @@ public:
             return semantic(model_path, image, device, progress);
         }
         if (task == VisionTask::MonocularDepth || task == VisionTask::StereoDepth) {
-            forge::media::Image right;
+            domains::vision::Image right;
             if (task == VisionTask::StereoDepth &&
-                !forge::media::load_image(std::filesystem::u8path(right_path), right, error)) {
+                !domains::vision::load_image(std::filesystem::u8path(right_path), right, error)) {
                 return core::async::failure<VisionResult>("无法读取右视图: " + error);
             }
             return depth(task, model_path, image, right, device, progress);
@@ -101,7 +101,7 @@ private:
         value.width = static_cast<int>(width);
         value.height = static_cast<int>(height);
         std::string error;
-        if (!forge::media::save_png(std::filesystem::u8path(value.path), width, height, 3,
+        if (!domains::vision::save_png(std::filesystem::u8path(value.path), width, height, 3,
                                     pixels.data(), error)) {
             return core::async::failure<VisionResult>("无法保存分析结果: " + error);
         }
@@ -109,7 +109,7 @@ private:
     }
 
     static core::async::Result<VisionResult> classify(
-        const std::string& model_path, const forge::media::Image& image,
+        const std::string& model_path, const domains::vision::Image& image,
         const char* device, std::atomic<float>* progress) {
         auto params = ggml_runtime_default_params(); params.device = device;
         auto runtime = ggml_runtime_create(params);
@@ -140,7 +140,7 @@ private:
     }
 
     static core::async::Result<VisionResult> instances(
-        VisionTask task, const std::string& model_path, const forge::media::Image& image,
+        VisionTask task, const std::string& model_path, const domains::vision::Image& image,
         const char* device, float score, float iou, std::atomic<float>* progress) {
         auto params = ggml_runtime_default_params(); params.device = device;
         auto runtime = ggml_runtime_create(params);
@@ -213,7 +213,7 @@ private:
     }
 
     static core::async::Result<VisionResult> semantic(
-        const std::string& model_path, const forge::media::Image& image,
+        const std::string& model_path, const domains::vision::Image& image,
         const char* device, std::atomic<float>* progress) {
         auto params = ggml_runtime_default_params(); params.device = device;
         auto runtime = ggml_runtime_create(params);
@@ -243,8 +243,8 @@ private:
     }
 
     static core::async::Result<VisionResult> depth(
-        VisionTask task, const std::string& model_path, const forge::media::Image& left,
-        const forge::media::Image& right, const char* device, std::atomic<float>* progress) {
+        VisionTask task, const std::string& model_path, const domains::vision::Image& left,
+        const domains::vision::Image& right, const char* device, std::atomic<float>* progress) {
         auto params = ggml_runtime_default_params(); params.device = device;
         auto runtime = ggml_runtime_create(params);
         auto model = runtime ? depth_load_model(runtime,model_path.c_str()) : nullptr;

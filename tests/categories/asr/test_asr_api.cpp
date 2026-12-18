@@ -1,5 +1,5 @@
 #include "categories/asr/asr.h"
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 
 #include <cstring>
 #include <iostream>
@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
             std::vector<float> audio;
             uint32_t sample_rate = 0;
             std::string media_error;
-            forge::media::load_wav_mono(
+            domains::audio::load_wav_mono(
                 std::filesystem::u8path(argv[2]), audio, sample_rate, media_error);
             std::string transcript;
             asr_request_params inference = asr_request_default_params();

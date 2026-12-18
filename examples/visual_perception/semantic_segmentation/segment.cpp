@@ -1,5 +1,5 @@
 #include "categories/visual_perception/semantic_segmentation.h"
-#include "image/image_io.h"
+#include "domains/vision/io/image_io.h"
 
 #include <cstdint>
 #include <iostream>
@@ -11,9 +11,9 @@ int main(int argc, char** argv) {
         std::cerr << "usage: segment-image <model.gguf> <image> <mask.png> [CPU|CUDA0|SYCL0]\n";
         return 2;
     }
-    forge::media::Image image;
+    domains::vision::Image image;
     std::string error;
-    if (!forge::media::load_image(argv[2], image, error)) {
+    if (!domains::vision::load_image(argv[2], image, error)) {
         std::cerr << "failed to load image: " << error << '\n';
         return 1;
     }
@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
             }
             colors[i * 3] = rgb[0]; colors[i * 3 + 1] = rgb[1]; colors[i * 3 + 2] = rgb[2];
         }
-        if (!forge::media::save_png(argv[3], result.width, result.height, 3, colors.data(), error)) {
+        if (!domains::vision::save_png(argv[3], result.width, result.height, 3, colors.data(), error)) {
             std::cerr << "failed to save mask: " << error << '\n';
         } else {
             std::cout << "wrote " << argv[3] << " (" << result.width << 'x' << result.height << ")\n";

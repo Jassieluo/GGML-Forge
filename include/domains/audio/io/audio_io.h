@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace forge::media {
+namespace domains::audio {
 
 // Interleaved normalized F32 samples. sample_count() includes all channels;
 // frame_count() is the number of time-domain frames.
@@ -40,4 +40,4 @@ bool save_wav_pcm16_mono(const std::filesystem::path& path, const float* samples
                          std::string& error);
 std::vector<float> mix_to_mono(const Audio& input);
 
-} // namespace forge::media
+} // namespace domains::audio

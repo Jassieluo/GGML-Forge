@@ -1,5 +1,5 @@
 #include "categories/visual_perception/image_classification.h"
-#include "image/image_io.h"
+#include "domains/vision/io/image_io.h"
 
 #include <iomanip>
 #include <iostream>
@@ -10,9 +10,9 @@ int main(int argc, char** argv) {
         std::cerr << "usage: classify-image <model.gguf> <image> [CPU|CUDA0|SYCL0]\n";
         return 2;
     }
-    forge::media::Image decoded;
+    domains::vision::Image decoded;
     std::string error;
-    if (!forge::media::load_image(argv[2], decoded, error)) {
+    if (!domains::vision::load_image(argv[2], decoded, error)) {
         std::cerr << "failed to load image: " << error << '\n';
         return 1;
     }

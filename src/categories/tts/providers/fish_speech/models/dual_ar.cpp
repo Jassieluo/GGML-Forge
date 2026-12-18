@@ -1,5 +1,5 @@
 #include "providers/fish_speech/models/dual_ar.h"
-#include "categories/tts/common/sampling.h"
+#include "categories/tts/shared/sampling.h"
 
 #include "ggml-alloc.h"
 #include "gguf.h"
@@ -482,7 +482,7 @@ int DualARModel::sample_top_k_top_p(
     }
     if (sum_w <= 0.0) return work_buf[0].second;
 
-    const int32_t picked = tts::common::sample_categorical(probs.data(), keep, sum_w, rng);
+    const int32_t picked = tts::shared::sample_categorical(probs.data(), keep, sum_w, rng);
     return work_buf[static_cast<size_t>(picked)].second;
 }
 

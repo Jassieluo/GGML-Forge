@@ -17,7 +17,7 @@ target_include_directories(image_classification PRIVATE
 )
 target_link_libraries(image_classification
     PUBLIC ggml_runtime
-    PRIVATE ggml ggml_nn_ext yolo_models ggml_ops_ext forge_image_io
+    PRIVATE ggml ggml_nn_ext yolo_models ggml_ops_ext domain_vision
 )
 
 if (MSVC)

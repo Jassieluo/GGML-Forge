@@ -1,5 +1,5 @@
 #include "categories/visual_perception/depth_estimation.h"
-#include "image/image_io.h"
+#include "domains/vision/io/image_io.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,10 +18,10 @@ int main(int argc, char** argv) {
                      "[CPU|CUDA0|SYCL0] [right]\n";
         return 2;
     }
-    forge::media::Image left, right;
+    domains::vision::Image left, right;
     std::string error;
-    if (!forge::media::load_image(argv[2], left, error) ||
-        (argc == 6 && !forge::media::load_image(argv[5], right, error))) {
+    if (!domains::vision::load_image(argv[2], left, error) ||
+        (argc == 6 && !domains::vision::load_image(argv[5], right, error))) {
         std::cerr << "failed to load image: " << error << '\n';
         return 1;
     }
@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
             output.write(reinterpret_cast<const char*>(map.data),
                          static_cast<std::streamsize>(count * sizeof(float)));
             if (!output) error = "failed to save raw depth map";
-        } else if (!forge::media::save_png(argv[3], map.width, map.height, 1, pixels.data(), error)) {
+        } else if (!domains::vision::save_png(argv[3], map.width, map.height, 1, pixels.data(), error)) {
             std::cerr << "failed to save depth map: " << error << '\n';
         }
         if (error.empty()) {

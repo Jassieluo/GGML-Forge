@@ -1,4 +1,4 @@
-#include "common/sampling.h"
+#include "shared/sampling.h"
 #include "models/talker.h"
 
 #include "ggml-alloc.h"
@@ -156,11 +156,11 @@ int32_t sample_logits_vec(
 ) {
     const int vocab = static_cast<int>(logits.size());
     if (history) {
-        tts::common::apply_repetition_penalty(logits.data(), vocab, *history, repetition_penalty, true);
+        tts::shared::apply_repetition_penalty(logits.data(), vocab, *history, repetition_penalty, true);
     }
 
     if (greedy || !do_sample || temperature <= 0.0f || top_k == 1) {
-        return tts::common::argmax_finite(logits.data(), vocab);
+        return tts::shared::argmax_finite(logits.data(), vocab);
     }
 
     const float inv_temp = 1.0f / temperature;
@@ -210,7 +210,7 @@ int32_t sample_logits_vec(
         }
     }
 
-    const int32_t picked = tts::common::sample_categorical(
+    const int32_t picked = tts::shared::sample_categorical(
         probs.data(), static_cast<int>(keep), keep_sum, rng);
     return candidates[static_cast<size_t>(picked)].second;
 }

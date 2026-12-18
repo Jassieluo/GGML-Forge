@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ops/ops.h"
 #include "ops_sycl.h"
+#include <oneapi/mkl/blas.hpp>
 
 #include <cstdio>
 #include <cstring>
@@ -11,60 +12,67 @@
 namespace ggml_ops_ext {
 namespace sycl {
 
-class RecurrentProjectInputsSYCLKernel;
+class RecurrentAddBiasSYCLKernel;
 class GruRecurrenceSYCLKernel;
 class LstmRecurrenceSYCLKernel;
 
 // Sequence-level fused GRU / LSTM (torch.nn gate order; see
-// contracts/recurrent.h). Mirrors the CUDA kernels: phase 1 projects the
-// whole sequence through weight_ih into a pool-allocated scratch buffer
-// (embarrassingly parallel), phase 2 is a single work-group that runs the
-// sequential recurrence with h (and c for LSTM) plus the per-step gate
-// scratch in local memory, barrier between steps. The in-order queue
-// serializes the two phases. Probe caps hidden at
-// ops_sycl_recurrent_max_hidden so the local arrays fit in SLM.
-// No fp64 anywhere: the target iGPU has no double support.
+// contracts/recurrent.h). Phase 1 uses oneMKL GEMM to project all batch * steps
+// frames through weight_ih into a pool-allocated scratch buffer; Phase 2 launches
+// one work-group per batch sequence with h (and c for LSTM) plus the per-step
+// gate scratch in local memory.
 
 static inline float recurrent_sigmoidf(float value) {
     return 1.0f / (1.0f + ::sycl::exp(-value));
 }
 
-// gates_x[t * gate_rows + row] = b_ih[row] + sum_i w_ih[row * in + i] * x[t * in + i]
 static void launch_project_inputs(::sycl::queue* queue, const float* x, const float* w_ih,
                                   const float* b_ih, float* gates_x, int64_t input_dim,
-                                  int64_t steps, int64_t gate_rows) {
-    const size_t count = static_cast<size_t>(steps * gate_rows);
-    queue->submit([&](::sycl::handler& handler) {
-        handler.parallel_for<RecurrentProjectInputsSYCLKernel>(
-            ::sycl::range<1>(count), [=](::sycl::id<1> id) {
-                const int64_t idx = static_cast<int64_t>(id[0]);
-                const int64_t t = idx / gate_rows;
-                const int64_t row = idx % gate_rows;
-                const float* x_t = x + t * input_dim;
-                const float* w_row = w_ih + row * input_dim;
-                float sum = b_ih ? b_ih[row] : 0.0f;
-                for (int64_t i = 0; i < input_dim; ++i) sum += w_row[i] * x_t[i];
-                gates_x[idx] = sum;
-            });
-    });
+                                  int64_t total_steps, int64_t gate_rows) {
+    oneapi::mkl::blas::column_major::gemm(
+        *queue,
+        oneapi::mkl::transpose::trans,
+        oneapi::mkl::transpose::nontrans,
+        gate_rows, total_steps, input_dim,
+        1.0f,
+        w_ih, input_dim,
+        x, input_dim,
+        0.0f,
+        gates_x, gate_rows);
+    if (b_ih) {
+        const size_t count = static_cast<size_t>(total_steps * gate_rows);
+        queue->submit([&](::sycl::handler& handler) {
+            handler.parallel_for<RecurrentAddBiasSYCLKernel>(
+                ::sycl::range<1>(count), [=](::sycl::id<1> id) {
+                    const int64_t idx = static_cast<int64_t>(id[0]);
+                    gates_x[idx] += b_ih[idx % gate_rows];
+                });
+        });
+    }
 }
 
-// Single work-group; local memory = h[hidden] + rh[3 * hidden].
+// One work-group per batch sequence; local memory = h[hidden] + rh[3 * hidden].
 static void launch_gru_recurrence(::sycl::queue* queue, const float* gates_x, const float* w_hh,
-                                  const float* b_hh, const float* h0, float* out, int64_t hidden,
-                                  int64_t steps, int32_t reverse) {
+                                  const float* b_hh, const float* h0, bool h0_batched,
+                                  float* out, int64_t hidden, int64_t steps, int64_t batch,
+                                  int32_t reverse) {
     constexpr size_t local_size = 256;
     queue->submit([&](::sycl::handler& handler) {
         ::sycl::local_accessor<float, 1> h(::sycl::range<1>(static_cast<size_t>(hidden)), handler);
         ::sycl::local_accessor<float, 1> rh(::sycl::range<1>(static_cast<size_t>(3 * hidden)),
                                             handler);
         handler.parallel_for<GruRecurrenceSYCLKernel>(
-            ::sycl::nd_range<1>(local_size, local_size), [=](::sycl::nd_item<1> item) {
+            ::sycl::nd_range<1>(static_cast<size_t>(batch) * local_size, local_size),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t b = static_cast<int64_t>(item.get_group_linear_id());
                 const int64_t lid = static_cast<int64_t>(item.get_local_linear_id());
                 const int64_t stride = static_cast<int64_t>(local_size);
                 const int64_t gate_rows = 3 * hidden;
+                const float* gx_seq = gates_x + b * steps * gate_rows;
+                float* out_seq = out + b * steps * hidden;
+                const float* h0_seq = h0 ? (h0 + (h0_batched ? b * hidden : 0)) : nullptr;
                 for (int64_t j = lid; j < hidden; j += stride) {
-                    h[j] = h0 ? h0[j] : 0.0f;
+                    h[j] = h0_seq ? h0_seq[j] : 0.0f;
                 }
                 item.barrier(::sycl::access::fence_space::local_space);
                 for (int64_t step = 0; step < steps; ++step) {
@@ -78,8 +86,8 @@ static void launch_gru_recurrence(::sycl::queue* queue, const float* gates_x, co
                     }
                     // all reads of h done before it is overwritten
                     item.barrier(::sycl::access::fence_space::local_space);
-                    const float* gx = gates_x + t * gate_rows;
-                    float* out_t = out + t * hidden;
+                    const float* gx = gx_seq + t * gate_rows;
+                    float* out_t = out_seq + t * hidden;
                     for (int64_t j = lid; j < hidden; j += stride) {
                         const float r = recurrent_sigmoidf(gx[j] + rh[j]);
                         const float z = recurrent_sigmoidf(gx[hidden + j] + rh[hidden + j]);
@@ -95,10 +103,12 @@ static void launch_gru_recurrence(::sycl::queue* queue, const float* gates_x, co
     });
 }
 
-// Single work-group; local memory = h[hidden] + c[hidden] + rh[4 * hidden].
+// One work-group per batch sequence; local memory = h[hidden] + c[hidden] + rh[4 * hidden].
 static void launch_lstm_recurrence(::sycl::queue* queue, const float* gates_x, const float* w_hh,
-                                   const float* b_hh, const float* h0, const float* c0,
-                                   float* out, int64_t hidden, int64_t steps, int32_t reverse) {
+                                   const float* b_hh, const float* h0, bool h0_batched,
+                                   const float* c0, bool c0_batched,
+                                   float* out, int64_t hidden, int64_t steps, int64_t batch,
+                                   int32_t reverse) {
     constexpr size_t local_size = 256;
     queue->submit([&](::sycl::handler& handler) {
         ::sycl::local_accessor<float, 1> h(::sycl::range<1>(static_cast<size_t>(hidden)), handler);
@@ -106,13 +116,19 @@ static void launch_lstm_recurrence(::sycl::queue* queue, const float* gates_x, c
         ::sycl::local_accessor<float, 1> rh(::sycl::range<1>(static_cast<size_t>(4 * hidden)),
                                             handler);
         handler.parallel_for<LstmRecurrenceSYCLKernel>(
-            ::sycl::nd_range<1>(local_size, local_size), [=](::sycl::nd_item<1> item) {
+            ::sycl::nd_range<1>(static_cast<size_t>(batch) * local_size, local_size),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t b = static_cast<int64_t>(item.get_group_linear_id());
                 const int64_t lid = static_cast<int64_t>(item.get_local_linear_id());
                 const int64_t stride = static_cast<int64_t>(local_size);
                 const int64_t gate_rows = 4 * hidden;
+                const float* gx_seq = gates_x + b * steps * gate_rows;
+                float* out_seq = out + b * steps * hidden;
+                const float* h0_seq = h0 ? (h0 + (h0_batched ? b * hidden : 0)) : nullptr;
+                const float* c0_seq = c0 ? (c0 + (c0_batched ? b * hidden : 0)) : nullptr;
                 for (int64_t j = lid; j < hidden; j += stride) {
-                    h[j] = h0 ? h0[j] : 0.0f;
-                    c[j] = c0 ? c0[j] : 0.0f;
+                    h[j] = h0_seq ? h0_seq[j] : 0.0f;
+                    c[j] = c0_seq ? c0_seq[j] : 0.0f;
                 }
                 item.barrier(::sycl::access::fence_space::local_space);
                 for (int64_t step = 0; step < steps; ++step) {
@@ -124,8 +140,8 @@ static void launch_lstm_recurrence(::sycl::queue* queue, const float* gates_x, c
                         rh[row] = sum;
                     }
                     item.barrier(::sycl::access::fence_space::local_space);
-                    const float* gx = gates_x + t * gate_rows;
-                    float* out_t = out + t * hidden;
+                    const float* gx = gx_seq + t * gate_rows;
+                    float* out_t = out_seq + t * hidden;
                     for (int64_t j = lid; j < hidden; j += stride) {
                         const float i = recurrent_sigmoidf(gx[j] + rh[j]);
                         const float f = recurrent_sigmoidf(gx[hidden + j] + rh[hidden + j]);
@@ -161,11 +177,15 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
 
     const int64_t input_dim = x->ne[0];
     const int64_t steps = x->ne[1];
+    const int64_t batch = x->ne[2];
+    const int64_t total_steps = steps * batch;
     const int64_t hidden = w_hh->ne[0];
     const int64_t gate_rows = (lstm ? 4 : 3) * hidden;
+    const bool h0_batched = h0 && h0->ne[1] > 1;
+    const bool c0_batched = c0 && c0->ne[1] > 1;
 
     ops_sycl_pool_alloc<float> gates_x(backend);
-    if (!gates_x.alloc(static_cast<size_t>(steps * gate_rows))) {
+    if (!gates_x.alloc(static_cast<size_t>(total_steps * gate_rows))) {
         return false;
     }
 
@@ -173,19 +193,19 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
         launch_project_inputs(queue, static_cast<const float*>(x->data),
                               static_cast<const float*>(w_ih->data),
                               b_ih ? static_cast<const float*>(b_ih->data) : nullptr,
-                              gates_x.get(), input_dim, steps, gate_rows);
+                              gates_x.get(), input_dim, total_steps, gate_rows);
         if (lstm) {
             launch_lstm_recurrence(queue, gates_x.get(), static_cast<const float*>(w_hh->data),
                                    b_hh ? static_cast<const float*>(b_hh->data) : nullptr,
-                                   h0 ? static_cast<const float*>(h0->data) : nullptr,
-                                   c0 ? static_cast<const float*>(c0->data) : nullptr,
-                                   static_cast<float*>(node->data), hidden, steps,
+                                   h0 ? static_cast<const float*>(h0->data) : nullptr, h0_batched,
+                                   c0 ? static_cast<const float*>(c0->data) : nullptr, c0_batched,
+                                   static_cast<float*>(node->data), hidden, steps, batch,
                                    params.reverse);
         } else {
             launch_gru_recurrence(queue, gates_x.get(), static_cast<const float*>(w_hh->data),
                                   b_hh ? static_cast<const float*>(b_hh->data) : nullptr,
-                                  h0 ? static_cast<const float*>(h0->data) : nullptr,
-                                  static_cast<float*>(node->data), hidden, steps,
+                                  h0 ? static_cast<const float*>(h0->data) : nullptr, h0_batched,
+                                  static_cast<float*>(node->data), hidden, steps, batch,
                                   params.reverse);
         }
         // The scratch buffer returns to the pool at scope exit; the in-order

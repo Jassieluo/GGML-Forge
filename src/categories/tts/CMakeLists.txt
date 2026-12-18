@@ -57,8 +57,7 @@ target_link_libraries(tts
         ggml_ops_ext
         ggml_nn_ext
         gpt_sovits_frontend
-        forge_audio_io
-        forge_audio_dsp
+        domain_audio
 )
 
 if (GGML_BLAS)

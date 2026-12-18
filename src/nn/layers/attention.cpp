@@ -5,63 +5,129 @@
 #include "nn/execution/kv_cache.h"
 #include "ops/ops.h"
 
+#include <cmath>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace nn {
 
-struct ggml_tensor* MultiHeadAttention::forward(
+void MultiHeadAttention::enable_qk_norm(float eps) {
+    if (!q_norm) {
+        q_norm = &submodule<RMSNorm>("q_norm");
+    }
+    if (!k_norm) {
+        k_norm = &submodule<RMSNorm>("k_norm");
+    }
+    q_norm->eps = eps;
+    k_norm->eps = eps;
+}
+
+ggml_tensor* MultiHeadAttention::forward(
     Context& context,
-    struct ggml_tensor* x,
-    struct ggml_tensor* mask,
-    struct ggml_tensor* pos_tensor
+    ggml_tensor* input,
+    ggml_tensor* mask,
+    ggml_tensor* position
 ) {
-    ggml_context* ctx = context.native_handle();
-    ggml_backend_t b = resolve_backend(context);
-    struct ggml_tensor* q = q_proj.forward(context, x);
-    struct ggml_tensor* k = k_proj.forward(context, x);
-    struct ggml_tensor* v = v_proj.forward(context, x);
+    return forward_cross(context, input, input, mask, position, position);
+}
 
-    int64_t T = x->ne[1];
-
-    if (pos_tensor != nullptr) {
-        auto apply_python_rope = [&](struct ggml_tensor* tensor) {
-            const size_t element_size = ggml_element_size(tensor);
-            struct ggml_tensor* first_head = ggml_view_3d(
-                ctx, tensor, head_dim, 1, T,
-                head_dim * element_size, tensor->nb[1], 0);
-            first_head = ggml_rope_ext(
-                ctx, first_head, pos_tensor, nullptr, head_dim, GGML_ROPE_TYPE_NORMAL,
-                32768, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-            first_head = ggml_reshape_2d(ctx, first_head, head_dim, T);
-
-            struct ggml_tensor* remaining = ggml_view_2d(
-                ctx, tensor, head_dim * (n_heads - 1), T,
-                tensor->nb[1], head_dim * element_size);
-            return ggml_cont(ctx, ggml_concat(ctx, first_head, remaining, 0));
-        };
-
-        q = apply_python_rope(q);
-        k = apply_python_rope(k);
+ggml_tensor* MultiHeadAttention::forward_cross(
+    Context& context,
+    ggml_tensor* query_input,
+    ggml_tensor* kv_input,
+    ggml_tensor* mask,
+    ggml_tensor* q_position,
+    ggml_tensor* k_position
+) {
+    if (!query_input || !kv_input) {
+        throw std::invalid_argument("nn::MultiHeadAttention::forward: query_input and kv_input must not be null");
+    }
+    if (n_heads <= 0 || head_dim <= 0) {
+        throw std::invalid_argument("nn::MultiHeadAttention::forward: invalid n_heads or head_dim");
+    }
+    const int kv_heads = (n_kv_heads > 0) ? n_kv_heads : n_heads;
+    if (n_heads % kv_heads != 0) {
+        throw std::invalid_argument("nn::MultiHeadAttention::forward: n_heads must be divisible by n_kv_heads");
     }
 
-    q = ggml_cont(ctx, ggml_reshape_3d(ctx, q, head_dim, n_heads, q->ne[1]));
+    ggml_context* ctx = context.native_handle();
+    ggml_backend_t b = resolve_backend(context);
+
+    const int64_t T_q = query_input->ne[1];
+    const int64_t B_q = std::max<int64_t>(1, query_input->ne[2]);
+    const int64_t T_kv = kv_input->ne[1];
+    const int64_t B_kv = std::max<int64_t>(1, kv_input->ne[2]);
+    if (B_q != B_kv) {
+        throw std::invalid_argument("nn::MultiHeadAttention::forward: query batch must match kv batch");
+    }
+    const int64_t B = B_q;
+    const bool was_2d = (ggml_n_dims(query_input) <= 2 && B == 1);
+
+    ggml_tensor* q = q_proj.forward(context, query_input);
+    ggml_tensor* k = k_proj.forward(context, kv_input);
+    ggml_tensor* v = v_proj.forward(context, kv_input);
+
+    // Reshape to [head_dim, heads, seq_len, batch]
+    q = ggml_reshape_4d(ctx, q, head_dim, n_heads, T_q, B);
+    k = ggml_reshape_4d(ctx, k, head_dim, kv_heads, T_kv, B);
+    v = ggml_reshape_4d(ctx, v, head_dim, kv_heads, T_kv, B);
+
+    if (q_norm) {
+        q = q_norm->forward(context, q);
+    }
+    if (k_norm) {
+        k = k_norm->forward(context, k);
+    }
+
+    const int r_dims = (rope_dims > 0) ? rope_dims : head_dim;
+    auto apply_rope_4d = [&](ggml_tensor* tensor, int heads_count, ggml_tensor* pos) {
+        if (!pos) return tensor;
+        if (rope_mode == RoPEMode::FirstHeadOnly) {
+            const size_t elem_bytes = ggml_element_size(tensor);
+            ggml_tensor* head0 = ggml_view_4d(
+                ctx, tensor, head_dim, 1, tensor->ne[2], B,
+                tensor->nb[1], tensor->nb[2], tensor->nb[3], 0);
+            head0 = ggml_rope_ext(
+                ctx, head0, pos, nullptr, r_dims, rope_type,
+                rope_n_ctx, rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            if (heads_count == 1) {
+                return ggml_cont(ctx, head0);
+            }
+            ggml_tensor* tail = ggml_view_4d(
+                ctx, tensor, head_dim, heads_count - 1, tensor->ne[2], B,
+                tensor->nb[1], tensor->nb[2], tensor->nb[3],
+                static_cast<size_t>(head_dim) * elem_bytes);
+            return ggml_cont(ctx, ggml_concat(ctx, head0, tail, 1));
+        }
+        return ggml_rope_ext(
+            ctx, tensor, pos, nullptr, r_dims, rope_type,
+            rope_n_ctx, rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    };
+
+    q = apply_rope_4d(q, n_heads, q_position);
+    k = apply_rope_4d(k, kv_heads, k_position);
+
+    // Permute to [head_dim, seq_len, heads, batch] for ggml_ops_attention
     q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
-    q = ggml_reshape_4d(ctx, q, head_dim, q->ne[1], n_heads, 1);
-
-    k = ggml_cont(ctx, ggml_reshape_3d(ctx, k, head_dim, n_heads, k->ne[1]));
     k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
-    k = ggml_reshape_4d(ctx, k, head_dim, k->ne[1], n_heads, 1);
-
-    v = ggml_cont(ctx, ggml_reshape_3d(ctx, v, head_dim, n_heads, v->ne[1]));
     v = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
-    v = ggml_reshape_4d(ctx, v, head_dim, v->ne[1], n_heads, 1);
 
-    float scale = 1.0f / std::sqrt((float)head_dim);
-    struct ggml_tensor* attn_out = ggml_ops_attention(ctx, q, k, v, mask, nullptr, scale, -1, b);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    ggml_tensor* attn_out = ggml_ops_attention(ctx, q, k, v, mask, nullptr, scale, -1, b);
+    if (!attn_out) {
+        throw std::runtime_error(
+            "nn::MultiHeadAttention::forward: ggml_ops_attention returned nullptr (q=[" +
+            std::to_string(q->ne[0]) + "," + std::to_string(q->ne[1]) + "," +
+            std::to_string(q->ne[2]) + "," + std::to_string(q->ne[3]) + "], kv_heads=" +
+            std::to_string(kv_heads) + ")");
+    }
 
     attn_out = ggml_cont(ctx, ggml_permute(ctx, attn_out, 0, 2, 1, 3));
-    attn_out = ggml_reshape_2d(ctx, attn_out, n_heads * head_dim, attn_out->ne[2]);
+    attn_out = was_2d
+        ? ggml_reshape_2d(ctx, attn_out, n_heads * head_dim, T_q)
+        : ggml_reshape_3d(ctx, attn_out, n_heads * head_dim, T_q, B);
 
     return out_proj.forward(context, attn_out);
 }

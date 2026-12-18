@@ -6,7 +6,7 @@
 #include "voice_manager.h"
 #include "../tts_provider.h"
 #include "dsp.h"
-#include "audio/resample.h"
+#include "domains/audio/transforms/resample.h"
 #include "providers/gpt_sovits/frontend/text_utils.h"
 #include "providers/gpt_sovits/frontend/gpt_sovits_frontend.h"
 #include "phonemizer.h"
@@ -696,7 +696,7 @@ static void gpt_sovits_get_or_create_prompt_cache(
     if (ref_audio_sample_rate == 16000) {
         ref_audio_16k.assign(ref_audio_data, ref_audio_data + ref_audio_len);
     } else {
-        ref_audio_16k = forge::media::resample_mono(ref_audio_data, ref_audio_len, ref_audio_sample_rate, 16000);
+        ref_audio_16k = domains::audio::resample_mono(ref_audio_data, ref_audio_len, ref_audio_sample_rate, 16000);
     }
     ref_audio_data = ref_audio_16k.data();
     ref_audio_len = ref_audio_16k.size();
@@ -710,7 +710,7 @@ static void gpt_sovits_get_or_create_prompt_cache(
     if (source_ref_audio_sample_rate == model_ref_rate) {
         ref_audio_model.assign(source_ref_audio_data, source_ref_audio_data + source_ref_audio_len);
     } else {
-        ref_audio_model = forge::media::resample_mono(
+        ref_audio_model = domains::audio::resample_mono(
             source_ref_audio_data, source_ref_audio_len, source_ref_audio_sample_rate, model_ref_rate);
     }
 
@@ -973,7 +973,7 @@ static void gpt_sovits_get_or_create_prompt_cache(
             if (source_ref_audio_sample_rate == sampling_rate) {
                 prompt_audio.assign(source_ref_audio_data, source_ref_audio_data + source_ref_audio_len);
             } else {
-                prompt_audio = forge::media::resample_mono(
+                prompt_audio = domains::audio::resample_mono(
                     source_ref_audio_data, source_ref_audio_len, source_ref_audio_sample_rate, sampling_rate);
             }
             cache.prompt_mel = dsp::compute_mel_spectrogram(
@@ -2160,7 +2160,7 @@ private:
         }
         std::vector<float> audio_16k = sample_rate == 16000
             ? std::vector<float>(audio, audio + sample_count)
-            : forge::media::resample_mono(audio, sample_count, sample_rate, 16000);
+            : domains::audio::resample_mono(audio, sample_count, sample_rate, 16000);
         float max_val = 0.0f;
         for (float v : audio_16k) max_val = std::max(max_val, std::abs(v));
         if (max_val > 1.0f) {

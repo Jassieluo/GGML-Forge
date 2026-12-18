@@ -1,4 +1,4 @@
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,7 +6,7 @@
 #include <fstream>
 #include <limits>
 
-namespace forge::media {
+namespace domains::audio {
 namespace {
 
 uint16_t read_u16(const uint8_t* value) {
@@ -252,4 +252,4 @@ std::vector<float> mix_to_mono(const Audio& input) {
     return mono;
 }
 
-} // namespace forge::media
+} // namespace domains::audio

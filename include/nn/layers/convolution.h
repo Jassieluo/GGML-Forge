@@ -45,6 +45,7 @@ public:
         std::nullopt, Parameter::Usage::bias));
     int stride = 1;
     int padding = 0;
+    int output_padding = 0;
     int dilation = 1;
     int groups = 1;
 
@@ -55,8 +56,13 @@ public:
         int stride_value = 1,
         int padding_value = 0,
         int dilation_value = 1,
-        int groups_value = 1)
-        : stride(stride_value), padding(padding_value), dilation(dilation_value), groups(groups_value) {
+        int groups_value = 1,
+        int output_padding_value = 0)
+        : stride(stride_value),
+          padding(padding_value),
+          output_padding(output_padding_value),
+          dilation(dilation_value),
+          groups(groups_value) {
         if (weight_value) weight.bind(weight_value);
         if (bias_value) bias.bind(bias_value);
     }

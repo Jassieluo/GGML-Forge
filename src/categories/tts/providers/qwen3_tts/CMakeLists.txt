@@ -16,5 +16,5 @@ target_include_directories(qwen3_tts_models PUBLIC
 target_link_libraries(qwen3_tts_models PUBLIC
     ggml
     ggml_nn_ext
-    forge_audio_dsp
+    domain_audio
 )

@@ -16,5 +16,5 @@ target_link_libraries(kokoro_models PUBLIC
     ggml_nn_ext
     ggml_ops_ext
     ggml_runtime
-    forge_audio_dsp
+    domain_audio
 )

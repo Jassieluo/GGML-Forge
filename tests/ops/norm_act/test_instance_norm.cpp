@@ -14,11 +14,12 @@ static float round_to_type(float value, ggml_type type) {
 
 static std::vector<float> reference(const std::vector<float>& input, const std::vector<float>& gamma,
                                     const std::vector<float>& beta, int64_t length, int64_t channels, int64_t batches,
-                                    float eps) {
+                                    float eps, bool batched_params = false) {
     std::vector<float> output(input.size());
     for (int64_t batch = 0; batch < batches; ++batch) {
         for (int64_t channel = 0; channel < channels; ++channel) {
-            const size_t offset = static_cast<size_t>((batch * channels + channel) * length);
+            const int64_t group = batch * channels + channel;
+            const size_t offset = static_cast<size_t>(group * length);
             float sum = 0.0f;
             for (int64_t index = 0; index < length; ++index)
                 sum += input[offset + index];
@@ -29,8 +30,9 @@ static std::vector<float> reference(const std::vector<float>& input, const std::
                 squared_sum += difference * difference;
             }
             const float inverse_std = 1.0f / std::sqrt(squared_sum / static_cast<float>(length) + eps);
+            const int64_t p_idx = batched_params ? group : channel;
             for (int64_t index = 0; index < length; ++index) {
-                output[offset + index] = (input[offset + index] - mean) * inverse_std * gamma[channel] + beta[channel];
+                output[offset + index] = (input[offset + index] - mean) * inverse_std * gamma[p_idx] + beta[p_idx];
             }
         }
     }
@@ -38,24 +40,29 @@ static std::vector<float> reference(const std::vector<float>& input, const std::
 }
 
 static bool run_case(ggml_backend_t backend, const std::string& name, ggml_type type, ggml_type parameter_type,
-                     int64_t length, int64_t channels, int64_t batches, bool benchmark) {
+                     int64_t length, int64_t channels, int64_t batches, bool benchmark, bool batched_params = false) {
     constexpr float eps = 1e-5f;
     const size_t count = static_cast<size_t>(length * channels * batches);
+    const size_t param_count = static_cast<size_t>(batched_params ? channels * batches : channels);
     std::vector<float> input(count);
-    std::vector<float> gamma(static_cast<size_t>(channels));
-    std::vector<float> beta(static_cast<size_t>(channels));
+    std::vector<float> gamma(param_count);
+    std::vector<float> beta(param_count);
     for (size_t index = 0; index < count; ++index) {
         input[index] = round_to_type(std::sin(static_cast<float>(index) * 0.017f) * 1.3f + 0.2f, type);
     }
-    for (int64_t channel = 0; channel < channels; ++channel) {
-        gamma[channel] = round_to_type(0.8f + 0.2f * std::sin(static_cast<float>(channel) * 0.03f), parameter_type);
-        beta[channel] = round_to_type(0.1f * std::cos(static_cast<float>(channel) * 0.02f), parameter_type);
+    for (size_t index = 0; index < param_count; ++index) {
+        gamma[index] = round_to_type(0.8f + 0.2f * std::sin(static_cast<float>(index) * 0.03f), parameter_type);
+        beta[index] = round_to_type(0.1f * std::cos(static_cast<float>(index) * 0.02f), parameter_type);
     }
 
     ggml_context* context = ggml_init({2 * 1024 * 1024, nullptr, true});
     ggml_tensor* x = ggml_new_tensor_3d(context, type, length, channels, batches);
-    ggml_tensor* scale = ggml_new_tensor_1d(context, parameter_type, channels);
-    ggml_tensor* shift = ggml_new_tensor_1d(context, parameter_type, channels);
+    ggml_tensor* scale = batched_params
+        ? ggml_new_tensor_2d(context, parameter_type, channels, batches)
+        : ggml_new_tensor_1d(context, parameter_type, channels);
+    ggml_tensor* shift = batched_params
+        ? ggml_new_tensor_2d(context, parameter_type, channels, batches)
+        : ggml_new_tensor_1d(context, parameter_type, channels);
     ggml_tensor* output = ggml_ops_instance_norm(context, x, scale, shift, eps, backend);
     if (!output)
         return false;
@@ -81,14 +88,15 @@ static bool run_case(ggml_backend_t backend, const std::string& name, ggml_type 
                   << " batches=" << batches << " " << milliseconds << " ms\n";
     } else if (passed) {
         const std::vector<float> actual = testing::get_tensor_f32(output);
-        const std::vector<float> expected = reference(input, gamma, beta, length, channels, batches, eps);
+        const std::vector<float> expected = reference(input, gamma, beta, length, channels, batches, eps, batched_params);
         float maximum_error = 0.0f;
         for (size_t index = 0; index < count; ++index) {
             maximum_error = std::max(maximum_error, std::abs(actual[index] - expected[index]));
         }
         passed = maximum_error <= (type == GGML_TYPE_F32 ? 5e-4f : 3e-3f);
         std::cout << name << " InstanceNorm type=" << ggml_type_name(type)
-                  << " param=" << ggml_type_name(parameter_type) << " length=" << length << " channels=" << channels
+                  << " param=" << ggml_type_name(parameter_type) << (batched_params ? "[C,B]" : "[C]")
+                  << " length=" << length << " channels=" << channels
                   << " batches=" << batches << " error=" << maximum_error << (passed ? " PASSED\n" : " FAILED\n");
     }
     ggml_backend_buffer_free(buffer);
@@ -120,6 +128,9 @@ int main(int argc, char** argv) {
             passed &= run_case(backend, name, GGML_TYPE_F32, GGML_TYPE_F32, 31, 7, 3, false);
             passed &= run_case(backend, name, GGML_TYPE_F16, GGML_TYPE_F16, 250, 13, 2, false);
             passed &= run_case(backend, name, GGML_TYPE_F16, GGML_TYPE_F32, 1024, 5, 3, false);
+            passed &= run_case(backend, name, GGML_TYPE_F32, GGML_TYPE_F32, 31, 7, 3, false, true);
+            passed &= run_case(backend, name, GGML_TYPE_F16, GGML_TYPE_F16, 250, 13, 2, false, true);
+            passed &= run_case(backend, name, GGML_TYPE_F16, GGML_TYPE_F32, 1024, 5, 3, false, true);
         }
         ggml_backend_free(backend);
     }

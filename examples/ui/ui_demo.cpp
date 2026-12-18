@@ -149,9 +149,9 @@ static void maybeRunAutotest() {
         message.text = "Reply with exactly: OK";
         if (const char* input = std::getenv("FORGE_UI_AUTOTEST_INPUT")) {
             message.image_path = resolveProjectPath(input);
-            forge::media::Image image;
+            domains::vision::Image image;
             std::string error;
-            if (forge::media::load_image(
+            if (domains::vision::load_image(
                     std::filesystem::u8path(message.image_path), image, error)) {
                 message.image_width = static_cast<int>(image.width);
                 message.image_height = static_cast<int>(image.height);

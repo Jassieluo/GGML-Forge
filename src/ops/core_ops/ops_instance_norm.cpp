@@ -31,12 +31,16 @@ struct ggml_tensor* ggml_ops_instance_norm(
     struct ggml_tensor* out = normalized;
 
     if (gamma) {
-        struct ggml_tensor* gamma_reshaped = ggml_reshape_2d(ctx, gamma, 1, C);
+        struct ggml_tensor* gamma_reshaped = gamma->ne[1] > 1
+            ? ggml_reshape_3d(ctx, gamma, 1, C, gamma->ne[1])
+            : ggml_reshape_2d(ctx, gamma, 1, C);
         struct ggml_tensor* gamma_f32 = gamma_reshaped->type == GGML_TYPE_F32 ? gamma_reshaped : ggml_cast(ctx, gamma_reshaped, GGML_TYPE_F32);
         out = ggml_mul(ctx, out, gamma_f32);
     }
     if (beta) {
-        struct ggml_tensor* beta_reshaped = ggml_reshape_2d(ctx, beta, 1, C);
+        struct ggml_tensor* beta_reshaped = beta->ne[1] > 1
+            ? ggml_reshape_3d(ctx, beta, 1, C, beta->ne[1])
+            : ggml_reshape_2d(ctx, beta, 1, C);
         struct ggml_tensor* beta_f32 = beta_reshaped->type == GGML_TYPE_F32 ? beta_reshaped : ggml_cast(ctx, beta_reshaped, GGML_TYPE_F32);
         out = ggml_add(ctx, out, beta_f32);
     }

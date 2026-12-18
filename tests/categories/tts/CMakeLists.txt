@@ -39,8 +39,7 @@ function(forge_add_tts_provider_test provider_name target_name ctest_name)
         LIBS
             tts
             ${provider_name}_models
-            forge_audio_io
-            forge_audio_dsp
+            domain_audio
             ggml
             ggml_nn_ext
             ${ARG_EXTRA_LIBS}
@@ -143,7 +142,7 @@ forge_add_unit_test(
         ${_gpt_sovits_dir}/test_speaker_encoder.cpp
         ${CMAKE_SOURCE_DIR}/src/categories/tts/providers/gpt_sovits/dsp.cpp
     INCLUDES ${_gpt_sovits_includes}
-    LIBS gpt_sovits_models ggml_nn_ext forge_audio_io forge_audio_dsp
+    LIBS gpt_sovits_models ggml_nn_ext domain_audio
     ENABLE_OPS_BACKENDS
     NO_CTEST
 )

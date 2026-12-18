@@ -8,15 +8,66 @@ namespace {
 ggml_tensor *try_flash_attention(ggml_context *ctx, ggml_tensor *q,
                                  ggml_tensor *k, ggml_tensor *v,
                                  ggml_tensor *bias, ggml_tensor *attn_w,
-                                 float scale, ggml_backend_t backend,
+                                 float scale, int32_t window_size,
+                                 ggml_backend_t backend,
                                  ggml_tensor *valid_length,
                                  ggml_tensor *dependency) {
-  if (!backend || bias || attn_w || valid_length || dependency) {
+  if (!backend || attn_w || valid_length || dependency || window_size >= 0) {
     return nullptr;
   }
 
+  if (q->ne[0] <= 0 || q->ne[0] != k->ne[0] || k->ne[1] != v->ne[1] ||
+      k->ne[2] != v->ne[2] || k->ne[2] <= 0 || q->ne[2] % k->ne[2] != 0 ||
+      q->ne[3] != k->ne[3] || q->ne[3] != v->ne[3]) {
+    return nullptr;
+  }
+  if (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) {
+    return nullptr;
+  }
+  // ggml_flash_attn_ext_impl requires 16-byte aligned row/head/batch strides on Q
+  // and CUDA FlashAttention requires F32 Q.
+  if (q->ne[0] % 4 != 0) {
+    return nullptr;
+  }
+  if (bias) {
+    if ((bias->type != GGML_TYPE_F16 && bias->type != GGML_TYPE_F32) ||
+        bias->ne[0] != k->ne[1] || bias->ne[1] < q->ne[1] ||
+        bias->ne[2] <= 0 || q->ne[2] % bias->ne[2] != 0 ||
+        bias->ne[3] <= 0 || q->ne[3] % bias->ne[3] != 0) {
+      return nullptr;
+    }
+  }
+
+  ggml_tensor *q_fa = q;
+  if (q_fa->type != GGML_TYPE_F32) {
+    q_fa = ggml_cast(ctx, q_fa, GGML_TYPE_F32);
+    if (!ggml_backend_supports_op(backend, q_fa)) {
+      return nullptr;
+    }
+  }
+  if (!ggml_is_contiguous_rows(q_fa)) {
+    q_fa = ggml_cont(ctx, q_fa);
+  }
+  if (q_fa->nb[1] % 16 != 0 || q_fa->nb[2] % 16 != 0 || q_fa->nb[3] % 16 != 0) {
+    return nullptr;
+  }
+
+  ggml_tensor *mask_fa = nullptr;
+  if (bias) {
+    mask_fa = bias;
+    if (mask_fa->type != GGML_TYPE_F16) {
+      mask_fa = ggml_cast(ctx, mask_fa, GGML_TYPE_F16);
+      if (!ggml_backend_supports_op(backend, mask_fa)) {
+        return nullptr;
+      }
+    }
+    if (!ggml_is_contiguous(mask_fa)) {
+      mask_fa = ggml_cont(ctx, mask_fa);
+    }
+  }
+
   ggml_tensor *flash =
-      ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
+      ggml_flash_attn_ext(ctx, q_fa, k, v, mask_fa, scale, 0.0f, 0.0f);
   ggml_prec_set_acc(flash, GGML_PREC_F32);
   if (!ggml_backend_supports_op(backend, flash)) {
     return nullptr;
@@ -37,8 +88,8 @@ struct ggml_tensor *ggml_ops_attention(
     float scale, int32_t window_size, ggml_backend_t backend,
     struct ggml_tensor *valid_length, struct ggml_tensor *dependency) {
   if (ggml_tensor *flash =
-          try_flash_attention(ctx, q, k, v, bias, attn_w, scale, backend,
-                              valid_length, dependency)) {
+          try_flash_attention(ctx, q, k, v, bias, attn_w, scale, window_size,
+                              backend, valid_length, dependency)) {
     return flash;
   }
 
@@ -65,8 +116,9 @@ struct ggml_tensor *ggml_ops_attention(
     return ggml_ops_attention(ctx, q, k_f32, v_f32, bias, nullptr, scale,
                               window_size, backend);
   }
-  if (backend && !attn_w && !dependency && (is_cuda || is_sycl) && q->type == GGML_TYPE_F32 &&
-      k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && q->ne[1] > 8) {
+  if (backend && !attn_w && !valid_length && !dependency && (is_cuda || is_sycl) &&
+      q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 &&
+      v->type == GGML_TYPE_F32 && q->ne[1] > 8) {
     return ggml_ops_attention(ctx, q, k, v, bias, nullptr, scale, window_size,
                               nullptr);
   }

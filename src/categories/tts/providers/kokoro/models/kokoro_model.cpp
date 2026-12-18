@@ -21,22 +21,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-bool read_gguf_u32(const gguf_context* ctx, const char* key, int& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0) return false;
-    const gguf_type t = gguf_get_kv_type(ctx, idx);
-    if (t == GGUF_TYPE_UINT32) { out = static_cast<int>(gguf_get_val_u32(ctx, idx)); return true; }
-    if (t == GGUF_TYPE_INT32) { out = gguf_get_val_i32(ctx, idx); return true; }
-    return false;
-}
-
-bool read_gguf_str(const gguf_context* ctx, const char* key, std::string& out) {
-    const int64_t idx = gguf_find_key(ctx, key);
-    if (idx < 0 || gguf_get_kv_type(ctx, idx) != GGUF_TYPE_STRING) return false;
-    out = gguf_get_val_str(ctx, idx);
-    return true;
-}
-
 void dump_f32(const std::string& dir, const std::string& name, const float* data, size_t n) {
     if (dir.empty() || !data || n == 0) return;
     std::filesystem::create_directories(std::filesystem::u8path(dir));
@@ -89,42 +73,6 @@ void read_param_f32(const nn::Parameter& p, std::vector<float>& out) {
 }
 
 } // namespace
-
-KokoroBiLSTM::KokoroBiLSTM() {
-    w_ih_f.set_sensitivity(nn::Parameter::Sensitivity::high);
-    w_hh_f.set_sensitivity(nn::Parameter::Sensitivity::high);
-    w_ih_r.set_sensitivity(nn::Parameter::Sensitivity::high);
-    w_hh_r.set_sensitivity(nn::Parameter::Sensitivity::high);
-}
-
-ggml_tensor* KokoroBiLSTM::forward(nn::Context& context, ggml_tensor* x, ggml_backend_t backend) {
-    ggml_context* ctx = context.native_handle();
-    auto ensure_f32 = [&](ggml_tensor* t) -> ggml_tensor* {
-        if (!t) return nullptr;
-        if (t->type != GGML_TYPE_F32) {
-            t = ggml_cast(ctx, t, GGML_TYPE_F32);
-        }
-        if (!ggml_is_contiguous(t)) {
-            t = ggml_cont(ctx, t);
-        }
-        return t;
-    };
-    ggml_tensor* xf = ensure_f32(x);
-    ggml_tensor* fw = ggml_ops_lstm(
-        ctx, xf,
-        ensure_f32(w_ih_f.tensor()), ensure_f32(w_hh_f.tensor()),
-        ensure_f32(b_ih_f.tensor()), ensure_f32(b_hh_f.tensor()),
-        nullptr, nullptr, false, backend);
-    ggml_tensor* bw = ggml_ops_lstm(
-        ctx, xf,
-        ensure_f32(w_ih_r.tensor()), ensure_f32(w_hh_r.tensor()),
-        ensure_f32(b_ih_r.tensor()), ensure_f32(b_hh_r.tensor()),
-        nullptr, nullptr, true, backend);
-    if (!fw || !bw) {
-        throw std::runtime_error("KokoroBiLSTM: ggml_ops_lstm returned null");
-    }
-    return ggml_concat(ctx, fw, bw, 0);
-}
 
 void KokoroAlbert::configure(int layers, int hidden, int heads, float eps) {
     num_layers = layers;
@@ -214,7 +162,7 @@ ggml_tensor* KokoroTextEncoder::forward(
 
     // BiLSTM expects [512, T]
     x = ggml_cont(ctx, ggml_transpose(ctx, x));
-    return lstm.forward(context, x, backend); // [512, T]
+    return lstm.forward(context, x); // [512, T]
 }
 
 ggml_tensor* KokoroAdaLayerNorm::forward(nn::Context& context, ggml_tensor* x, ggml_tensor* style) {
@@ -233,23 +181,8 @@ ggml_tensor* KokoroAdaLayerNorm::forward(nn::Context& context, ggml_tensor* x, g
     return ggml_add(ctx, scaled, ggml_reshape_2d(ctx, beta, C, 1));
 }
 
-ggml_tensor* KokoroAdaIN1d::forward(
-    nn::Context& context, ggml_tensor* x, ggml_tensor* style, ggml_backend_t backend
-) {
-    ggml_context* ctx = context.native_handle();
-    const int64_t C = x->ne[1];
-    ggml_tensor* h = fc.forward(context, ggml_reshape_2d(ctx, style, style->ne[0], 1)); // [2*C, 1]
-    const size_t eb = ggml_element_size(h);
-    ggml_tensor* gamma = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, h, C, 1, h->nb[1], 0)), C);
-    ggml_tensor* beta = ggml_reshape_1d(ctx, ggml_cont(ctx, ggml_view_2d(ctx, h, C, 1, h->nb[1], static_cast<size_t>(C) * eb)), C);
-    ggml_tensor* ones = context.constant<float>(
-        "adain1d.ones", {C}, nn::data::copy(std::vector<float>(static_cast<size_t>(C), 1.0f)));
-    ggml_tensor* scale = ggml_add(ctx, gamma, ones);
-    return ggml_ops_instance_norm(ctx, x, scale, beta, eps, backend);
-}
-
 ggml_tensor* KokoroDurationEncoder::forward(
-    nn::Context& context, ggml_tensor* d_en, ggml_tensor* style, ggml_backend_t backend
+    nn::Context& context, ggml_tensor* d_en, ggml_tensor* style, ggml_backend_t /*backend*/
 ) {
     ggml_context* ctx = context.native_handle();
     const int64_t T = d_en->ne[1];
@@ -257,15 +190,15 @@ ggml_tensor* KokoroDurationEncoder::forward(
     ggml_tensor* s_broad = ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, style, S, 1), S, T, 1, 1);
 
     ggml_tensor* x = ggml_concat(ctx, d_en, s_broad, 0); // [640, T]
-    x = l0.forward(context, x, backend);                 // [512, T]
+    x = l0.forward(context, x);                          // [512, T]
     x = n0.forward(context, x, style);                   // [512, T]
     x = ggml_concat(ctx, x, s_broad, 0);                 // [640, T]
 
-    x = l1.forward(context, x, backend);
+    x = l1.forward(context, x);
     x = n1.forward(context, x, style);
     x = ggml_concat(ctx, x, s_broad, 0);
 
-    x = l2.forward(context, x, backend);
+    x = l2.forward(context, x);
     x = n2.forward(context, x, style);
     return ggml_concat(ctx, x, s_broad, 0);              // [640, T]
 }
@@ -277,6 +210,8 @@ void KokoroAdainResBlk1d::configure(int in_c, int out_c, bool do_upsample) {
 
     conv1.stride = 1; conv1.padding = 1; conv1.dilation = 1; conv1.groups = 1;
     conv2.stride = 1; conv2.padding = 1; conv2.dilation = 1; conv2.groups = 1;
+    norm1.fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+    norm2.fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 
     if (in_c != out_c) {
         conv1x1 = &submodule<nn::Conv1d>("c1x1");
@@ -286,7 +221,7 @@ void KokoroAdainResBlk1d::configure(int in_c, int out_c, bool do_upsample) {
     }
     if (upsample) {
         pool = &submodule<nn::ConvTranspose1d>("pool");
-        pool->stride = 2; pool->padding = 1; pool->dilation = 1; pool->groups = in_c;
+        pool->stride = 2; pool->padding = 1; pool->output_padding = 1; pool->dilation = 1; pool->groups = in_c;
         pool->weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     } else {
         pool = nullptr;
@@ -300,24 +235,13 @@ ggml_tensor* KokoroAdainResBlk1d::forward(
     const int64_t L = x->ne[0];
 
     // Residual branch
-    ggml_tensor* r = norm1.forward(context, x, style, backend);
+    ggml_tensor* r = norm1.forward(context, x, style);
     r = ggml_leaky_relu(ctx, r, 0.2f, false);
     if (upsample && pool) {
-        // PyTorch ConvTranspose1d(stride=2, padding=1, output_padding=1, groups=C) ==
-        // right-pad 1 zero, run ConvTranspose1d(stride=2, padding=1, groups=C) -> 2*L+1, take first 2*L!
-        ggml_ops_ext::ops_pad_nd_config pcfg;
-        pcfg.spatial_dims = 1;
-        pcfg.input_size[0] = static_cast<int32_t>(L);
-        pcfg.padding_before[0] = 0;
-        pcfg.padding_after[0] = 1;
-        pcfg.mode = ggml_ops_ext::ops_pad_mode::constant;
-        pcfg.value = 0.0f;
-        r = nn::functional::pad1d(ctx, r, pcfg, backend);
-        r = pool->forward_lcn(context, r); // [2*L + 1, dim_in]
-        r = ggml_cont(ctx, ggml_view_2d(ctx, r, 2 * L, dim_in, r->nb[1], 0));
+        r = pool->forward_lcn(context, r); // [2*L, dim_in]
     }
     r = conv1.forward_lcn(context, r);
-    r = norm2.forward(context, r, style, backend);
+    r = norm2.forward(context, r, style);
     r = ggml_leaky_relu(ctx, r, 0.2f, false);
     r = conv2.forward_lcn(context, r);
 
@@ -365,7 +289,7 @@ void KokoroProsodyPredictor::forward_f0n(
     ggml_backend_t backend
 ) {
     ggml_context* ctx = context.native_handle();
-    ggml_tensor* x = shared.forward(context, en, backend); // [512, F]
+    ggml_tensor* x = shared.forward(context, en); // [512, F]
     ggml_tensor* x_lcn = ggml_cont(ctx, ggml_transpose(ctx, x)); // [F, 512]
 
     ggml_tensor* f0 = f0_0.forward(context, x_lcn, style, backend);
@@ -406,8 +330,10 @@ void KokoroAdaINResBlock1::configure(int kernel_size, const int dilations[3], bo
         cv2.groups = 1;
         if (high_sens_conv) cv2.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
 
-        n1.emplace_back();
-        n2.emplace_back();
+        auto& norm_entry1 = n1.emplace_back();
+        norm_entry1.fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
+        auto& norm_entry2 = n2.emplace_back();
+        norm_entry2.fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
     }
 }
 
@@ -416,12 +342,12 @@ ggml_tensor* KokoroAdaINResBlock1::forward(
 ) {
     ggml_context* ctx = context.native_handle();
     for (int i = 0; i < 3; ++i) {
-        ggml_tensor* xt = n1[i].forward(context, x, style, backend);
+        ggml_tensor* xt = n1[i].forward(context, x, style);
         ggml_tensor* alpha1 = a1[i].tensor();
         xt = ggml_ops_snake_beta(ctx, xt, alpha1, alpha1, backend);
         xt = c1[i].forward_lcn(context, xt);
 
-        xt = n2[i].forward(context, xt, style, backend);
+        xt = n2[i].forward(context, xt, style);
         ggml_tensor* alpha2 = a2[i].tensor();
         xt = ggml_ops_snake_beta(ctx, xt, alpha2, alpha2, backend);
         xt = c2[i].forward_lcn(context, xt);
@@ -560,7 +486,7 @@ bool KokoroVoiceBank::load(const std::string& voices_gguf_path, std::string& err
         nn::io::GGUFSource source(voices_gguf_path);
         const gguf_context* gctx = source.metadata_context();
         if (gctx) {
-            read_gguf_str(gctx, "kokoro.default_voice", default_voice_);
+            nn::io::read_str(gctx, "kokoro.default_voice", default_voice_);
         }
         for (size_t i = 0; i < source.size(); ++i) {
             const auto& info = source.info(i);
@@ -680,17 +606,17 @@ bool KokoroModel::load(const std::string& gguf_path, ggml_backend_t target_backe
         const gguf_context* gctx = source.metadata_context();
         KokoroConfig cfg = config;
         if (gctx) {
-            read_gguf_u32(gctx, "kokoro.sample_rate", cfg.sample_rate);
-            read_gguf_u32(gctx, "kokoro.hidden_dim", cfg.hidden_dim);
-            read_gguf_u32(gctx, "kokoro.style_dim", cfg.style_dim);
-            read_gguf_u32(gctx, "kokoro.n_layer", cfg.n_layer);
-            read_gguf_u32(gctx, "kokoro.n_token", cfg.n_token);
-            read_gguf_u32(gctx, "kokoro.max_dur", cfg.max_dur);
-            read_gguf_u32(gctx, "kokoro.text_encoder_kernel_size", cfg.text_encoder_kernel_size);
-            read_gguf_u32(gctx, "kokoro.albert_hidden", cfg.albert_hidden);
-            read_gguf_u32(gctx, "kokoro.albert_heads", cfg.albert_heads);
-            read_gguf_u32(gctx, "kokoro.albert_num_layers", cfg.albert_num_layers);
-            read_gguf_str(gctx, "kokoro.default_speaker", default_speaker_);
+            nn::io::read_u32(gctx, "kokoro.sample_rate", cfg.sample_rate);
+            nn::io::read_u32(gctx, "kokoro.hidden_dim", cfg.hidden_dim);
+            nn::io::read_u32(gctx, "kokoro.style_dim", cfg.style_dim);
+            nn::io::read_u32(gctx, "kokoro.n_layer", cfg.n_layer);
+            nn::io::read_u32(gctx, "kokoro.n_token", cfg.n_token);
+            nn::io::read_u32(gctx, "kokoro.max_dur", cfg.max_dur);
+            nn::io::read_u32(gctx, "kokoro.text_encoder_kernel_size", cfg.text_encoder_kernel_size);
+            nn::io::read_u32(gctx, "kokoro.albert_hidden", cfg.albert_hidden);
+            nn::io::read_u32(gctx, "kokoro.albert_heads", cfg.albert_heads);
+            nn::io::read_u32(gctx, "kokoro.albert_num_layers", cfg.albert_num_layers);
+            nn::io::read_str(gctx, "kokoro.default_speaker", default_speaker_);
 
             const int64_t tok_idx = gguf_find_key(gctx, "kokoro.vocab_tokens");
             const int64_t id_idx = gguf_find_key(gctx, "kokoro.vocab_ids");
@@ -939,8 +865,8 @@ std::vector<float> KokoroModel::synthesize_tokens(
             ggml_tensor* bert_dur = bert->forward(ctx, ids_t, T, target); // [768, T]
             ggml_tensor* d_en = bert_enc->forward(ctx, bert_dur);          // [512, T]
             ggml_tensor* d_t = pred->de.forward(ctx, d_en, s_pros_t, target); // [640, T]
-            ggml_tensor* lstm_x = pred->lstm.forward(ctx, d_t, target);    // [512, T]
-            ggml_tensor* dur_logits = pred->dproj.forward(ctx, lstm_x);    // [50, T]
+            ggml_tensor* lstm_x = pred->lstm.forward(ctx, d_t);               // [512, T]
+            ggml_tensor* dur_logits = pred->dproj.forward(ctx, lstm_x);       // [50, T]
             ggml_tensor* t_en_t = te->forward(ctx, ids_t, target);         // [512, T]
 
             // Pack outputs along feature dim 0: [t_en (512), d (640), dur_logits (50)] -> [1202, T]

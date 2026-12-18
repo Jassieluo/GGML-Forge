@@ -21,7 +21,7 @@ target_include_directories(depth_estimation PRIVATE
 )
 target_link_libraries(depth_estimation
     PUBLIC ggml_runtime
-    PRIVATE ggml ggml_nn_ext fastdepth_models stereonet_models ggml_ops_ext forge_image_io)
+    PRIVATE ggml ggml_nn_ext fastdepth_models stereonet_models ggml_ops_ext domain_vision)
 
 if (MSVC)
     target_compile_options(depth_estimation PRIVATE /EHsc /utf-8 /W3)

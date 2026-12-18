@@ -1,4 +1,4 @@
-#include "common/sampling.h"
+#include "shared/sampling.h"
 #include "providers/indextts/models/unified_voice.h"
 
 #include "ggml-alloc.h"
@@ -78,13 +78,13 @@ int sample_token(
 
     // HF RepetitionPenaltyLogitsProcessor
     if (repetition_penalty > 1.0f && !generated.empty()) {
-        tts::common::apply_repetition_penalty(
+        tts::shared::apply_repetition_penalty(
             logits.data(), vocab, generated, repetition_penalty, /*deduplicate=*/false);
     }
 
     const int k = std::clamp(top_k, 1, vocab);
     if (k == 1) {
-        return tts::common::argmax_finite(logits.data(), vocab);
+        return tts::shared::argmax_finite(logits.data(), vocab);
     }
     const float temp = std::max(1e-5f, temperature);
     work.resize(static_cast<size_t>(vocab));
@@ -121,7 +121,7 @@ int sample_token(
         probs[static_cast<size_t>(i)] = w;
         sum_w += w;
     }
-    const int32_t picked = tts::common::sample_categorical(probs.data(), keep, sum_w, rng);
+    const int32_t picked = tts::shared::sample_categorical(probs.data(), keep, sum_w, rng);
     return work[static_cast<size_t>(picked)].second;
 }
 

@@ -132,6 +132,7 @@ FlowMatchingEstimator::FlowMatchingEstimator(bool use_step_embedding)
         nn::DiTBlock& block = transformer_blocks.emplace_back();
         block.attn.n_heads = 16;
         block.attn.head_dim = 64;
+        block.attn.rope_mode = nn::MultiHeadAttention::RoPEMode::FirstHeadOnly;
         block.ff_norm_eps = 1e-6f;
         if (i == 0 || i == 21) {
             block.attn.v_proj.weight.set_sensitivity(nn::Parameter::Sensitivity::high);

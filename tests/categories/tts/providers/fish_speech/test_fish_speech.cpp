@@ -3,7 +3,7 @@
 #include "providers/fish_speech/models/dual_ar.h"
 #include "categories/tts/tts.h"
 #include "runtime/runtime_internal.h"
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"
@@ -57,7 +57,7 @@ int run_parity(const std::vector<std::string>& args) {
         std::vector<float> wav;
         uint32_t sr = 0;
         std::string err;
-        if (!forge::media::load_wav_mono(std::filesystem::u8path(args[4]), wav, sr, err)) return 1;
+        if (!domains::audio::load_wav_mono(std::filesystem::u8path(args[4]), wav, sr, err)) return 1;
         nn::Workspace ws(b);
         int frames = 0;
         const auto codes = dac.encode(wav.data(), wav.size(), frames, b, &ws);
@@ -77,7 +77,7 @@ int run_parity(const std::vector<std::string>& args) {
         nn::Workspace ws(b);
         const auto wav = dac.decode(codes.data(), n_frames, b, &ws);
         std::string err;
-        return forge::media::save_wav_pcm16_mono(
+        return domains::audio::save_wav_pcm16_mono(
             std::filesystem::u8path(args[6]), wav.data(), wav.size(),
             static_cast<uint32_t>(dac.config.sample_rate), err) ? 0 : 1;
     }

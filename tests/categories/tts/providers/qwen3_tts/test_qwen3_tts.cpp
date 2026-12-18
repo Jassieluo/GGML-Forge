@@ -4,8 +4,8 @@
 #include "models/talker.h"
 #include "categories/tts/tts.h"
 #include "runtime/runtime_internal.h"
-#include "audio/audio_io.h"
-#include "audio/resample.h"
+#include "domains/audio/io/audio_io.h"
+#include "domains/audio/transforms/resample.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"

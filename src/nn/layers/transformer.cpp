@@ -3,6 +3,8 @@
 #include "nn/core/context.h"
 #include "ops/ops.h"
 
+#include <stdexcept>
+
 namespace nn {
 
 struct ggml_tensor* TransformerEncoderLayer::forward(
@@ -35,36 +37,69 @@ struct ggml_tensor* TransformerEncoderLayer::forward(
 
 // DiTBlock
 
+void DiTBlock::enable_cross_attn(int heads, int dim, int kv_heads, float norm_eps) {
+    if (!cross_norm) {
+        cross_norm = &submodule<LayerNorm>("cross_norm");
+    }
+    if (!cross_attn) {
+        cross_attn = &submodule<MultiHeadAttention>("cross_attn");
+    }
+    cross_norm->eps = norm_eps;
+    cross_attn->n_heads = heads;
+    cross_attn->n_kv_heads = kv_heads;
+    cross_attn->head_dim = dim;
+}
+
+void DiTBlock::enable_swiglu() {
+    if (!ff_swiglu) {
+        ff_swiglu = &submodule<SwiGLU>("ff_swiglu");
+    }
+}
+
 struct ggml_tensor* DiTBlock::forward(
     Context& context,
     struct ggml_tensor* x,
     struct ggml_tensor* t,
     struct ggml_tensor* mask,
-    struct ggml_tensor* pos_tensor
+    struct ggml_tensor* pos_tensor,
+    struct ggml_tensor* kv_context,
+    struct ggml_tensor* cross_mask
 ) {
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
     // 1. Attention Norm & Modulation
     AdaLayerNormZero::Output norm_out = attn_norm.forward(context, x, t);
 
-    // 2. Attention
+    // 2. Self-Attention
     struct ggml_tensor* attn_out = attn.forward(context, norm_out.x_modulated, mask, pos_tensor);
 
     // 3. Process attention output for input x: x = x + gate_msa.unsqueeze(1) * attn_output
-    int64_t C = attn_out->ne[0];
-    int64_t B = attn_out->ne[2];
+    const int64_t C = attn_out->ne[0];
+    const int64_t B = attn_out->ne[2];
     struct ggml_tensor* gate_msa_reshaped = ggml_reshape_3d(ctx, norm_out.gate_msa, C, 1, B);
     struct ggml_tensor* scaled_attn = ggml_mul(ctx, attn_out, gate_msa_reshaped);
     x = ggml_add(ctx, x, scaled_attn);
 
-    // 4. MLP Norm & Modulation: norm = LayerNorm(x) * (1 + scale_mlp) + shift_mlp
+    // 4. Optional Cross-Attention
+    if (cross_attn && kv_context) {
+        ggml_tensor* q_normed = cross_norm ? cross_norm->forward(context, x) : x;
+        ggml_tensor* ca_out = cross_attn->forward_cross(context, q_normed, kv_context, cross_mask);
+        x = ggml_add(ctx, x, ca_out);
+    }
+
+    // 5. MLP Norm & Modulation: norm = LayerNorm(x) * (1 + scale_mlp) + shift_mlp
     struct ggml_tensor* norm_x = ggml_ops_ada_ln(
         ctx, x, norm_out.scale_mlp, norm_out.shift_mlp, ff_norm_eps, b);
+    if (!norm_x) {
+        throw std::runtime_error("nn::DiTBlock::forward: ggml_ops_ada_ln returned nullptr");
+    }
 
-    // 5. FeedForward
-    struct ggml_tensor* ff_out = ff.forward(context, norm_x);
+    // 6. FeedForward (standard 2-layer FFN or SwiGLU)
+    struct ggml_tensor* ff_out = ff_swiglu
+        ? ff_swiglu->forward(context, norm_x)
+        : ff.forward(context, norm_x);
 
-    // 6. Process FeedForward output: x = x + gate_mlp.unsqueeze(1) * ff_output
+    // 7. Process FeedForward output: x = x + gate_mlp.unsqueeze(1) * ff_output
     struct ggml_tensor* gate_mlp_reshaped = ggml_reshape_3d(ctx, norm_out.gate_mlp, C, 1, B);
     struct ggml_tensor* scaled_ff = ggml_mul(ctx, ff_out, gate_mlp_reshaped);
     x = ggml_add(ctx, x, scaled_ff);

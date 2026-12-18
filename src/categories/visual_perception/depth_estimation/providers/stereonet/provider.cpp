@@ -1,6 +1,6 @@
 #include "providers/depth_provider.h"
 #include "providers/stereonet/model.h"
-#include "image/preprocess.h"
+#include "domains/vision/transforms/preprocess.h"
 
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
@@ -53,7 +53,7 @@ bool read_config(const gguf_context* metadata, Config& config) {
 bool preprocess(const depth_image& image, uint32_t width, uint32_t height,
                 float mean, float standard_deviation, std::vector<float>& gray) {
     std::vector<float> rgb;
-    if (!forge::media::resize_rgb8_planar(image.data, image.width, image.height, image.channels,
+    if (!domains::vision::resize_rgb8_planar(image.data, image.width, image.height, image.channels,
                                           width, height, rgb)) return false;
     const size_t plane = static_cast<size_t>(width) * height;
     gray.resize(plane);

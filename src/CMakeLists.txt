@@ -1,6 +1,6 @@
 # src/CMakeLists.txt
 
-add_subdirectory(common/media)
+add_subdirectory(domains)
 add_subdirectory(ops)
 add_subdirectory(runtime)
 add_subdirectory(nn)

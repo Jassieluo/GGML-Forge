@@ -39,7 +39,14 @@ ggml_tensor* Conv1d::forward(Context& context, ggml_tensor* input) {
     ggml_tensor* out = functional::conv1d(
         ctx, conv_input, weight.tensor(), bias.local_tensor(),
         stride, padding, dilation, groups, target);
-    return (use_f16 && out && out->type != GGML_TYPE_F32)
+    if (!out) {
+        throw std::runtime_error(
+            "Conv1d::forward returned nullptr (in=[" +
+            std::to_string(conv_input->ne[0]) + "," + std::to_string(conv_input->ne[1]) +
+            "] s=" + std::to_string(stride) + " p=" + std::to_string(padding) +
+            " d=" + std::to_string(dilation) + " g=" + std::to_string(groups) + ")");
+    }
+    return (use_f16 && out->type != GGML_TYPE_F32)
         ? ggml_cast(ctx, out, GGML_TYPE_F32)
         : out;
 }
@@ -67,30 +74,63 @@ ggml_tensor* Conv1d::forward_lcn(Context& context, ggml_tensor* input) {
 
 ggml_tensor* ConvTranspose1d::forward(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
-    ggml_backend_t target = resolve_backend(context);
-    const bool use_f16 = should_use_f16_gpu_conv(context, target, input);
-    ggml_tensor* conv_input = use_f16 ? ggml_cast(ctx, input, GGML_TYPE_F16) : input;
-    ggml_tensor* out = functional::conv_transpose1d(
-        ctx, conv_input, weight.tensor(), bias.local_tensor(), stride, padding, groups, target);
-    return (use_f16 && out && out->type != GGML_TYPE_F32)
-        ? ggml_cast(ctx, out, GGML_TYPE_F32)
-        : out;
+    ggml_tensor* lcn = ggml_cont(ctx, ggml_transpose(ctx, input));
+    ggml_tensor* out_lcn = forward_lcn(context, lcn);
+    return ggml_cont(ctx, ggml_transpose(ctx, out_lcn));
 }
 
 ggml_tensor* ConvTranspose1d::forward_lcn(Context& context, ggml_tensor* input) {
     ggml_context* ctx = context.native_handle();
     ggml_backend_t target = resolve_backend(context);
     const bool use_f16 = should_use_f16_gpu_conv(context, target, input);
+    ggml_tensor* w_t = weight.tensor();
     ggml_tensor* conv_input = use_f16 ? ggml_cast(ctx, input, GGML_TYPE_F16) : input;
+
+    const int64_t l_in = input->ne[0];
+    const int64_t c_in = input->ne[1];
+    const int64_t b_in = std::max<int64_t>(1, input->ne[2]);
+    const int64_t kernel = ggml_is_quantized(w_t->type) ? w_t->ne[1] : w_t->ne[0];
+    const int64_t c_out = ggml_is_quantized(w_t->type) ? (w_t->ne[0] * groups) : (w_t->ne[1] * groups);
+
+    if (output_padding > 0) {
+        if (output_padding >= stride) {
+            throw std::invalid_argument("ConvTranspose1d::forward_lcn: output_padding must be < stride");
+        }
+        ggml_ops_ext::ops_pad_nd_config pcfg;
+        pcfg.spatial_dims = 1;
+        pcfg.input_size[0] = static_cast<int32_t>(l_in);
+        pcfg.padding_before[0] = 0;
+        pcfg.padding_after[0] = 1;
+        pcfg.mode = ggml_ops_ext::ops_pad_mode::constant;
+        pcfg.value = 0.0f;
+        conv_input = functional::pad1d(ctx, conv_input, pcfg, target);
+        if (!conv_input) {
+            throw std::runtime_error("ConvTranspose1d::forward_lcn: pad1d for output_padding returned nullptr");
+        }
+    }
+
     ggml_tensor* out = ggml_ops_conv_transpose_1d(
-        ctx, weight.tensor(), conv_input,
+        ctx, w_t, conv_input,
         stride, padding, dilation, groups, target,
         bias.local_tensor());
     if (!out) {
         throw std::runtime_error(
             "ConvTranspose1d::forward_lcn returned nullptr (in=[" +
-            std::to_string(conv_input->ne[0]) + "," + std::to_string(conv_input->ne[1]) +
-            "] s=" + std::to_string(stride) + " p=" + std::to_string(padding) + ")");
+            std::to_string(l_in) + "," + std::to_string(c_in) + "," + std::to_string(b_in) +
+            "] s=" + std::to_string(stride) + " p=" + std::to_string(padding) +
+            " op=" + std::to_string(output_padding) + ")");
+    }
+    if (output_padding > 0) {
+        const int64_t target_len = (l_in - 1) * stride - 2LL * padding +
+            static_cast<int64_t>(dilation) * (kernel - 1) + output_padding + 1;
+        if (out->ne[0] > target_len) {
+            if (ggml_n_dims(out) <= 2 && b_in == 1) {
+                out = ggml_view_2d(ctx, out, target_len, c_out, out->nb[1], 0);
+            } else {
+                out = ggml_view_3d(ctx, out, target_len, c_out, b_in, out->nb[1], out->nb[2], 0);
+            }
+            out = ggml_cont(ctx, out);
+        }
     }
     return (use_f16 && out->type != GGML_TYPE_F32)
         ? ggml_cast(ctx, out, GGML_TYPE_F32)
@@ -159,7 +199,10 @@ ggml_tensor* Conv2d::forward(Context& context, ggml_tensor* input) {
         ctx, conv_input, weight.tensor(), bias.local_tensor(),
         stride_width, stride_height, padding_width, padding_height, dilation_width, dilation_height,
         shape[0], shape[1], input->ne[2], shape[3], groups, target);
-    return (use_f16 && out && out->type != GGML_TYPE_F32)
+    if (!out) {
+        throw std::runtime_error("nn::Conv2d::forward returned nullptr");
+    }
+    return (use_f16 && out->type != GGML_TYPE_F32)
         ? ggml_cast(ctx, out, GGML_TYPE_F32)
         : out;
 }
@@ -194,7 +237,10 @@ ggml_tensor* ConvTranspose2d::forward(Context& context, ggml_tensor* input) {
     ggml_tensor* conv_input = use_f16 ? ggml_cast(ctx, input, GGML_TYPE_F16) : input;
     ggml_tensor* out = functional::conv_transpose2d(
         ctx, conv_input, direct_weight, config, bias.local_tensor(), target);
-    return (use_f16 && out && out->type != GGML_TYPE_F32)
+    if (!out) {
+        throw std::runtime_error("nn::ConvTranspose2d::forward returned nullptr");
+    }
+    return (use_f16 && out->type != GGML_TYPE_F32)
         ? ggml_cast(ctx, out, GGML_TYPE_F32)
         : out;
 }

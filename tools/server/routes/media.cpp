@@ -1,6 +1,6 @@
 #include "routes/media.h"
 
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 #include "codecs.h"
 #include "protocols/chat.h"
 #include "routes/common.h"
@@ -20,7 +20,7 @@ bool decode_base64_wav(const std::string& encoded, SpeechReference& reference) {
     if (!base64_decode(payload, bytes)) return false;
     uint32_t sample_rate = 0;
     std::string error;
-    if (!forge::media::decode_wav_mono(
+    if (!domains::audio::decode_wav_mono(
             bytes.data(), bytes.size(), reference.audio, sample_rate, error)) return false;
     reference.sample_rate = static_cast<int32_t>(sample_rate);
     return true;
@@ -37,7 +37,7 @@ void register_media_routes(httplib::Server& server, ModelRegistry& registry) {
             std::vector<float> audio;
             uint32_t decoded_rate = 0;
             std::string media_error;
-            if (!forge::media::decode_wav_mono(
+            if (!domains::audio::decode_wav_mono(
                     reinterpret_cast<const uint8_t*>(file.content.data()), file.content.size(),
                     audio, decoded_rate, media_error)) {
                 error_response(response, 400, "only PCM16 or float32 WAV uploads are currently supported");
@@ -137,7 +137,7 @@ void register_media_routes(httplib::Server& server, ModelRegistry& registry) {
                 error_response(response, status, error, status == 400 ? "invalid_request_error" : "server_error"); return;
             }
             std::vector<uint8_t> wav;
-            if (sample_rate <= 0 || !forge::media::encode_wav_pcm16_mono(
+            if (sample_rate <= 0 || !domains::audio::encode_wav_pcm16_mono(
                     audio.data(), audio.size(), static_cast<uint32_t>(sample_rate),
                     wav, error)) {
                 error_response(response, 500, "failed to encode WAV", "server_error"); return;

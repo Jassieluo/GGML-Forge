@@ -27,34 +27,39 @@ std::vector<float> reference_attention(
     int kv_len,
     int q_heads,
     int kv_heads,
-    float scale) {
-    std::vector<float> output(static_cast<size_t>(head_dim * q_len * q_heads));
+    float scale,
+    int batch = 1) {
+    std::vector<float> output(static_cast<size_t>(head_dim * q_len * q_heads * batch));
     std::vector<float> scores(static_cast<size_t>(kv_len));
     const int group_size = q_heads / kv_heads;
-    for (int head = 0; head < q_heads; ++head) {
-        const int kv_head = head / group_size;
-        for (int query = 0; query < q_len; ++query) {
-            float maximum = -INFINITY;
-            for (int key = 0; key < kv_len; ++key) {
-                float score = bias[key + kv_len * (query + q_len * head)];
-                for (int dim = 0; dim < head_dim; ++dim) {
-                    score += scale * q[dim + head_dim * (query + q_len * head)] *
-                                     k[dim + head_dim * (key + kv_len * kv_head)];
-                }
-                scores[key] = score;
-                maximum = std::max(maximum, score);
-            }
-            float sum = 0.0f;
-            for (float& score : scores) {
-                score = std::exp(score - maximum);
-                sum += score;
-            }
-            for (int dim = 0; dim < head_dim; ++dim) {
-                float value = 0.0f;
+    for (int b = 0; b < batch; ++b) {
+        for (int head = 0; head < q_heads; ++head) {
+            const int kv_head = head / group_size;
+            for (int query = 0; query < q_len; ++query) {
+                float maximum = -INFINITY;
                 for (int key = 0; key < kv_len; ++key) {
-                    value += scores[key] / sum * v[dim + head_dim * (key + kv_len * kv_head)];
+                    float score = bias[key + kv_len * (query + q_len * (head + q_heads * b))];
+                    for (int dim = 0; dim < head_dim; ++dim) {
+                        score += scale *
+                                 q[dim + head_dim * (query + q_len * (head + q_heads * b))] *
+                                 k[dim + head_dim * (key + kv_len * (kv_head + kv_heads * b))];
+                    }
+                    scores[key] = score;
+                    maximum = std::max(maximum, score);
                 }
-                output[dim + head_dim * (query + q_len * head)] = value;
+                float sum = 0.0f;
+                for (float& score : scores) {
+                    score = std::exp(score - maximum);
+                    sum += score;
+                }
+                for (int dim = 0; dim < head_dim; ++dim) {
+                    float value = 0.0f;
+                    for (int key = 0; key < kv_len; ++key) {
+                        value += scores[key] / sum *
+                                 v[dim + head_dim * (key + kv_len * (kv_head + kv_heads * b))];
+                    }
+                    output[dim + head_dim * (query + q_len * (head + q_heads * b))] = value;
+                }
             }
         }
     }
@@ -109,50 +114,67 @@ void run_backend(
     int q_heads = 4,
     int kv_heads = 2,
     int head_dim = 32,
-    bool use_bias = true) {
+    bool use_bias = true,
+    int batch = 1,
+    bool with_attn_w = false,
+    ggml_type q_type = GGML_TYPE_F32) {
     const char* device_name = ggml_backend_dev_name(device);
     ggml_backend_t backend = ggml_backend_dev_init(device, nullptr);
     require(backend != nullptr, "failed to initialize backend");
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    std::vector<float> q(head_dim * q_len * q_heads);
-    std::vector<float> k(head_dim * kv_len * kv_heads);
-    std::vector<float> v(head_dim * kv_len * kv_heads);
-    std::vector<float> bias(kv_len * q_len * q_heads, 0.0f);
+    std::vector<float> q(head_dim * q_len * q_heads * batch);
+    std::vector<float> k(head_dim * kv_len * kv_heads * batch);
+    std::vector<float> v(head_dim * kv_len * kv_heads * batch);
+    std::vector<float> bias(kv_len * q_len * q_heads * batch, 0.0f);
     for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin(static_cast<float>(i) * 0.013f);
     for (size_t i = 0; i < k.size(); ++i) k[i] = std::cos(static_cast<float>(i) * 0.017f);
     for (size_t i = 0; i < v.size(); ++i) v[i] = std::sin(static_cast<float>(i) * 0.019f + 0.3f);
-    for (int head = 0; head < q_heads; ++head) {
-        for (int query = 0; query < q_len; ++query) {
-            if (use_bias) {
-                bias[(kv_len - 1) + kv_len * (query + q_len * head)] = -INFINITY;
+    for (int b = 0; b < batch; ++b) {
+        for (int head = 0; head < q_heads; ++head) {
+            for (int query = 0; query < q_len; ++query) {
+                if (use_bias) {
+                    bias[(kv_len - 1) + kv_len * (query + q_len * (head + q_heads * b))] = -INFINITY;
+                }
             }
         }
     }
-    const int rows = kv_len * kv_heads;
+    const int q_rows = q_len * q_heads * batch;
+    const int rows = kv_len * kv_heads * batch;
+    const std::vector<float> reference_q = cache_reference(q_type, q, q_rows, head_dim);
     const std::vector<float> reference_k = cache_reference(key_type, k, rows, head_dim);
     const std::vector<float> reference_v = cache_reference(value_type, v, rows, head_dim);
     const std::vector<float> expected = reference_attention(
-        q, reference_k, reference_v, bias, head_dim, q_len, kv_len, q_heads, kv_heads, scale);
+        reference_q, reference_k, reference_v, bias, head_dim, q_len, kv_len, q_heads, kv_heads, scale, batch);
 
-    ggml_context* context = ggml_init({8 * 1024 * 1024, nullptr, true});
+    ggml_context* context = ggml_init({16 * 1024 * 1024, nullptr, true});
     require(context != nullptr, "failed to create graph context");
-    ggml_tensor* q_tensor = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, q_len, q_heads, 1);
-    ggml_tensor* k_input = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, kv_len, kv_heads, 1);
-    ggml_tensor* v_input = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, kv_len, kv_heads, 1);
-    ggml_tensor* k_tensor = ggml_new_tensor_4d(context, key_type, head_dim, kv_len, kv_heads, 1);
-    ggml_tensor* v_tensor = ggml_new_tensor_4d(context, value_type, head_dim, kv_len, kv_heads, 1);
+    ggml_tensor* q_input = q_type != GGML_TYPE_F32
+        ? ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, q_len, q_heads, batch)
+        : nullptr;
+    ggml_tensor* q_tensor = ggml_new_tensor_4d(context, q_type, head_dim, q_len, q_heads, batch);
+    ggml_tensor* k_input = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, kv_len, kv_heads, batch);
+    ggml_tensor* v_input = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, kv_len, kv_heads, batch);
+    ggml_tensor* k_tensor = ggml_new_tensor_4d(context, key_type, head_dim, kv_len, kv_heads, batch);
+    ggml_tensor* v_tensor = ggml_new_tensor_4d(context, value_type, head_dim, kv_len, kv_heads, batch);
     ggml_tensor* bias_tensor = use_bias
-        ? ggml_new_tensor_4d(context, GGML_TYPE_F32, kv_len, q_len, q_heads, 1)
+        ? ggml_new_tensor_4d(context, GGML_TYPE_F32, kv_len, q_len, q_heads, batch)
+        : nullptr;
+    ggml_tensor* attn_w_tensor = with_attn_w
+        ? ggml_new_tensor_4d(context, q_type, kv_len, q_len, q_heads, batch)
         : nullptr;
     ggml_tensor* output = ggml_ops_attention(
-        context, q_tensor, k_tensor, v_tensor, bias_tensor, nullptr, scale, -1, backend);
+        context, q_tensor, k_tensor, v_tensor, bias_tensor, attn_w_tensor, scale, -1, backend);
     require(output != nullptr, "failed to build streaming attention node");
 
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context, backend);
     require(buffer != nullptr, "failed to allocate graph tensors");
-    ggml_backend_tensor_set(q_tensor, q.data(), 0, q.size() * sizeof(float));
+    if (q_input) {
+        ggml_backend_tensor_set(q_input, q.data(), 0, q.size() * sizeof(float));
+    } else {
+        ggml_backend_tensor_set(q_tensor, q.data(), 0, q.size() * sizeof(float));
+    }
     ggml_backend_tensor_set(k_input, k.data(), 0, k.size() * sizeof(float));
     ggml_backend_tensor_set(v_input, v.data(), 0, v.size() * sizeof(float));
     if (bias_tensor) {
@@ -160,6 +182,9 @@ void run_backend(
     }
 
     ggml_cgraph* graph = ggml_new_graph(context);
+    if (q_input) {
+        ggml_build_forward_expand(graph, ggml_cpy(context, q_input, q_tensor));
+    }
     ggml_build_forward_expand(graph, ggml_cpy(context, k_input, k_tensor));
     ggml_build_forward_expand(graph, ggml_cpy(context, v_input, v_tensor));
     ggml_build_forward_expand(graph, output);
@@ -167,24 +192,105 @@ void run_backend(
             "streaming attention execution failed");
 
     std::vector<float> actual(expected.size());
+    if (output->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(output, actual.data(), 0, actual.size() * sizeof(float));
+    } else {
+        std::vector<ggml_fp16_t> actual_f16(expected.size());
+        ggml_backend_tensor_get(output, actual_f16.data(), 0, actual_f16.size() * sizeof(ggml_fp16_t));
+        ggml_fp16_to_fp32_row(actual_f16.data(), actual.data(), static_cast<int64_t>(actual.size()));
+    }
+    float maximum_error = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        maximum_error = std::max(maximum_error, std::abs(actual[i] - expected[i]));
+    }
+    const bool fa_or_quant_path =
+        q_type == GGML_TYPE_F16 || ggml_is_quantized(key_type) || ggml_is_quantized(value_type) ||
+        head_dim == 64 || !use_bias;
+    const float tolerance = fa_or_quant_path ? 2e-3f : 2e-4f;
+    require(maximum_error < tolerance,
+            std::string(device_name ? device_name : "unknown") + " Q=" + ggml_type_name(q_type) +
+            " K=" + ggml_type_name(key_type) + " V=" + ggml_type_name(value_type) +
+            " B=" + std::to_string(batch) + " D=" + std::to_string(head_dim) +
+            " streaming attention error: " + std::to_string(maximum_error));
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(context);
+    ggml_backend_free(backend);
+    std::cout << (device_name ? device_name : "unknown") << " Q=" << ggml_type_name(q_type)
+              << " K=" << ggml_type_name(key_type) << " V=" << ggml_type_name(value_type)
+              << " B=" << batch << " D=" << head_dim << (with_attn_w ? " +attn_w" : "")
+              << " streaming attention passed\n";
+}
+
+void run_valid_length_prefill(ggml_backend_dev_t device) {
+    const char* device_name = ggml_backend_dev_name(device);
+    ggml_backend_t backend = ggml_backend_dev_init(device, nullptr);
+    require(backend != nullptr, "failed to initialize valid_length prefill backend");
+    constexpr int head_dim = 32;
+    constexpr int q_len = 12;
+    constexpr int kv_len = 24;
+    constexpr int active_kv = 17;
+    constexpr int q_heads = 4;
+    constexpr int kv_heads = 2;
+    constexpr int batch = 2;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    ggml_context* context = ggml_init({8 * 1024 * 1024, nullptr, true});
+    ggml_tensor* q = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, q_len, q_heads, batch);
+    ggml_tensor* k = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, kv_len, kv_heads, batch);
+    ggml_tensor* v = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, kv_len, kv_heads, batch);
+    ggml_tensor* valid_length = ggml_new_tensor_1d(context, GGML_TYPE_I32, 1);
+    ggml_tensor* output = ggml_ops_attention(
+        context, q, k, v, nullptr, nullptr, scale, -1, backend, valid_length, nullptr);
+    require(output != nullptr, "failed to build valid_length F32 prefill attention node");
+
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context, backend);
+    require(buffer != nullptr, "failed to allocate valid_length prefill graph");
+
+    std::vector<float> q_data(head_dim * q_len * q_heads * batch);
+    std::vector<float> k_data(head_dim * kv_len * kv_heads * batch);
+    std::vector<float> v_data(head_dim * kv_len * kv_heads * batch);
+    for (size_t i = 0; i < q_data.size(); ++i) q_data[i] = std::sin(static_cast<float>(i) * 0.023f);
+    for (size_t i = 0; i < k_data.size(); ++i) k_data[i] = std::cos(static_cast<float>(i) * 0.019f);
+    for (size_t i = 0; i < v_data.size(); ++i) v_data[i] = std::sin(static_cast<float>(i) * 0.017f + 0.1f);
+    const int32_t length = active_kv;
+    ggml_backend_tensor_set(q, q_data.data(), 0, q_data.size() * sizeof(float));
+    ggml_backend_tensor_set(k, k_data.data(), 0, k_data.size() * sizeof(float));
+    ggml_backend_tensor_set(v, v_data.data(), 0, v_data.size() * sizeof(float));
+    ggml_backend_tensor_set(valid_length, &length, 0, sizeof(length));
+
+    ggml_cgraph* graph = ggml_new_graph(context);
+    ggml_build_forward_expand(graph, output);
+    require(ggml_ops_ext::ops_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS,
+            "valid_length F32 prefill attention execution failed");
+
+    std::vector<float> bias(kv_len * q_len * q_heads * batch, 0.0f);
+    for (int b = 0; b < batch; ++b) {
+        for (int h = 0; h < q_heads; ++h) {
+            for (int iq = 0; iq < q_len; ++iq) {
+                for (int ik = active_kv; ik < kv_len; ++ik) {
+                    bias[ik + kv_len * (iq + q_len * (h + q_heads * b))] = -INFINITY;
+                }
+            }
+        }
+    }
+    const std::vector<float> expected = reference_attention(
+        q_data, k_data, v_data, bias, head_dim, q_len, kv_len, q_heads, kv_heads, scale, batch);
+    std::vector<float> actual(expected.size());
     ggml_backend_tensor_get(output, actual.data(), 0, actual.size() * sizeof(float));
     float maximum_error = 0.0f;
     for (size_t i = 0; i < actual.size(); ++i) {
         maximum_error = std::max(maximum_error, std::abs(actual[i] - expected[i]));
     }
-    const float tolerance = use_bias ? 2e-4f : 1e-3f;
-    require(maximum_error < tolerance,
-            std::string(device_name ? device_name : "unknown") + " K=" + ggml_type_name(key_type) +
-            " V=" + ggml_type_name(value_type) +
-            " streaming attention error: " +
-            std::to_string(maximum_error));
+    require(maximum_error < 2e-4f,
+            std::string(device_name ? device_name : "unknown") +
+            " valid_length F32 prefill attention error: " + std::to_string(maximum_error));
 
     ggml_backend_buffer_free(buffer);
     ggml_free(context);
     ggml_backend_free(backend);
-    std::cout << (device_name ? device_name : "unknown") << " K=" << ggml_type_name(key_type)
-              << " V=" << ggml_type_name(value_type)
-              << " streaming attention passed\n";
+    std::cout << (device_name ? device_name : "unknown")
+              << " valid_length F32 prefill (q_len=12, B=2) passed\n";
 }
 
 void run_kv_cache_backend(ggml_backend_dev_t device, ggml_type key_type, ggml_type value_type) {
@@ -387,9 +493,15 @@ int main() {
             run_backend(device, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 17, 65);
             // Exercises the allocation-free strided MHA path used by DiT/ViT blocks.
             run_backend(device, GGML_TYPE_F32, GGML_TYPE_F32, 17, 65, 4, 4);
-            // Exercises the explicit ggml FlashAttention route when supported.
+            // Exercises the explicit ggml FlashAttention route when supported (unmasked & masked, F32 & F16, B=2 GQA).
             run_backend(device, GGML_TYPE_F32, GGML_TYPE_F32, 17, 65, 4, 4, 64, false);
             run_backend(device, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 17, 65, 4, 2, 64, false);
+            run_backend(device, GGML_TYPE_F32, GGML_TYPE_F32, 17, 65, 4, 2, 64, true, 2, false, GGML_TYPE_F32);
+            run_backend(device, GGML_TYPE_F16, GGML_TYPE_F16, 17, 65, 4, 2, 64, true, 2, false, GGML_TYPE_F16);
+            // Exercises CUDA/SYCL GQA B=2 strided-batched GEMM with and without attn_w.
+            run_backend(device, GGML_TYPE_F32, GGML_TYPE_F32, 17, 65, 4, 2, 32, true, 2, false, GGML_TYPE_F32);
+            run_backend(device, GGML_TYPE_F32, GGML_TYPE_F32, 17, 65, 4, 2, 32, true, 2, true, GGML_TYPE_F32);
+            run_valid_length_prefill(device);
             run_external_prefill_update(device, GGML_TYPE_F16);
             run_external_prefill_update(device, GGML_TYPE_Q8_0);
             run_external_prefill_update(device, GGML_TYPE_Q4_0);

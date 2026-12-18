@@ -1,6 +1,6 @@
 #include "providers/segmentation_provider.h"
 #include "providers/lraspp/model.h"
-#include "image/preprocess.h"
+#include "domains/vision/transforms/preprocess.h"
 
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
@@ -123,7 +123,7 @@ public:
         static constexpr float stddev[3] = {0.229f, 0.224f, 0.225f};
         uint32_t input_width = 0, input_height = 0;
         std::vector<float> pixels;
-        if (!request.image || !forge::media::resize_shortest_normalized_rgb8(
+        if (!request.image || !domains::vision::resize_shortest_normalized_rgb8(
                 request.image->data, request.image->width, request.image->height,
                 request.image->channels, config_.shortest_edge, mean, stddev,
                 input_width, input_height, pixels)) return false;

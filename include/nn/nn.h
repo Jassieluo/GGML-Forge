@@ -36,6 +36,7 @@
 #include "nn/execution/debug_dump.h"
 #include "nn/execution/kv_cache.h"
 #include "nn/execution/static_graph.h"
+#include "nn/diffusion/flow_matching.h"
 #include "nn/schema/model_schema.h"
 
 namespace nn {

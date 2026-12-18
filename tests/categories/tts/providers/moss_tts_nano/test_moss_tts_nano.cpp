@@ -3,8 +3,8 @@
 #include "providers/moss_tts_nano/models/moss_lm.h"
 #include "categories/tts/tts.h"
 #include "runtime/runtime_internal.h"
-#include "audio/audio_io.h"
-#include "audio/resample.h"
+#include "domains/audio/io/audio_io.h"
+#include "domains/audio/transforms/resample.h"
 
 #include "harness/io_utils.h"
 #include "harness/test_assert.h"
@@ -59,9 +59,9 @@ int run_parity(const std::vector<std::string>& args) {
         std::vector<float> wav;
         uint32_t sr = 0;
         std::string err;
-        if (!forge::media::load_wav_mono(std::filesystem::u8path(args[4]), wav, sr, err)) return 1;
+        if (!domains::audio::load_wav_mono(std::filesystem::u8path(args[4]), wav, sr, err)) return 1;
         if (static_cast<int>(sr) != codec.config.sample_rate) {
-            wav = forge::media::resample_mono(wav.data(), wav.size(), static_cast<int>(sr), codec.config.sample_rate);
+            wav = domains::audio::resample_mono(wav.data(), wav.size(), static_cast<int>(sr), codec.config.sample_rate);
         }
         nn::Workspace ws(b);
         int frames = 0;
@@ -85,7 +85,7 @@ int run_parity(const std::vector<std::string>& args) {
         const auto wav = codec.decode_codes(
             codes.data(), n_frames, codec.config.n_vq, codec.config.n_vq, true, b, &ws, dump_dir);
         std::string err;
-        return forge::media::save_wav_pcm16_mono(
+        return domains::audio::save_wav_pcm16_mono(
             std::filesystem::u8path(args[6]), wav.data(), wav.size(),
             static_cast<uint32_t>(codec.config.sample_rate), err) ? 0 : 1;
     }

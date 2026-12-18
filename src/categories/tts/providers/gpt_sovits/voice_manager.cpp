@@ -1,8 +1,8 @@
 #include "voice_manager.h"
 // Legacy provider compatibility service.
 #include "gpt_sovits_internal.h"
-#include "audio/audio_io.h"
-#include "audio/resample.h"
+#include "domains/audio/io/audio_io.h"
+#include "domains/audio/transforms/resample.h"
 #include <iostream>
 #include <fstream>
 #include <sstream>

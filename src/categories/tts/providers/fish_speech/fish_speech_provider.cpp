@@ -1,7 +1,7 @@
 #include "providers/fish_speech/provider.h"
 
-#include "audio/resample.h"
-#include "categories/tts/common/provider_utils.h"
+#include "domains/audio/transforms/resample.h"
+#include "categories/tts/shared/provider_utils.h"
 #include "runtime/runtime_internal.h"
 #include "providers/fish_speech/frontend/fish_tokenizer.h"
 #include "providers/fish_speech/models/dac_codec.h"
@@ -123,7 +123,7 @@ void append_vq_tokens(
 }
 
 struct FishSpeechSharedState {
-    tts::common::BackendPool backends;
+    tts::shared::BackendPool backends;
     fish_speech::FishTokenizer tokenizer;
     fish_speech::DualARModel lm;
     fish_speech::DACCodec dac;
@@ -155,7 +155,7 @@ public:
         if (reference.sample_rate == target_sr) {
             ref_audio_44k_ = reference.audio;
         } else {
-            ref_audio_44k_ = forge::media::resample_mono(
+            ref_audio_44k_ = domains::audio::resample_mono(
                 reference.audio.data(), reference.audio.size(), reference.sample_rate, target_sr);
         }
         ref_text_ = reference.text;
@@ -321,7 +321,7 @@ private:
 
         std::filesystem::path cache_file;
         if (!cache_dir.empty()) {
-            const uint64_t key = tts::common::fnv1a_hash(ref_audio_44k_.data(), ref_audio_44k_.size(), ref_text_);
+            const uint64_t key = tts::shared::fnv1a_hash(ref_audio_44k_.data(), ref_audio_44k_.size(), ref_text_);
             cache_file = std::filesystem::u8path(cache_dir) / ("fish_ref_" + std::to_string(key) + ".bin");
             if (std::filesystem::is_regular_file(cache_file)) {
                 std::ifstream in(cache_file, std::ios::binary | std::ios::ate);

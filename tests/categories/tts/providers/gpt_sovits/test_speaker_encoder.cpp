@@ -1,7 +1,7 @@
 #include "providers/gpt_sovits/dsp.h"
 #include "providers/gpt_sovits/models/speaker_encoder/eres2net_v2.h"
-#include "audio/audio_io.h"
-#include "audio/resample.h"
+#include "domains/audio/io/audio_io.h"
+#include "domains/audio/transforms/resample.h"
 
 #include "harness/backend_fixture.h"
 
@@ -22,11 +22,11 @@ int main(int argc, char** argv) {
     std::vector<float> source;
     uint32_t source_rate = 0;
     std::string error;
-    if (!forge::media::load_wav_mono(
+    if (!domains::audio::load_wav_mono(
             std::filesystem::u8path(argv[2]), source, source_rate, error)) return 1;
     std::vector<float> audio = source_rate == 16000
         ? source
-        : forge::media::resample_mono(
+        : domains::audio::resample_mono(
               source.data(), source.size(), static_cast<int32_t>(source_rate), 16000);
     int frames = 0;
     std::vector<float> fbank = gpt_sovits::dsp::compute_kaldi_fbank_80(

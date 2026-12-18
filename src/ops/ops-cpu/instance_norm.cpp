@@ -14,7 +14,8 @@ namespace ggml_ops_ext {
 namespace cpu {
 
 template <typename T>
-static void compute_instance_norm(const T* input, const float* gamma, const float* beta, T* output, int64_t length,
+static void compute_instance_norm(const T* input, const float* gamma, bool gamma_batched,
+                                  const float* beta, bool beta_batched, T* output, int64_t length,
                                   int64_t channels, int64_t groups, float eps, int threads) {
 #pragma omp parallel for num_threads(threads) schedule(static)
     for (int64_t group = 0; group < groups; ++group) {
@@ -34,8 +35,8 @@ static void compute_instance_norm(const T* input, const float* gamma, const floa
         }
         const float inverse_std = 1.0f / std::sqrt(squared_sum / static_cast<float>(length) + eps);
         const int64_t channel = group % channels;
-        const float scale = gamma ? gamma[channel] : 1.0f;
-        const float shift = beta ? beta[channel] : 0.0f;
+        const float scale = gamma ? gamma[gamma_batched ? group : channel] : 1.0f;
+        const float shift = beta ? beta[beta_batched ? group : channel] : 0.0f;
 #pragma omp simd
         for (int64_t index = 0; index < length; ++index) {
             write_val(output_group + index, (read_val(input_group + index) - mean) * inverse_std * scale + shift);
@@ -55,8 +56,9 @@ static __m256 load_f16x8(const ggml_fp16_t* source) {
     return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source)));
 }
 
-static void compute_instance_norm_f16_avx2(const ggml_fp16_t* input, const float* gamma, const float* beta,
-                                           ggml_fp16_t* output, int64_t length, int64_t channels, int64_t groups,
+static void compute_instance_norm_f16_avx2(const ggml_fp16_t* input, const float* gamma, bool gamma_batched,
+                                           const float* beta, bool beta_batched, ggml_fp16_t* output,
+                                           int64_t length, int64_t channels, int64_t groups,
                                            float eps, int threads) {
     const int64_t vector_length = length & ~int64_t(7);
 #pragma omp parallel for num_threads(threads) schedule(static)
@@ -85,8 +87,8 @@ static void compute_instance_norm_f16_avx2(const ggml_fp16_t* input, const float
         }
         const int64_t channel = group % channels;
         const __m256 inverse_std = _mm256_set1_ps(1.0f / std::sqrt(squared_sum / static_cast<float>(length) + eps));
-        const __m256 scale = _mm256_set1_ps(gamma ? gamma[channel] : 1.0f);
-        const __m256 shift = _mm256_set1_ps(beta ? beta[channel] : 0.0f);
+        const __m256 scale = _mm256_set1_ps(gamma ? gamma[gamma_batched ? group : channel] : 1.0f);
+        const __m256 shift = _mm256_set1_ps(beta ? beta[beta_batched ? group : channel] : 0.0f);
         ggml_fp16_t* output_group = output + group * length;
         index = 0;
         for (; index < vector_length; index += 8) {
@@ -125,38 +127,36 @@ bool ops_cpu_op_instance_norm(ggml_backend_t backend, struct ggml_tensor* node) 
     const int64_t length = x->ne[0];
     const int64_t channels = x->ne[1];
     const int64_t groups = ggml_nelements(x) / length;
+    const bool gamma_batched = gamma && gamma->ne[1] > 1;
+    const bool beta_batched = beta && beta->ne[1] > 1;
 
     std::vector<float> gamma_f32;
-    if (gamma) {
-        if (gamma->type == GGML_TYPE_F16) {
-            gamma_f32.resize(channels);
-            const ggml_fp16_t* p = (const ggml_fp16_t*)gamma->data;
-            ggml_fp16_to_fp32_row(p, gamma_f32.data(), channels);
-        }
+    if (gamma && gamma->type == GGML_TYPE_F16) {
+        const int64_t n = ggml_nelements(gamma);
+        gamma_f32.resize(static_cast<size_t>(n));
+        ggml_fp16_to_fp32_row(static_cast<const ggml_fp16_t*>(gamma->data), gamma_f32.data(), n);
     }
     const float* gamma_ptr =
         gamma ? (gamma->type == GGML_TYPE_F32 ? (const float*)gamma->data : gamma_f32.data()) : nullptr;
 
     std::vector<float> beta_f32;
-    if (beta) {
-        if (beta->type == GGML_TYPE_F16) {
-            beta_f32.resize(channels);
-            const ggml_fp16_t* p = (const ggml_fp16_t*)beta->data;
-            ggml_fp16_to_fp32_row(p, beta_f32.data(), channels);
-        }
+    if (beta && beta->type == GGML_TYPE_F16) {
+        const int64_t n = ggml_nelements(beta);
+        beta_f32.resize(static_cast<size_t>(n));
+        ggml_fp16_to_fp32_row(static_cast<const ggml_fp16_t*>(beta->data), beta_f32.data(), n);
     }
     const float* beta_ptr = beta ? (beta->type == GGML_TYPE_F32 ? (const float*)beta->data : beta_f32.data()) : nullptr;
 
     if (x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-        compute_instance_norm((const float*)x->data, gamma_ptr, beta_ptr, (float*)dst->data, length, channels, groups,
-                              eps, omp_threads);
+        compute_instance_norm((const float*)x->data, gamma_ptr, gamma_batched, beta_ptr, beta_batched,
+                              (float*)dst->data, length, channels, groups, eps, omp_threads);
     } else if (x->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
 #if defined(__AVX2__) || defined(_M_AVX2)
-        compute_instance_norm_f16_avx2((const ggml_fp16_t*)x->data, gamma_ptr, beta_ptr, (ggml_fp16_t*)dst->data,
-                                       length, channels, groups, eps, omp_threads);
+        compute_instance_norm_f16_avx2((const ggml_fp16_t*)x->data, gamma_ptr, gamma_batched, beta_ptr, beta_batched,
+                                       (ggml_fp16_t*)dst->data, length, channels, groups, eps, omp_threads);
 #else
-        compute_instance_norm((const ggml_fp16_t*)x->data, gamma_ptr, beta_ptr, (ggml_fp16_t*)dst->data, length,
-                              channels, groups, eps, omp_threads);
+        compute_instance_norm((const ggml_fp16_t*)x->data, gamma_ptr, gamma_batched, beta_ptr, beta_batched,
+                              (ggml_fp16_t*)dst->data, length, channels, groups, eps, omp_threads);
 #endif
     } else {
         return false;

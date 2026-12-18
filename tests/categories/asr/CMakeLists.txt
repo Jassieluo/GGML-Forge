@@ -7,6 +7,6 @@ forge_add_unit_test(
     CTEST_ARGS ${WHISPER_TEST_MODEL}
     SOURCES test_asr_api.cpp
     INCLUDES ${CMAKE_SOURCE_DIR}/include
-    LIBS asr forge_audio_io
+    LIBS asr domain_audio
     LABELS asr provider unit
 )

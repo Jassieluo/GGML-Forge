@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace tts::common {
+namespace tts::shared {
 
 inline uint64_t fnv1a_hash(const float* audio, size_t n, const std::string& extra) {
     uint64_t h = 14695981039346656037ULL;
@@ -79,4 +79,4 @@ inline std::string get_string_param(
     return it != request.string_params.end() ? it->second : std::string{};
 }
 
-} // namespace tts::common
+} // namespace tts::shared

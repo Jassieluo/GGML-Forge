@@ -6,7 +6,7 @@
 #include <random>
 #include <vector>
 
-namespace tts::common {
+namespace tts::shared {
 
 inline void apply_repetition_penalty(
     float* logits,
@@ -66,4 +66,4 @@ inline int32_t sample_categorical(
     return count - 1;
 }
 
-} // namespace tts::common
+} // namespace tts::shared

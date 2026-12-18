@@ -1,6 +1,6 @@
 #include "model_registry.h"
 #include "protocols/chat.h"
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 
 #include <algorithm>
 #include <cstring>
@@ -332,7 +332,7 @@ std::shared_ptr<tts_session> ModelRegistry::get_speech_voice_locked(
     const auto& reference = configured->second;
     std::vector<float> audio;
     uint32_t sample_rate = 0;
-    if (!forge::media::load_wav_mono(reference.audio, audio, sample_rate, error)) return {};
+    if (!domains::audio::load_wav_mono(reference.audio, audio, sample_rate, error)) return {};
     std::shared_ptr<tts_session> session(tts_create_session(tts_model_), tts_free_session);
     if (!session || !tts_session_set_reference(session.get(), audio.data(), audio.size(),
             static_cast<int32_t>(sample_rate), reference.text.c_str(), reference.language.c_str()) ||

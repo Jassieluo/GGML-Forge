@@ -17,5 +17,6 @@ target_link_libraries(moss_tts_nano_models PUBLIC
     ggml_nn_ext
     ggml_ops_ext
     ggml_runtime
-    forge_audio_dsp
+    domain_audio
+    domain_text
 )

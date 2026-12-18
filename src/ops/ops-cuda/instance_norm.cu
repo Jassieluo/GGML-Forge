@@ -20,8 +20,8 @@ __device__ float load_parameter(const void* data, int type, int64_t channel, flo
 
 template <typename T>
 __global__ void instance_norm_warp_kernel(const T* input, const void* gamma, const void* beta, T* output,
-                                          int gamma_type, int beta_type, int64_t length, int64_t channels,
-                                          int64_t groups, float eps) {
+                                          int gamma_type, int beta_type, bool gamma_batched, bool beta_batched,
+                                          int64_t length, int64_t channels, int64_t groups, float eps) {
     constexpr int warps_per_block = 8;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -44,8 +44,8 @@ __global__ void instance_norm_warp_kernel(const T* input, const void* gamma, con
         fmaxf(__shfl_sync(0xffffffff, squared_sum, 0) / static_cast<float>(length) - mean * mean, 0.0f);
     const float inverse_std = rsqrtf(variance + eps);
     const int64_t channel = group % channels;
-    const float scale = load_parameter(gamma, gamma_type, channel, 1.0f);
-    const float shift = load_parameter(beta, beta_type, channel, 0.0f);
+    const float scale = load_parameter(gamma, gamma_type, gamma_batched ? group : channel, 1.0f);
+    const float shift = load_parameter(beta, beta_type, beta_batched ? group : channel, 0.0f);
     T* output_group = output + group * length;
     for (int64_t index = lane; index < length; index += warpSize) {
         output_group[index] =
@@ -55,8 +55,8 @@ __global__ void instance_norm_warp_kernel(const T* input, const void* gamma, con
 
 template <typename T>
 __global__ void instance_norm_block_kernel(const T* input, const void* gamma, const void* beta, T* output,
-                                           int gamma_type, int beta_type, int64_t length, int64_t channels,
-                                           int64_t groups, float eps) {
+                                           int gamma_type, int beta_type, bool gamma_batched, bool beta_batched,
+                                           int64_t length, int64_t channels, int64_t groups, float eps) {
     constexpr int block_size = 256;
     const int64_t group = blockIdx.x;
     if (group >= groups) {
@@ -75,8 +75,8 @@ __global__ void instance_norm_block_kernel(const T* input, const void* gamma, co
     const float variance = fmaxf(moments.y / static_cast<float>(length) - mean * mean, 0.0f);
     const float inverse_std = rsqrtf(variance + eps);
     const int64_t channel = group % channels;
-    const float scale = load_parameter(gamma, gamma_type, channel, 1.0f);
-    const float shift = load_parameter(beta, beta_type, channel, 0.0f);
+    const float scale = load_parameter(gamma, gamma_type, gamma_batched ? group : channel, 1.0f);
+    const float shift = load_parameter(beta, beta_type, beta_batched ? group : channel, 0.0f);
     T* output_group = output + group * length;
     for (int64_t index = threadIdx.x; index < length; index += block_size) {
         output_group[index] =
@@ -86,17 +86,20 @@ __global__ void instance_norm_block_kernel(const T* input, const void* gamma, co
 
 template <typename T>
 bool launch(cudaStream_t stream, const T* input, const void* gamma, const void* beta, T* output, int gamma_type,
-            int beta_type, int64_t length, int64_t channels, int64_t groups, float eps) {
+            int beta_type, bool gamma_batched, bool beta_batched, int64_t length, int64_t channels,
+            int64_t groups, float eps) {
     constexpr int threads = 256;
     constexpr int warps_per_block = threads / 32;
     if (length > 2048) {
         instance_norm_block_kernel<<<static_cast<unsigned>(groups), threads, 32 * sizeof(float2), stream>>>(
-            input, gamma, beta, output, gamma_type, beta_type, length, channels, groups, eps);
+            input, gamma, beta, output, gamma_type, beta_type, gamma_batched, beta_batched,
+            length, channels, groups, eps);
         return cudaGetLastError() == cudaSuccess;
     }
     const unsigned blocks = static_cast<unsigned>((groups + warps_per_block - 1) / warps_per_block);
-    instance_norm_warp_kernel<<<blocks, threads, 0, stream>>>(input, gamma, beta, output, gamma_type, beta_type, length,
-                                                              channels, groups, eps);
+    instance_norm_warp_kernel<<<blocks, threads, 0, stream>>>(
+        input, gamma, beta, output, gamma_type, beta_type, gamma_batched, beta_batched,
+        length, channels, groups, eps);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -116,15 +119,17 @@ bool ggml_cuda_op_instance_norm(ggml_backend_t backend, ggml_tensor* node) {
     const int64_t groups = ggml_nelements(params.x) / length;
     const int gamma_type = params.gamma && params.gamma->type == GGML_TYPE_F16 ? 1 : 0;
     const int beta_type = params.beta && params.beta->type == GGML_TYPE_F16 ? 1 : 0;
+    const bool gamma_batched = params.gamma && params.gamma->ne[1] > 1;
+    const bool beta_batched = params.beta && params.beta->ne[1] > 1;
     if (params.x->type == GGML_TYPE_F32) {
         return launch(stream, static_cast<const float*>(params.x->data), params.gamma ? params.gamma->data : nullptr,
-                      params.beta ? params.beta->data : nullptr, static_cast<float*>(node->data), gamma_type, beta_type,
-                      length, channels, groups, params.eps);
+                      params.beta ? params.beta->data : nullptr, static_cast<float*>(node->data),
+                      gamma_type, beta_type, gamma_batched, beta_batched, length, channels, groups, params.eps);
     }
     if (params.x->type == GGML_TYPE_F16) {
         return launch(stream, static_cast<const half*>(params.x->data), params.gamma ? params.gamma->data : nullptr,
-                      params.beta ? params.beta->data : nullptr, static_cast<half*>(node->data), gamma_type, beta_type,
-                      length, channels, groups, params.eps);
+                      params.beta ? params.beta->data : nullptr, static_cast<half*>(node->data),
+                      gamma_type, beta_type, gamma_batched, beta_batched, length, channels, groups, params.eps);
     }
     return false;
 }

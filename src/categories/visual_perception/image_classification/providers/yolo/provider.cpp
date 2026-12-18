@@ -1,6 +1,6 @@
 #include "providers/classification_provider.h"
 #include "providers/yolo/v8/classification_model.h"
-#include "image/preprocess.h"
+#include "domains/vision/transforms/preprocess.h"
 
 #include "runtime/runtime_internal.h"
 #include "ggml-backend.h"
@@ -123,7 +123,7 @@ public:
 
     bool run(const Request& request, Result& result) {
         std::vector<float> pixels;
-        if (!request.image || !forge::media::resize_shortest_center_crop_rgb8(
+        if (!request.image || !domains::vision::resize_shortest_center_crop_rgb8(
                 request.image->data, request.image->width, request.image->height,
                 request.image->channels, config_.input_width, pixels)) return false;
         try {

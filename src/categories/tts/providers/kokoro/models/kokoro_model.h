@@ -40,21 +40,6 @@ struct KokoroConfig {
     int resblock_dilations[3][3] = {{1, 3, 5}, {1, 3, 5}, {1, 3, 5}};
 };
 
-struct KokoroBiLSTM : public nn::Module<KokoroBiLSTM> {
-    nn::Parameter& w_ih_f = parameter("w_ih_f", nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic));
-    nn::Parameter& w_hh_f = parameter("w_hh_f", nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic));
-    nn::Parameter& b_ih_f = parameter("b_ih_f", nn::Parameter::required(std::nullopt, nn::Parameter::Usage::bias));
-    nn::Parameter& b_hh_f = parameter("b_hh_f", nn::Parameter::required(std::nullopt, nn::Parameter::Usage::bias));
-
-    nn::Parameter& w_ih_r = parameter("w_ih_r", nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic));
-    nn::Parameter& w_hh_r = parameter("w_hh_r", nn::Parameter::required(std::nullopt, nn::Parameter::Usage::generic));
-    nn::Parameter& b_ih_r = parameter("b_ih_r", nn::Parameter::required(std::nullopt, nn::Parameter::Usage::bias));
-    nn::Parameter& b_hh_r = parameter("b_hh_r", nn::Parameter::required(std::nullopt, nn::Parameter::Usage::bias));
-
-    KokoroBiLSTM();
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_backend_t backend);
-};
-
 struct KokoroAlbert : public nn::Module<KokoroAlbert> {
     nn::Embedding& we = submodule<nn::Embedding>("we");
     nn::Embedding& pe = submodule<nn::Embedding>("pe");
@@ -87,7 +72,7 @@ struct KokoroTextEncoder : public nn::Module<KokoroTextEncoder> {
     nn::LayerNorm& n1 = submodule<nn::LayerNorm>("n1", 1e-5f);
     nn::Conv1d& c2 = submodule<nn::Conv1d>("c2");
     nn::LayerNorm& n2 = submodule<nn::LayerNorm>("n2", 1e-5f);
-    KokoroBiLSTM& lstm = submodule<KokoroBiLSTM>("lstm");
+    nn::BiLSTM& lstm = submodule<nn::BiLSTM>("lstm");
 
     void configure(int kernel_size);
     // Returns [hidden_dim, T] (features in ne[0], time in ne[1])
@@ -105,23 +90,12 @@ struct KokoroAdaLayerNorm : public nn::Module<KokoroAdaLayerNorm> {
     ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* style);
 };
 
-struct KokoroAdaIN1d : public nn::Module<KokoroAdaIN1d> {
-    nn::Linear& fc = submodule<nn::Linear>("fc");
-    float eps = 1e-5f;
-
-    KokoroAdaIN1d() {
-        fc.weight.set_sensitivity(nn::Parameter::Sensitivity::high);
-    }
-    // x: LCN [L, C], style: [style_dim] -> LCN [L, C]
-    ggml_tensor* forward(nn::Context& context, ggml_tensor* x, ggml_tensor* style, ggml_backend_t backend);
-};
-
 struct KokoroDurationEncoder : public nn::Module<KokoroDurationEncoder> {
-    KokoroBiLSTM& l0 = submodule<KokoroBiLSTM>("l0");
+    nn::BiLSTM& l0 = submodule<nn::BiLSTM>("l0");
     KokoroAdaLayerNorm& n0 = submodule<KokoroAdaLayerNorm>("n0");
-    KokoroBiLSTM& l1 = submodule<KokoroBiLSTM>("l1");
+    nn::BiLSTM& l1 = submodule<nn::BiLSTM>("l1");
     KokoroAdaLayerNorm& n1 = submodule<KokoroAdaLayerNorm>("n1");
-    KokoroBiLSTM& l2 = submodule<KokoroBiLSTM>("l2");
+    nn::BiLSTM& l2 = submodule<nn::BiLSTM>("l2");
     KokoroAdaLayerNorm& n2 = submodule<KokoroAdaLayerNorm>("n2");
 
     // d_en: [512, T], style: [128] -> [640, T]
@@ -131,8 +105,8 @@ struct KokoroDurationEncoder : public nn::Module<KokoroDurationEncoder> {
 struct KokoroAdainResBlk1d : public nn::Module<KokoroAdainResBlk1d> {
     nn::Conv1d& conv1 = submodule<nn::Conv1d>("conv1");
     nn::Conv1d& conv2 = submodule<nn::Conv1d>("conv2");
-    KokoroAdaIN1d& norm1 = submodule<KokoroAdaIN1d>("norm1");
-    KokoroAdaIN1d& norm2 = submodule<KokoroAdaIN1d>("norm2");
+    nn::AdaIN1d& norm1 = submodule<nn::AdaIN1d>("norm1");
+    nn::AdaIN1d& norm2 = submodule<nn::AdaIN1d>("norm2");
     nn::Conv1d* conv1x1 = nullptr;
     nn::ConvTranspose1d* pool = nullptr;
 
@@ -147,9 +121,9 @@ struct KokoroAdainResBlk1d : public nn::Module<KokoroAdainResBlk1d> {
 
 struct KokoroProsodyPredictor : public nn::Module<KokoroProsodyPredictor> {
     KokoroDurationEncoder& de = submodule<KokoroDurationEncoder>("de");
-    KokoroBiLSTM& lstm = submodule<KokoroBiLSTM>("lstm");
+    nn::BiLSTM& lstm = submodule<nn::BiLSTM>("lstm");
     nn::Linear& dproj = submodule<nn::Linear>("dproj");
-    KokoroBiLSTM& shared = submodule<KokoroBiLSTM>("shared");
+    nn::BiLSTM& shared = submodule<nn::BiLSTM>("shared");
 
     KokoroAdainResBlk1d& f0_0 = submodule<KokoroAdainResBlk1d>("f0_0");
     KokoroAdainResBlk1d& f0_1 = submodule<KokoroAdainResBlk1d>("f0_1");
@@ -176,8 +150,8 @@ struct KokoroProsodyPredictor : public nn::Module<KokoroProsodyPredictor> {
 struct KokoroAdaINResBlock1 : public nn::Module<KokoroAdaINResBlock1> {
     nn::ModuleList<nn::Conv1d>& c1 = submodule<nn::ModuleList<nn::Conv1d>>("c1");
     nn::ModuleList<nn::Conv1d>& c2 = submodule<nn::ModuleList<nn::Conv1d>>("c2");
-    nn::ModuleList<KokoroAdaIN1d>& n1 = submodule<nn::ModuleList<KokoroAdaIN1d>>("n1");
-    nn::ModuleList<KokoroAdaIN1d>& n2 = submodule<nn::ModuleList<KokoroAdaIN1d>>("n2");
+    nn::ModuleList<nn::AdaIN1d>& n1 = submodule<nn::ModuleList<nn::AdaIN1d>>("n1");
+    nn::ModuleList<nn::AdaIN1d>& n2 = submodule<nn::ModuleList<nn::AdaIN1d>>("n2");
     nn::ParameterList& a1 = submodule<nn::ParameterList>("a1");
     nn::ParameterList& a2 = submodule<nn::ParameterList>("a2");
 

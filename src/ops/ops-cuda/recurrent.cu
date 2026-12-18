@@ -7,11 +7,10 @@ namespace ggml_ops_ext {
 namespace cuda {
 
 // Sequence-level fused GRU / LSTM (torch.nn gate order; see
-// contracts/recurrent.h). Two phases, matching the CPU kernel:
-//   1. recurrent_project_inputs_kernel — whole-sequence input projection
-//      gates_x[t, row] = b_ih[row] + w_ih[row, :] . x[t, :], embarrassingly
-//      parallel grid-stride over steps * gate_rows into a scratch buffer.
-//   2. a single resident block runs the sequential recurrence with h (and c
+// contracts/recurrent.h). Two phases:
+//   1. GEMM (cuBLAS) or fallback grid-stride kernel projects x[t, b] * W_ih^T + b_ih
+//      across all batch * steps frames in one shot.
+//   2. One block per batch sequence runs the sequential recurrence with h (and c
 //      for LSTM) plus the per-step gate scratch in shared memory; threads
 //      parallelize over gate rows / hidden units, barrier between steps.
 // Probe caps hidden at 1024 so the shared arrays fit (LSTM worst case
@@ -24,9 +23,9 @@ __device__ inline float recurrent_sigmoidf(float value) {
 // gates_x[t * gate_rows + row] = b_ih[row] + sum_i w_ih[row * in + i] * x[t * in + i]
 __global__ void recurrent_project_inputs_kernel(const float* x, const float* w_ih,
                                                 const float* b_ih, float* gates_x,
-                                                int64_t input_dim, int64_t steps,
+                                                int64_t input_dim, int64_t total_steps,
                                                 int64_t gate_rows) {
-    const int64_t count = steps * gate_rows;
+    const int64_t count = total_steps * gate_rows;
     for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < count;
          idx += (int64_t)gridDim.x * blockDim.x) {
         const int64_t t = idx / gate_rows;
@@ -39,16 +38,29 @@ __global__ void recurrent_project_inputs_kernel(const float* x, const float* w_i
     }
 }
 
-// Single resident block; shared = h[hidden] + rh[3 * hidden].
+__global__ void recurrent_add_bias_kernel(float* gates_x, const float* b_ih,
+                                          int64_t total_steps, int64_t gate_rows) {
+    const int64_t count = total_steps * gate_rows;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < count;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        gates_x[idx] += b_ih[idx % gate_rows];
+    }
+}
+
+// One block per sequence; shared = h[hidden] + rh[3 * hidden].
 __global__ void gru_recurrence_kernel(const float* gates_x, const float* w_hh, const float* b_hh,
-                                      const float* h0, float* out, int64_t hidden, int64_t steps,
-                                      int32_t reverse) {
+                                      const float* h0, bool h0_batched, float* out,
+                                      int64_t hidden, int64_t steps, int32_t reverse) {
     extern __shared__ float shared[];
     float* h = shared;           // hidden
     float* rh = shared + hidden; // 3 * hidden
+    const int64_t b = blockIdx.x;
     const int64_t gate_rows = 3 * hidden;
+    const float* gx_seq = gates_x + b * steps * gate_rows;
+    float* out_seq = out + b * steps * hidden;
+    const float* h0_seq = h0 ? (h0 + (h0_batched ? b * hidden : 0)) : nullptr;
     for (int64_t j = threadIdx.x; j < hidden; j += blockDim.x) {
-        h[j] = h0 ? h0[j] : 0.0f;
+        h[j] = h0_seq ? h0_seq[j] : 0.0f;
     }
     __syncthreads();
     for (int64_t step = 0; step < steps; ++step) {
@@ -61,8 +73,8 @@ __global__ void gru_recurrence_kernel(const float* gates_x, const float* w_hh, c
             rh[row] = sum;
         }
         __syncthreads(); // all reads of h done before it is overwritten
-        const float* gx = gates_x + t * gate_rows;
-        float* out_t = out + t * hidden;
+        const float* gx = gx_seq + t * gate_rows;
+        float* out_t = out_seq + t * hidden;
         for (int64_t j = threadIdx.x; j < hidden; j += blockDim.x) {
             const float r = recurrent_sigmoidf(gx[j] + rh[j]);
             const float z = recurrent_sigmoidf(gx[hidden + j] + rh[hidden + j]);
@@ -74,18 +86,24 @@ __global__ void gru_recurrence_kernel(const float* gates_x, const float* w_hh, c
     }
 }
 
-// Single resident block; shared = h[hidden] + c[hidden] + rh[4 * hidden].
+// One block per sequence; shared = h[hidden] + c[hidden] + rh[4 * hidden].
 __global__ void lstm_recurrence_kernel(const float* gates_x, const float* w_hh, const float* b_hh,
-                                       const float* h0, const float* c0, float* out,
-                                       int64_t hidden, int64_t steps, int32_t reverse) {
+                                       const float* h0, bool h0_batched,
+                                       const float* c0, bool c0_batched,
+                                       float* out, int64_t hidden, int64_t steps, int32_t reverse) {
     extern __shared__ float shared[];
     float* h = shared;                // hidden
     float* c = shared + hidden;       // hidden
     float* rh = shared + 2 * hidden;  // 4 * hidden
+    const int64_t b = blockIdx.x;
     const int64_t gate_rows = 4 * hidden;
+    const float* gx_seq = gates_x + b * steps * gate_rows;
+    float* out_seq = out + b * steps * hidden;
+    const float* h0_seq = h0 ? (h0 + (h0_batched ? b * hidden : 0)) : nullptr;
+    const float* c0_seq = c0 ? (c0 + (c0_batched ? b * hidden : 0)) : nullptr;
     for (int64_t j = threadIdx.x; j < hidden; j += blockDim.x) {
-        h[j] = h0 ? h0[j] : 0.0f;
-        c[j] = c0 ? c0[j] : 0.0f;
+        h[j] = h0_seq ? h0_seq[j] : 0.0f;
+        c[j] = c0_seq ? c0_seq[j] : 0.0f;
     }
     __syncthreads();
     for (int64_t step = 0; step < steps; ++step) {
@@ -97,8 +115,8 @@ __global__ void lstm_recurrence_kernel(const float* gates_x, const float* w_hh, 
             rh[row] = sum;
         }
         __syncthreads();
-        const float* gx = gates_x + t * gate_rows;
-        float* out_t = out + t * hidden;
+        const float* gx = gx_seq + t * gate_rows;
+        float* out_t = out_seq + t * hidden;
         for (int64_t j = threadIdx.x; j < hidden; j += blockDim.x) {
             const float i = recurrent_sigmoidf(gx[j] + rh[j]);
             const float f = recurrent_sigmoidf(gx[hidden + j] + rh[hidden + j]);
@@ -125,24 +143,48 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
 
     const int64_t input_dim = x->ne[0];
     const int64_t steps = x->ne[1];
+    const int64_t batch = x->ne[2];
+    const int64_t total_steps = steps * batch;
     const int64_t hidden = w_hh->ne[0];
     const int64_t gate_rows = (lstm ? 4 : 3) * hidden;
+    const bool h0_batched = h0 && h0->ne[1] > 1;
+    const bool c0_batched = c0 && c0->ne[1] > 1;
 
     int device = ggml_ops_ext_bridge_cuda_get_device(backend);
     cudaStream_t stream = ggml_ops_ext_bridge_cuda_get_stream(backend);
     CUDA_CHECK(cudaSetDevice(device));
 
     ops_cuda_alloc<float> gates_x(stream);
-    if (!gates_x.alloc((size_t)(steps * gate_rows))) {
+    if (!gates_x.alloc((size_t)(total_steps * gate_rows))) {
         return false;
     }
 
     constexpr int threads = 256;
-    const int64_t count = steps * gate_rows;
+    const int64_t count = total_steps * gate_rows;
     const int blocks = (int)std::min<int64_t>((count + threads - 1) / threads, 4096);
-    recurrent_project_inputs_kernel<<<blocks, threads, 0, stream>>>(
-        (const float*)x->data, (const float*)w_ih->data,
-        b_ih ? (const float*)b_ih->data : nullptr, gates_x.get(), input_dim, steps, gate_rows);
+    cublasHandle_t cublas = ggml_ops_ext_bridge_cuda_get_cublas(backend);
+    if (cublas) {
+        CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        CUBLAS_CHECK(cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            (int)gate_rows, (int)total_steps, (int)input_dim,
+            &alpha,
+            w_ih->data, CUDA_R_32F, (int)input_dim,
+            x->data, CUDA_R_32F, (int)input_dim,
+            &beta,
+            gates_x.get(), CUDA_R_32F, (int)gate_rows,
+            CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+        if (b_ih) {
+            recurrent_add_bias_kernel<<<blocks, threads, 0, stream>>>(
+                gates_x.get(), (const float*)b_ih->data, total_steps, gate_rows);
+        }
+    } else {
+        recurrent_project_inputs_kernel<<<blocks, threads, 0, stream>>>(
+            (const float*)x->data, (const float*)w_ih->data,
+            b_ih ? (const float*)b_ih->data : nullptr, gates_x.get(), input_dim, total_steps, gate_rows);
+    }
     if (cudaGetLastError() != cudaSuccess) {
         return false;
     }
@@ -150,17 +192,18 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
     const size_t shared_bytes =
         (size_t)((lstm ? 2 : 1) * hidden + gate_rows) * sizeof(float);
     if (lstm) {
-        lstm_recurrence_kernel<<<1, threads, shared_bytes, stream>>>(
+        lstm_recurrence_kernel<<<(unsigned)batch, threads, shared_bytes, stream>>>(
             gates_x.get(), (const float*)w_hh->data,
             b_hh ? (const float*)b_hh->data : nullptr,
-            h0 ? (const float*)h0->data : nullptr, c0 ? (const float*)c0->data : nullptr,
+            h0 ? (const float*)h0->data : nullptr, h0_batched,
+            c0 ? (const float*)c0->data : nullptr, c0_batched,
             (float*)node->data, hidden, steps, params.reverse);
     } else {
-        gru_recurrence_kernel<<<1, threads, shared_bytes, stream>>>(
+        gru_recurrence_kernel<<<(unsigned)batch, threads, shared_bytes, stream>>>(
             gates_x.get(), (const float*)w_hh->data,
             b_hh ? (const float*)b_hh->data : nullptr,
-            h0 ? (const float*)h0->data : nullptr, (float*)node->data, hidden, steps,
-            params.reverse);
+            h0 ? (const float*)h0->data : nullptr, h0_batched,
+            (float*)node->data, hidden, steps, params.reverse);
     }
     return cudaGetLastError() == cudaSuccess;
 }

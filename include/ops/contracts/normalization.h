@@ -22,6 +22,16 @@ inline bool ops_validate_affine_norm(const ops_request& request) {
            (!request.output || request.output->type == x->type);
 }
 
+inline bool ops_validate_instance_norm_affine(const ggml_tensor* param, const ggml_tensor* x) {
+    if (!param) return true;
+    if (!ops_is_float_activation_type(param->type) || !ggml_is_contiguous(param)) return false;
+    if (param->ne[2] != 1 || param->ne[3] != 1) return false;
+    if (param->ne[1] == 1) {
+        return param->ne[0] >= x->ne[1];
+    }
+    return param->ne[0] == x->ne[1] && param->ne[1] == x->ne[2];
+}
+
 inline bool ops_validate_instance_norm(const ops_request& request) {
     if (!request.srcs || request.n_srcs < 3 || !request.srcs[0] ||
         !request.params || request.params_size < sizeof(float)) return false;
@@ -31,9 +41,9 @@ inline bool ops_validate_instance_norm(const ops_request& request) {
     float eps;
     std::memcpy(&eps, request.params, sizeof(eps));
     if (!std::isfinite(eps) || eps <= 0.0f) return false;
-    for (int i = 1; i <= 2; ++i) {
-        if (request.srcs[i] && (!ops_is_float_activation_type(request.srcs[i]->type) ||
-                                ggml_nelements(request.srcs[i]) < x->ne[1])) return false;
+    if (!ops_validate_instance_norm_affine(request.srcs[1], x) ||
+        !ops_validate_instance_norm_affine(request.srcs[2], x)) {
+        return false;
     }
     return !request.output || request.output->type == x->type;
 }

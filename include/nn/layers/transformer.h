@@ -37,11 +37,18 @@ public:
     AdaLayerNormZero& attn_norm = submodule<AdaLayerNormZero>("attn_norm");
     MultiHeadAttention& attn = submodule<MultiHeadAttention>("attn");
     FeedForward& ff = submodule<FeedForward>("ff");
+    LayerNorm* cross_norm = nullptr;
+    MultiHeadAttention* cross_attn = nullptr;
+    SwiGLU* ff_swiglu = nullptr;
     float ff_norm_eps = 1e-5f;
+
+    void enable_cross_attn(int heads, int dim, int kv_heads = 0, float norm_eps = 1e-5f);
+    void enable_swiglu();
 
     ggml_tensor* forward(
         Context& context, ggml_tensor* input, ggml_tensor* timestep,
-        ggml_tensor* mask = nullptr, ggml_tensor* position = nullptr);
+        ggml_tensor* mask = nullptr, ggml_tensor* position = nullptr,
+        ggml_tensor* kv_context = nullptr, ggml_tensor* cross_mask = nullptr);
 };
 
 class TransformerDecoderLayer : public Module<TransformerDecoderLayer> {

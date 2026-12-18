@@ -58,6 +58,12 @@ public:
         Workspace* shared_workspace = nullptr,
         bool enable_pinned_staging = true);
 
+    bool compile(
+        const std::vector<ggml_tensor*>& outputs,
+        size_t max_nodes = 8192,
+        Workspace* shared_workspace = nullptr,
+        bool enable_pinned_staging = true);
+
     void set_input(ggml_tensor* input, const void* data, size_t nbytes);
 
     template <typename T>
@@ -68,10 +74,22 @@ public:
     void compute();
     void synchronize();
     void read_output(void* dst, size_t nbytes);
+    void read_output_at(size_t index, void* dst, size_t nbytes);
+    void read_output(ggml_tensor* target, void* dst, size_t nbytes);
 
     template <typename T>
     void read_output(T* dst, size_t count) {
         read_output(static_cast<void*>(dst), count * sizeof(T));
+    }
+
+    template <typename T>
+    void read_output_at(size_t index, T* dst, size_t count) {
+        read_output_at(index, static_cast<void*>(dst), count * sizeof(T));
+    }
+
+    template <typename T>
+    void read_output(ggml_tensor* target, T* dst, size_t count) {
+        read_output(target, static_cast<void*>(dst), count * sizeof(T));
     }
 
     void compute_and_read(void* dst, size_t nbytes);
@@ -83,7 +101,8 @@ public:
 
     bool is_compiled() const noexcept { return executor_ != nullptr && graph_ != nullptr; }
     ggml_backend_t backend() const noexcept { return backend_; }
-    ggml_tensor* output() const noexcept { return output_; }
+    ggml_tensor* output() const noexcept { return outputs_.empty() ? nullptr : outputs_.front(); }
+    const std::vector<ggml_tensor*>& outputs() const noexcept { return outputs_; }
     ggml_cgraph* graph() const noexcept { return graph_; }
     uint64_t graph_uid() const noexcept { return graph_uid_; }
     void reset() noexcept;
@@ -109,12 +128,12 @@ private:
     ggml_context* host_ctx_ = nullptr;
     ggml_backend_buffer_t host_buf_ = nullptr;
     std::unordered_map<ggml_tensor*, void*> host_ptrs_;
-    void* host_out_ = nullptr;
+    std::unordered_map<ggml_tensor*, void*> host_out_ptrs_;
 
     std::unique_ptr<Context> graph_ctx_;
     ggml_cgraph* graph_ = nullptr;
     uint64_t graph_uid_ = 0;
-    ggml_tensor* output_ = nullptr;
+    std::vector<ggml_tensor*> outputs_;
     std::unique_ptr<Executor> executor_;
 };
 

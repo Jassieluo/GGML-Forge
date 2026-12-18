@@ -1,5 +1,5 @@
 #define _USE_MATH_DEFINES
-#include "audio/resample.h"
+#include "domains/audio/transforms/resample.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,7 +10,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-namespace forge::media {
+namespace domains::audio {
 
 bool valid_mono_audio(const float* samples, size_t sample_count, int32_t sample_rate) {
     if (!samples || sample_count == 0 || sample_rate <= 0) return false;
@@ -70,4 +70,4 @@ std::vector<float> resample_mono(const float* samples, size_t sample_count,
     return output;
 }
 
-} // namespace forge::media
+} // namespace domains::audio

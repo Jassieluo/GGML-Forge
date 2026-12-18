@@ -15,5 +15,5 @@ target_include_directories(fish_speech_models PUBLIC
 target_link_libraries(fish_speech_models PUBLIC
     ggml
     ggml_nn_ext
-    forge_audio_dsp
+    domain_audio
 )

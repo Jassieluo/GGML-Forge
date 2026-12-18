@@ -1,5 +1,5 @@
 #include "codecs.h"
-#include "audio/audio_io.h"
+#include "domains/audio/io/audio_io.h"
 #include "protocols/chat.h"
 #include "server_config.h"
 #include "speech_voices.h"
@@ -38,11 +38,11 @@ int main() {
     const std::vector<float> samples = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
     std::vector<uint8_t> wav;
     std::string media_error;
-    require(forge::media::encode_wav_pcm16_mono(
+    require(domains::audio::encode_wav_pcm16_mono(
         samples.data(), samples.size(), 16000, wav, media_error), "WAV encode failed");
     std::vector<float> wav_samples;
     uint32_t sample_rate = 0;
-    require(forge::media::decode_wav_mono(
+    require(domains::audio::decode_wav_mono(
         wav.data(), wav.size(), wav_samples, sample_rate, media_error) && sample_rate == 16000 &&
         wav_samples.size() == samples.size(), "WAV round trip failed");
     require(std::abs(wav_samples[3] - samples[3]) < 0.001f, "WAV sample mismatch");

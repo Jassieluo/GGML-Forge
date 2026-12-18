@@ -1,6 +1,6 @@
 #include "providers/kokoro/provider.h"
 
-#include "categories/tts/common/provider_utils.h"
+#include "categories/tts/shared/provider_utils.h"
 #include "providers/kokoro/frontend/kokoro_g2p.h"
 #include "providers/kokoro/models/kokoro_model.h"
 #include "runtime/runtime_internal.h"
@@ -20,7 +20,7 @@ namespace tts::kokoro_provider {
 namespace {
 
 struct KokoroSharedState {
-    tts::common::BackendPool backends;
+    tts::shared::BackendPool backends;
     kokoro::KokoroModel model;
     kokoro::KokoroVoiceBank voices;
     kokoro::KokoroG2P g2p;

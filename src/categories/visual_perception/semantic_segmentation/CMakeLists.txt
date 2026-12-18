@@ -19,7 +19,7 @@ target_include_directories(semantic_segmentation PRIVATE
 )
 target_link_libraries(semantic_segmentation
     PUBLIC ggml_runtime
-    PRIVATE ggml ggml_nn_ext lraspp_models ggml_ops_ext forge_image_io
+    PRIVATE ggml ggml_nn_ext lraspp_models ggml_ops_ext domain_vision
 )
 
 if (MSVC)
