@@ -342,11 +342,15 @@ bool ops_cpu_op_attention(ggml_backend_t backend, struct ggml_tensor* node) {
 
     const int64_t group_size = n_heads_q / n_heads_kv;
 
-    const bool compressed_cache = k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32;
+    bool compressed_cache = k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32;
+    std::vector<float> dequantized_k;
+    std::vector<float> dequantized_v;
+    ggml_tensor dequantized_k_view;
+    ggml_tensor dequantized_v_view;
     if (!attn_w && compressed_cache && seq_len_q > 8) {
         const int64_t cache_rows = batch * n_heads_kv * seq_len_kv;
-        std::vector<float> k_f32(static_cast<size_t>(cache_rows * head_dim));
-        std::vector<float> v_f32(static_cast<size_t>(cache_rows * head_dim));
+        dequantized_k.resize(static_cast<size_t>(cache_rows * head_dim));
+        dequantized_v.resize(static_cast<size_t>(cache_rows * head_dim));
         const ggml_type_traits* k_traits = ggml_get_type_traits(k->type);
         const ggml_type_traits* v_traits = ggml_get_type_traits(v->type);
         #pragma omp parallel for collapse(3) num_threads(omp_threads)
@@ -356,25 +360,28 @@ bool ops_cpu_op_attention(ggml_backend_t backend, struct ggml_tensor* node) {
                     const int64_t row = (b * n_heads_kv + h) * seq_len_kv + ik;
                     const char* k_row = static_cast<const char*>(k->data) + b * k->nb[3] + h * k->nb[2] + ik * k->nb[1];
                     const char* v_row = static_cast<const char*>(v->data) + b * v->nb[3] + h * v->nb[2] + ik * v->nb[1];
-                    if (k->type == GGML_TYPE_F32) std::memcpy(k_f32.data() + row * head_dim, k_row, head_dim * sizeof(float));
-                    else k_traits->to_float(k_row, k_f32.data() + row * head_dim, head_dim);
-                    if (v->type == GGML_TYPE_F32) std::memcpy(v_f32.data() + row * head_dim, v_row, head_dim * sizeof(float));
-                    else v_traits->to_float(v_row, v_f32.data() + row * head_dim, head_dim);
+                    if (k->type == GGML_TYPE_F32) std::memcpy(dequantized_k.data() + row * head_dim, k_row, head_dim * sizeof(float));
+                    else k_traits->to_float(k_row, dequantized_k.data() + row * head_dim, head_dim);
+                    if (v->type == GGML_TYPE_F32) std::memcpy(dequantized_v.data() + row * head_dim, v_row, head_dim * sizeof(float));
+                    else v_traits->to_float(v_row, dequantized_v.data() + row * head_dim, head_dim);
                 }
             }
         }
-        ggml_tensor k_view = *k;
-        ggml_tensor v_view = *v;
-        k_view.type = GGML_TYPE_F32;
-        v_view.type = GGML_TYPE_F32;
-        k_view.data = k_f32.data();
-        v_view.data = v_f32.data();
-        k_view.nb[0] = v_view.nb[0] = sizeof(float);
-        k_view.nb[1] = v_view.nb[1] = head_dim * sizeof(float);
-        k_view.nb[2] = v_view.nb[2] = seq_len_kv * k_view.nb[1];
-        k_view.nb[3] = v_view.nb[3] = n_heads_kv * k_view.nb[2];
-        compute_attention_streaming(q, &k_view, &v_view, bias, dst, scale, omp_threads);
-        return true;
+        dequantized_k_view = *k;
+        dequantized_v_view = *v;
+        dequantized_k_view.type = GGML_TYPE_F32;
+        dequantized_v_view.type = GGML_TYPE_F32;
+        dequantized_k_view.data = dequantized_k.data();
+        dequantized_v_view.data = dequantized_v.data();
+        dequantized_k_view.nb[0] = dequantized_v_view.nb[0] = sizeof(float);
+        dequantized_k_view.nb[1] = dequantized_v_view.nb[1] = head_dim * sizeof(float);
+        dequantized_k_view.nb[2] = dequantized_v_view.nb[2] = seq_len_kv * dequantized_k_view.nb[1];
+        dequantized_k_view.nb[3] = dequantized_v_view.nb[3] = n_heads_kv * dequantized_k_view.nb[2];
+        k = &dequantized_k_view;
+        v = &dequantized_v_view;
+        compressed_cache = false;
+        // Fall through: the cache is now F32 and the materialized F32 kernel
+        // is much faster for prefill than the streaming kernel.
     }
     // The materialized path below only has uniform-type instantiations; mixed
     // float widths (e.g. F16 q over an F32 cache) must take the streaming path,

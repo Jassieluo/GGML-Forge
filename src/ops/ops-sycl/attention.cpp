@@ -178,7 +178,7 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
     const bool quantized_cache =
         k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_Q8_0 ||
         v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0;
-    if (!attn_w && !valid_length_d && quantized_cache && seq_len_q > 8 &&
+    if (!attn_w && !valid_length_d && quantized_cache &&
         head_dim <= 128) {
       constexpr int warps_per_group = 16;
       constexpr int key_tile = 32;

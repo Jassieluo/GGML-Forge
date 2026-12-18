@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -9278,6 +9279,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
     GGML_ASSERT(k->type == v->type);
     const ggml_type kv_type = k->type;
+    const bool kv_quantized = ggml_is_quantized(kv_type);
+    ggml_to_float_t kv_to_float = kv_quantized ? ggml_get_type_traits(kv_type)->to_float : nullptr;
+    std::vector<float> kv_row_f32(kv_quantized ? static_cast<size_t>(DK) : 0);
 
 
     // broadcast factors
@@ -9429,6 +9433,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     for (int64_t dk = 0; dk < DK; dk++) {
                         K_f32[dk * KV_TILE_SZ + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
                     }
+                } else if (kv_quantized) {
+                    kv_to_float(k_data, kv_row_f32.data(), DK);
+                    for (int64_t dk = 0; dk < DK; dk++) {
+                        K_f32[dk * KV_TILE_SZ + tk] = kv_row_f32[dk];
+                    }
                 } else {
                     const float * k_f32_src = (const float *)k_data;
                     for (int64_t dk = 0; dk < DK; dk++) {
@@ -9491,6 +9500,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
                 if (kv_type == GGML_TYPE_F16) {
                     ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
+                } else if (kv_quantized) {
+                    kv_to_float(v_data, V32 + tk * DV, DV);
                 } else {
                     memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
                 }
@@ -9724,9 +9735,14 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
+        const bool kv_tiled_compatible = kv_is_f32_or_f16 ||
+            (ggml_is_quantized(k->type) &&
+             ggml_get_type_traits(k->type)->to_float != nullptr &&
+             DK % ggml_blck_size(k->type) == 0 &&
+             DV % ggml_blck_size(k->type) == 0);
         bool use_tiled = !use_ref &&
                                (q->type == GGML_TYPE_F32 &&
-                                kv_is_f32_or_f16 &&
+                                kv_tiled_compatible &&
                                 k->type == v->type &&
                                 neq1 >= Q_TILE_SZ);
 #if defined(GGML_SIMD) && !defined(__x86_64__) && !defined(_M_X64)
