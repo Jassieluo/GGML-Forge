@@ -24,6 +24,15 @@ ggml_tensor *try_flash_attention(ggml_context *ctx, ggml_tensor *q,
   if (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) {
     return nullptr;
   }
+  // On SYCL the flash-attention kernels are slower than the composed path
+  // for F32 and quantized KV prefill (measured: 4.2 ms vs 1.5-2.0 ms);
+  // only F16 KV prefill is faster with flash attention.
+  if (q->ne[1] > 8 && q->type == GGML_TYPE_F32 && k->type != GGML_TYPE_F16) {
+    const char * backend_name = ggml_backend_name(backend);
+    if (backend_name && std::strstr(backend_name, "SYCL")) {
+      return nullptr;
+    }
+  }
   // ggml_flash_attn_ext_impl requires 16-byte aligned row/head/batch strides on Q
   // and CUDA FlashAttention requires F32 Q.
   if (q->ne[0] % 4 != 0) {
