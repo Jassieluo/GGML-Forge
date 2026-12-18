@@ -98,6 +98,14 @@ int main() {
     const stats direct = measure([&]() { ggml_ops_ext::execute_ops_kernel(backend, cur); },
                                  5, direct_repeats);
 
+    // Probe-only cost for the same mish node (snapshot lookup + contract validation).
+    const ggml_ops_ext::ops_request probe_request = {
+        ggml_backend_get_device(backend), static_cast<int>(cur->op), cur->src, GGML_MAX_SRC,
+        cur->op_params, sizeof(cur->op_params), cur
+    };
+    const stats probe_only = measure([&]() { (void) ggml_ops_ext::probe_ops_kernel(probe_request); },
+                                     5, direct_repeats);
+
     // Direct dispatch while this thread already holds the backend lane: the
     // path taken by GPU vtable adapters inside ops_backend_graph_compute.
     stats direct_lane_held;
@@ -110,6 +118,32 @@ int main() {
 
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
+
+    // Probe cost for a shape-inferring conv op (heavier contract validation).
+    ggml_context* conv_ctx = ggml_init({16 * 1024 * 1024, nullptr, true});
+    if (!require(conv_ctx != nullptr, "failed to create conv context")) {
+        return 1;
+    }
+    ggml_ops_ext::ops_conv_nd_config conv_cfg;
+    conv_cfg.spatial_dims = 2;
+    conv_cfg.input_size[0] = 4;
+    conv_cfg.input_size[1] = 3;
+    conv_cfg.kernel_size[0] = 2;
+    conv_cfg.kernel_size[1] = 2;
+    ggml_tensor* conv_weight = ggml_new_tensor_3d(conv_ctx, GGML_TYPE_F32, 2, 4, 3);
+    ggml_tensor* conv_input = ggml_new_tensor_4d(conv_ctx, GGML_TYPE_F32, 4, 3, 2, 1);
+    ggml_tensor* conv_bias = ggml_new_tensor_1d(conv_ctx, GGML_TYPE_F32, 3);
+    ggml_tensor* conv = ggml_ops_conv_2d(conv_ctx, conv_weight, conv_input, conv_cfg, backend, conv_bias);
+    if (!require(conv != nullptr, "ggml_ops_conv_2d returned nullptr")) {
+        return 1;
+    }
+    const ggml_ops_ext::ops_request conv_request = {
+        ggml_backend_get_device(backend), static_cast<int>(conv->op), conv->src, GGML_MAX_SRC,
+        conv->op_params, sizeof(conv->op_params), conv
+    };
+    const stats conv_probe = measure([&]() { (void) ggml_ops_ext::probe_ops_kernel(conv_request); },
+                                     5, direct_repeats);
+    ggml_free(conv_ctx);
 
     // ---- Native ggml_silu chain for scale --------------------------------------
     ggml_context* native_ctx = ggml_init({64 * 1024 * 1024, nullptr, true});
@@ -140,6 +174,10 @@ int main() {
               << " ns/node, median " << ops_graph.median_s * 1e9 / n_nodes << " ns/node\n";
     std::cout << "direct execute_ops_kernel: best " << direct.best_s * 1e9
               << " ns/call, median " << direct.median_s * 1e9 << " ns/call\n";
+    std::cout << "probe_ops_kernel (mish): best " << probe_only.best_s * 1e9
+              << " ns/call, median " << probe_only.median_s * 1e9 << " ns/call\n";
+    std::cout << "probe_ops_kernel (conv2d): best " << conv_probe.best_s * 1e9
+              << " ns/call, median " << conv_probe.median_s * 1e9 << " ns/call\n";
     std::cout << "execute_ops_kernel, lane held: best " << direct_lane_held.best_s * 1e9
               << " ns/call, median " << direct_lane_held.median_s * 1e9 << " ns/call\n";
     std::cout << "native ggml_silu graph: best " << native_stats.best_s * 1e9 / n_nodes
