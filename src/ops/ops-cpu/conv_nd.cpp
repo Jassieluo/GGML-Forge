@@ -408,21 +408,23 @@ bool execute_forward_tiled_gemm(
         const int64_t ky = kernel_rem % desc.kernel_size[1];
         const int64_t kz = kernel_rem / desc.kernel_size[1];
         int64_t* mapped = input_positions.data() + kernel * output_volume;
-        for (int64_t output_flat = 0; output_flat < output_volume; ++output_flat) {
-            const int64_t ox = output_flat % desc.output_size[0];
-            const int64_t output_rem = output_flat / desc.output_size[0];
-            const int64_t oy = output_rem % desc.output_size[1];
-            const int64_t oz = output_rem / desc.output_size[1];
-            const int64_t ix = ox * params.encoded.stride[0] -
-                params.encoded.padding_before[0] + kx * params.encoded.dilation[0];
-            const int64_t iy = oy * params.encoded.stride[1] -
-                params.encoded.padding_before[1] + ky * params.encoded.dilation[1];
+        // Nested spatial loops avoid a per-position div/mod (the map build was
+        // ~50 us of the 32x32x64 k3 forward profile).
+        for (int64_t oz = 0; oz < desc.output_size[2]; ++oz) {
             const int64_t iz = oz * params.encoded.stride[2] -
                 params.encoded.padding_before[2] + kz * params.encoded.dilation[2];
-            if (ix >= 0 && ix < desc.input_size[0] && iy >= 0 && iy < desc.input_size[1] &&
-                iz >= 0 && iz < desc.input_size[2]) {
-                mapped[output_flat] = ix + desc.input_size[0] *
-                    (iy + desc.input_size[1] * iz);
+            if (iz < 0 || iz >= desc.input_size[2]) continue;
+            for (int64_t oy = 0; oy < desc.output_size[1]; ++oy) {
+                const int64_t iy = oy * params.encoded.stride[1] -
+                    params.encoded.padding_before[1] + ky * params.encoded.dilation[1];
+                if (iy < 0 || iy >= desc.input_size[1]) continue;
+                for (int64_t ox = 0; ox < desc.output_size[0]; ++ox) {
+                    const int64_t ix = ox * params.encoded.stride[0] -
+                        params.encoded.padding_before[0] + kx * params.encoded.dilation[0];
+                    if (ix < 0 || ix >= desc.input_size[0]) continue;
+                    mapped[ox + desc.output_size[0] * (oy + desc.output_size[1] * oz)] =
+                        ix + desc.input_size[0] * (iy + desc.input_size[1] * iz);
+                }
             }
         }
     }
