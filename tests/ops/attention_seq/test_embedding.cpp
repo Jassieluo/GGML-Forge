@@ -145,6 +145,35 @@ bool run_case(ggml_backend_dev_t device, ggml_type weight_type) {
     return passed;
 }
 
+bool test_invalid_inputs() {
+    ggml_context* context = ggml_init({1024 * 1024, nullptr, true});
+    if (!require(context != nullptr, "failed to create invalid-input test context")) {
+        return false;
+    }
+    ggml_tensor* weight = ggml_new_tensor_2d(context, GGML_TYPE_F32, 8, 4);
+    ggml_tensor* index = ggml_new_tensor_2d(context, GGML_TYPE_I32, 3, 1);
+    ggml_tensor* float_index = ggml_new_tensor_2d(context, GGML_TYPE_F32, 3, 1);
+    ggml_tensor* weight_3d = ggml_new_tensor_3d(context, GGML_TYPE_F32, 8, 4, 2);
+    ggml_tensor* index_4d = ggml_new_tensor_4d(context, GGML_TYPE_I32, 3, 1, 1, 2);
+
+    bool passed = true;
+    passed &= require(ggml_ops_embedding(nullptr, weight, index) == nullptr,
+                      "embedding accepted a null context");
+    passed &= require(ggml_ops_embedding(context, nullptr, index) == nullptr,
+                      "embedding accepted a null weight");
+    passed &= require(ggml_ops_embedding(context, weight, nullptr) == nullptr,
+                      "embedding accepted null indices");
+    passed &= require(ggml_ops_embedding(context, weight, float_index) == nullptr,
+                      "embedding accepted non-I32 indices");
+    passed &= require(ggml_ops_embedding(context, weight_3d, index) == nullptr,
+                      "embedding accepted a non-2D weight");
+    passed &= require(ggml_ops_embedding(context, weight, index_4d) == nullptr,
+                      "embedding accepted indices with ne[3] != 1");
+
+    ggml_free(context);
+    return passed;
+}
+
 } // namespace
 
 int main() {
@@ -152,6 +181,7 @@ int main() {
     testing::OpsHookGuard hook_guard;
 
     bool passed = true;
+    passed &= test_invalid_inputs();
     size_t tested_devices = 0;
     const size_t device_count = ggml_backend_dev_count();
     for (size_t index = 0; index < device_count; ++index) {

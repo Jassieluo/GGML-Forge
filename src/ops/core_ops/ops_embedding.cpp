@@ -2,12 +2,10 @@
 
 ggml_tensor* ggml_ops_embedding(ggml_context* ctx, ggml_tensor* weight,
                                 ggml_tensor* indices) {
-    GGML_ASSERT(ctx != nullptr);
-    GGML_ASSERT(weight != nullptr);
-    GGML_ASSERT(indices != nullptr);
-    GGML_ASSERT(indices->type == GGML_TYPE_I32);
-    GGML_ASSERT(weight->ne[2] == 1 && weight->ne[3] == 1);
-    GGML_ASSERT(indices->ne[3] == 1);
+    if (!ctx || !weight || !indices) return nullptr;
+    if (indices->type != GGML_TYPE_I32) return nullptr;
+    if (weight->ne[2] != 1 || weight->ne[3] != 1) return nullptr;
+    if (indices->ne[3] != 1) return nullptr;
 
     ggml_tensor* flat_indices =
         ggml_reshape_1d(ctx, ggml_cont(ctx, indices), ggml_nelements(indices));
