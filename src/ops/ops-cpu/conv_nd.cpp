@@ -461,12 +461,8 @@ bool execute_forward_tiled_gemm(
                             : 0.0f;
                     }
                 };
-                if constexpr (InputType == GGML_TYPE_F32) {
-                    for (int64_t r = 0; r < reduction; ++r) fill_input_row(r);
-                } else {
-                    #pragma omp parallel for num_threads(threads) schedule(static)
-                    for (int64_t r = 0; r < reduction; ++r) fill_input_row(r);
-                }
+                #pragma omp parallel for num_threads(threads) schedule(static)
+                for (int64_t r = 0; r < reduction; ++r) fill_input_row(r);
 
                 float* output = nullptr;
                 if constexpr (InputType == GGML_TYPE_F32) {
@@ -684,12 +680,8 @@ bool execute_transposed_tiled_gemm(
                                             : 0.0f;
                                     }
                                 };
-                                if constexpr (InputType == GGML_TYPE_F32) {
-                                    for (int64_t r = 0; r < phase_reduction; ++r) fill_input_row(r);
-                                } else {
-                                    #pragma omp parallel for num_threads(threads) schedule(static)
-                                    for (int64_t r = 0; r < phase_reduction; ++r) fill_input_row(r);
-                                }
+                                #pragma omp parallel for num_threads(threads) schedule(static)
+                                for (int64_t r = 0; r < phase_reduction; ++r) fill_input_row(r);
 
                                 ops_matmul_f32_nn(
                                     desc.output_channels_per_group, count, phase_reduction,
@@ -707,17 +699,10 @@ bool execute_transposed_tiled_gemm(
                                             row[position] + bias);
                                     }
                                 };
-                                if constexpr (InputType == GGML_TYPE_F32) {
-                                    for (int64_t local_oc = 0;
-                                         local_oc < desc.output_channels_per_group; ++local_oc) {
-                                        store_output_row(local_oc);
-                                    }
-                                } else {
-                                    #pragma omp parallel for num_threads(threads) schedule(static)
-                                    for (int64_t local_oc = 0;
-                                         local_oc < desc.output_channels_per_group; ++local_oc) {
-                                        store_output_row(local_oc);
-                                    }
+                                #pragma omp parallel for num_threads(threads) schedule(static)
+                                for (int64_t local_oc = 0;
+                                     local_oc < desc.output_channels_per_group; ++local_oc) {
+                                    store_output_row(local_oc);
                                 }
                             }
                         }
@@ -768,12 +753,8 @@ bool execute_transposed_tiled_gemm(
                         tile_row[position] = value;
                     }
                 };
-                if constexpr (InputType == GGML_TYPE_F32) {
-                    for (int64_t r = 0; r < reduction; ++r) fill_input_row(r);
-                } else {
-                    #pragma omp parallel for num_threads(threads) schedule(static)
-                    for (int64_t r = 0; r < reduction; ++r) fill_input_row(r);
-                }
+                #pragma omp parallel for num_threads(threads) schedule(static)
+                for (int64_t r = 0; r < reduction; ++r) fill_input_row(r);
 
                 float* output = nullptr;
                 if constexpr (InputType == GGML_TYPE_F32) {
@@ -812,17 +793,10 @@ bool execute_transposed_tiled_gemm(
                         }
                     }
                 };
-                if constexpr (InputType == GGML_TYPE_F32) {
-                    for (int64_t local_oc = 0;
-                         local_oc < desc.output_channels_per_group; ++local_oc) {
-                        store_output_row(local_oc);
-                    }
-                } else {
-                    #pragma omp parallel for num_threads(threads) schedule(static)
-                    for (int64_t local_oc = 0;
-                         local_oc < desc.output_channels_per_group; ++local_oc) {
-                        store_output_row(local_oc);
-                    }
+                #pragma omp parallel for num_threads(threads) schedule(static)
+                for (int64_t local_oc = 0;
+                     local_oc < desc.output_channels_per_group; ++local_oc) {
+                    store_output_row(local_oc);
                 }
             }
         }
