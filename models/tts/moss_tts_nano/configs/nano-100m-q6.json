@@ -1,0 +1,10 @@
+{
+  "format": "tts-model",
+  "name": "moss-tts-nano-100m-q6",
+  "provider": "moss_tts_nano",
+  "models": {
+    "tokenizer": "../resources/tokenizer.model",
+    "lm": "../weights/moss_tts_nano_lm_q6_k.gguf",
+    "audio_tokenizer": "../weights/moss_audio_tokenizer_nano_f16.gguf"
+  }
+}

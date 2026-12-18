@@ -18,6 +18,9 @@
 #include "providers/indextts/models/semantic_codec.h"
 #include "providers/indextts/models/unified_voice.h"
 #include "providers/indextts/models/w2v_bert.h"
+#include "providers/moss_tts_nano/models/audio_tokenizer.h"
+#include "providers/moss_tts_nano/models/moss_lm.h"
+#include "providers/kokoro/models/kokoro_model.h"
 #endif
 #ifdef FORGE_SCHEMA_HAS_YOLO
 #include "providers/yolo/v8/instance_model.h"
@@ -187,6 +190,18 @@ int main(int argc, char** argv) {
         }
         if (architecture == "indextts_bigvgan") {
             indextts::IndexBigVGANModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "moss_tts_nano_lm") {
+            moss_tts_nano::MossTTSNanoLM model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "moss_audio_tokenizer_nano") {
+            moss_tts_nano::MossAudioTokenizerModel model;
+            std::cout << model.schema().to_json() << '\n'; return 0;
+        }
+        if (architecture == "kokoro_82m") {
+            kokoro::KokoroModel model;
             std::cout << model.schema().to_json() << '\n'; return 0;
         }
 #endif

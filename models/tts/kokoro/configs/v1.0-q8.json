@@ -1,0 +1,10 @@
+{
+  "format": "tts-model",
+  "name": "kokoro-82m-v1.0-q8",
+  "provider": "kokoro",
+  "models": {
+    "model": "../weights/kokoro_v1_0_q8_0.gguf",
+    "voices": "../voices/voices_v1_0.gguf",
+    "lexicon_dir": "../resources"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "Kokoro-82M Q8_0 high-precision policy",
+  "rules": [
+    {
+      "name": "^(bert\\.we|bert\\.pe|bert\\.te|bert\\.eproj|te\\.emb|pred\\.dproj|dec\\.gen\\.src_lin)\\.",
+      "types": ["F16", "F32"]
+    },
+    {
+      "name": "\\.(w_ih_f|w_hh_f|w_ih_r|w_hh_r)$",
+      "types": ["F16", "F32"]
+    },
+    {
+      "name": "^(pred\\.(f0_1|n_1)\\.pool|pred\\.(f0_proj|n_proj)|dec\\.(f0c|nc)|dec\\.d3\\.pool)\\.",
+      "types": ["F16", "F32"]
+    },
+    {
+      "name": "^dec\\.gen\\.",
+      "types": ["F16", "F32"]
+    },
+    {
+      "role": ["linear_weight", "conv1d_weight", "conv_transpose1d_weight"],
+      "types": ["Q8_0", "F16"]
+    }
+  ]
+}

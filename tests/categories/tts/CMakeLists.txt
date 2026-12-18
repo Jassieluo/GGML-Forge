@@ -54,6 +54,10 @@ forge_add_tts_provider_test(voxcpm2 test_voxcpm2 tts.voxcpm2_unit)
 forge_add_tts_provider_test(fish_speech test_fish_speech tts.fish_speech_unit)
 forge_add_tts_provider_test(indextts test_indextts tts.indextts_unit
     EXTRA_LIBS ggml_runtime ggml_ops_ext)
+forge_add_tts_provider_test(moss_tts_nano test_moss_tts_nano tts.moss_tts_nano_unit
+    EXTRA_LIBS ggml_runtime ggml_ops_ext)
+forge_add_tts_provider_test(kokoro test_kokoro tts.kokoro_unit
+    EXTRA_LIBS ggml_runtime ggml_ops_ext)
 
 # GPT-SoVITS provider tests
 set(_gpt_sovits_dir providers/gpt_sovits)

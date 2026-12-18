@@ -1,0 +1,17 @@
+{
+  "name": "MOSS-TTS-Nano-100M Q6_K high-fidelity mixed policy",
+  "rules": [
+    {
+      "name": "^(wte|aemb\\.\\d+)\\.weight$",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "name": "^l_h\\.",
+      "types": ["Q8_0", "F16"]
+    },
+    {
+      "role": ["linear_weight"],
+      "types": ["Q6_K", "Q8_0", "F16"]
+    }
+  ]
+}

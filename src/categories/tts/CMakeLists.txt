@@ -4,6 +4,8 @@ add_subdirectory(providers/qwen3_tts)
 add_subdirectory(providers/voxcpm2)
 add_subdirectory(providers/fish_speech)
 add_subdirectory(providers/indextts)
+add_subdirectory(providers/moss_tts_nano)
+add_subdirectory(providers/kokoro)
 
 add_library(tts SHARED
     providers/gpt_sovits/provider.cpp
@@ -18,6 +20,10 @@ add_library(tts SHARED
     providers/fish_speech/fish_speech_provider.cpp
     providers/indextts/provider.cpp
     providers/indextts/indextts_provider.cpp
+    providers/moss_tts_nano/provider.cpp
+    providers/moss_tts_nano/moss_tts_nano_provider.cpp
+    providers/kokoro/provider.cpp
+    providers/kokoro/kokoro_provider.cpp
     model_config.cpp
     tts_core.cpp
 )
@@ -46,6 +52,8 @@ target_link_libraries(tts
         voxcpm2_models
         fish_speech_models
         indextts_models
+        moss_tts_nano_models
+        kokoro_models
         ggml_ops_ext
         ggml_nn_ext
         gpt_sovits_frontend
