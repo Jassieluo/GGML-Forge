@@ -296,6 +296,9 @@ bool ggml_cuda_op_conv_transpose_1d(
 
     const void* x_d = x->data;
     void* dst_d = dst->data;
+    size_t x_nb0 = x->nb[0];
+    size_t x_nb1 = x->nb[1];
+    size_t x_nb2 = x->nb[2];
 
     cudaDataType_t x_type = (x->type == GGML_TYPE_F16) ? CUDA_R_16F : CUDA_R_32F;
     cudaDataType_t dst_type = (dst->type == GGML_TYPE_F16) ? CUDA_R_16F : CUDA_R_32F;
@@ -307,6 +310,7 @@ bool ggml_cuda_op_conv_transpose_1d(
     cudaDataType_t w_type_actual = w_type;
     ops_cuda_alloc<float> w_f32_alloc(stream);
     ops_cuda_alloc<half> w_f16_alloc(stream);
+    ops_cuda_alloc<half> x_f16_alloc(stream);
 
     if (use_quant_gemm) {
         const bool use_tiled_dq = (kW > 1 && kW <= 32);
@@ -348,6 +352,22 @@ bool ggml_cuda_op_conv_transpose_1d(
             DISPATCH_DEQUANT_CONVT1D(half);
             w_d_actual = dq_dst;
             w_type_actual = CUDA_R_16F;
+        } else if (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
+            // Dequantize the weight to F16 and cast the activation to F16 so
+            // the GEMM runs on FP16 tensor cores instead of F32/TF32.
+            if (!w_f16_alloc.alloc(w_len)) return false;
+            void* dq_dst = w_f16_alloc.get();
+            DISPATCH_DEQUANT_CONVT1D(half);
+            w_d_actual = dq_dst;
+            w_type_actual = CUDA_R_16F;
+            const int64_t x_len = ggml_nelements(x);
+            if (!x_f16_alloc.alloc(x_len)) return false;
+            if (!cast_tensor_cuda(x->data, x_f16_alloc.get(), GGML_TYPE_F32, GGML_TYPE_F16, x_len, stream)) return false;
+            x_d = x_f16_alloc.get();
+            x_type = CUDA_R_16F;
+            x_nb0 = sizeof(half);
+            x_nb1 = static_cast<size_t>(W) * sizeof(half);
+            x_nb2 = static_cast<size_t>(W) * static_cast<size_t>(K) * sizeof(half);
         } else {
             if (!w_f32_alloc.alloc(w_len)) return false;
             void* dq_dst = w_f32_alloc.get();
@@ -451,8 +471,8 @@ bool ggml_cuda_op_conv_transpose_1d(
 
             const int64_t CHUNK_SIZE = 2048;
             const int64_t alloc_chunk = min(CHUNK_SIZE, static_cast<int64_t>(W));
-            cudaDataType_t data_col_type = (x->type == GGML_TYPE_F16) ? CUDA_R_16F : CUDA_R_32F;
-            size_t data_col_elem_size = (x->type == GGML_TYPE_F16) ? sizeof(half) : sizeof(float);
+            cudaDataType_t data_col_type = (x_type == CUDA_R_16F) ? CUDA_R_16F : CUDA_R_32F;
+            size_t data_col_elem_size = (x_type == CUDA_R_16F) ? sizeof(half) : sizeof(float);
             
             int64_t C_out_group = C;
             int64_t C_in_group = K / groups;
@@ -464,7 +484,7 @@ bool ggml_cuda_op_conv_transpose_1d(
             size_t w_channel_stride_bytes = C_out_group * kW * w_actual_elem_size;
 
             for (int g = 0; g < groups; ++g) {
-                const void* x_d_g = (const char*)x_d + g * C_in_group * x->nb[1];
+                const void* x_d_g = (const char*)x_d + g * C_in_group * x_nb1;
                 const void* w_d_g = (const char*)w_d_actual + g * C_in_group * w_channel_stride_bytes;
                 void* dst_d_g = (char*)dst_d + g * C_out_group * dst->nb[1];
 
@@ -482,7 +502,7 @@ bool ggml_cuda_op_conv_transpose_1d(
                         C_out_group * kW, cur_chunk_size, C_in_group,
                         &alpha,
                         w_d_g, w_type_actual, C_out_group * kW, strideA,
-                        (const char*)x_d_g + w_start * x->nb[0], x_type, W, strideB,
+                        (const char*)x_d_g + w_start * x_nb0, x_type, W, strideB,
                         &beta,
                         data_col, data_col_type, C_out_group * kW, strideC,
                         N,
@@ -495,9 +515,18 @@ bool ggml_cuda_op_conv_transpose_1d(
                     int block_size = 256;
                     int grid_size = (total_elements + block_size - 1) / block_size;
                     
-                    if (x->type == GGML_TYPE_F16) {
+                    if (x_type == CUDA_R_16F && dst->type == GGML_TYPE_F16) {
                         col2im_1d_kernel_chunked<half, half><<<grid_size, block_size, 0, stream>>>(
                             (const half*)data_col, (half*)dst_d_g,
+                            C_out_group, W, OW, kW,
+                            stride, padding, dilation,
+                            N,
+                            dst->nb[0], dst->nb[1], dst->nb[2],
+                            w_start, cur_chunk_size
+                        );
+                    } else if (x_type == CUDA_R_16F) {
+                        col2im_1d_kernel_chunked<half, float><<<grid_size, block_size, 0, stream>>>(
+                            (const half*)data_col, (float*)dst_d_g,
                             C_out_group, W, OW, kW,
                             stride, padding, dilation,
                             N,

@@ -130,6 +130,20 @@ loop. Add AVX2 F16C dot/accumulate paths (`attention_dot_f16_avx2` and a
 vector V accumulate) and use the hardware F16 row converter for the F16
 prefill dequant block. CPU decode f16 ~30 -> ~25 us (now at or below f32).
 
+## CUDA quantized conv: FP16 tensor-core path (F32 input)
+
+The CUDA quantized conv GEMM dequantized weights to F32 and ran cuBLAS with
+CUBLAS_COMPUTE_32F_FAST_TF32 (TF32 tensor cores). For F32 activations it now
+dequantizes weights to half, casts the (contiguous) activation to half and
+runs the same batch GEMM in FP16 with F32 accumulation (FP16 tensor cores).
+ConvTranspose1D needs the mixed `col2im_1d_kernel_chunked<half, float>`
+instantiation since the destination stays F32. Non-contiguous inputs keep
+the old F32 path.
+
+Measured (best of 3, CUDA0): q4_0 Conv 256x64 k3 35.8 -> 30.5 us;
+ConvT 256x64 k3 36.1 -> 30.2 us; Conv 512x256 k7 204 -> 164 us;
+ConvT 512x256 k7 218 -> 188 us.
+
 ## Known remaining gaps
 
 - GPU quantized convolution is also slower than F32 on the dev machine: CUDA
