@@ -144,6 +144,17 @@ Measured (best of 3, CUDA0): q4_0 Conv 256x64 k3 35.8 -> 30.5 us;
 ConvT 256x64 k3 36.1 -> 30.2 us; Conv 512x256 k7 204 -> 164 us;
 ConvT 512x256 k7 218 -> 188 us.
 
+## SYCL FP16 tensor-core attempt (reverted)
+
+The same FP16-tensor-core conversion was tried for SYCL conv1d. oneMKL's
+half GEMM is fast but its accumulation gives max diff 0.0044-0.0062 on the
+K-quant cases, above the F32-input tolerance (2e-3); a custom
+float-accumulating half-input GEMM is accurate but far slower (0.83 vs
+0.43 ms at 256x64 k3, 15.5 vs 3.1 ms at 512x256 k7). Reverted: SYCL
+quantized conv stays on the F32 dequant path. CUDA conv_nd uses its own
+implicit-GEMM kernels (dequant in registers, no F32 staging buffer) so it
+had nothing to change.
+
 ## Known remaining gaps
 
 - GPU quantized convolution is also slower than F32 on the dev machine: CUDA
