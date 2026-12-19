@@ -2,9 +2,11 @@
 #include "ops/ops.h"
 #include "ops_cpu_common.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace ggml_ops_ext::cpu {
 namespace {
@@ -50,6 +52,47 @@ void execute(const ggml_tensor *x, const ggml_tensor *up,
           load_float(down, channel * down->nb[2] + kernel * down->nb[0]);
     }
 
+    // The 12-tap upsample filter only uses every other tap for each output
+    // parity: even output u = 2m uses up[11], up[9], ..., up[1] on
+    // x[m-3..m+2]; odd u = 2m+1 uses up[10], ..., up[0] on x[m-2..m+3].
+    // Evaluate the two six-tap dot products over a clamped input row once
+    // instead of the per-sample branchy kernel loop.
+    const int64_t xbase = i3 * x->nb[3] + i2 * x->nb[2] + channel * x->nb[1];
+    std::vector<float> xpad(static_cast<size_t>(length + 6));
+    for (int64_t i = 0; i < length + 6; ++i) {
+      const int64_t index = std::clamp<int64_t>(i - 3, 0, length - 1);
+      xpad[static_cast<size_t>(i)] = load_float(x, xbase + index * x->nb[0]);
+    }
+    float even_weights[6];
+    float odd_weights[6];
+    for (int j = 0; j < 6; ++j) {
+      even_weights[j] = up_values[11 - 2 * j];
+      odd_weights[j] = up_values[10 - 2 * j];
+    }
+    std::vector<float> upsampled(static_cast<size_t>(2 * length));
+    const bool identity = std::fabs(b) < 1e-9f;
+    for (int64_t m = 0; m < length; ++m) {
+      float even = 0.0f;
+      float odd = 0.0f;
+      for (int j = 0; j < 6; ++j) {
+        even += even_weights[j] * xpad[static_cast<size_t>(m + j)];
+        odd += odd_weights[j] * xpad[static_cast<size_t>(m + 1 + j)];
+      }
+      even *= 2.0f;
+      odd *= 2.0f;
+      if (identity) {
+        upsampled[static_cast<size_t>(2 * m)] = even;
+        upsampled[static_cast<size_t>(2 * m + 1)] = odd;
+      } else {
+        const float even_sine = std::sin(even * a);
+        const float odd_sine = std::sin(odd * a);
+        upsampled[static_cast<size_t>(2 * m)] =
+            even + even_sine * even_sine / (b + 1e-9f);
+        upsampled[static_cast<size_t>(2 * m + 1)] =
+            odd + odd_sine * odd_sine / (b + 1e-9f);
+      }
+    }
+
     for (int64_t tile = 0; tile < tiles; ++tile) {
       std::array<float, kLocalSamples> activated{};
       const int64_t output_start = tile * kTileSize;
@@ -61,28 +104,7 @@ void execute(const ggml_tensor *x, const ggml_tensor *up,
                 ? 0
                 : (upsample_index >= 2 * length ? 2 * length - 1
                                                 : upsample_index);
-        float value = 0.0f;
-        for (int64_t kernel = 0; kernel < kFilterSize; ++kernel) {
-          const int64_t numerator = clamped_upsample + kPadding - kernel;
-          if ((numerator & 1) != 0) {
-            continue;
-          }
-          const int64_t raw_input_index = numerator >> 1;
-          const int64_t input_index =
-              raw_input_index < 0
-                  ? 0
-                  : (raw_input_index >= length ? length - 1 : raw_input_index);
-          const int64_t input_offset = i3 * x->nb[3] + i2 * x->nb[2] +
-                                       channel * x->nb[1] +
-                                       input_index * x->nb[0];
-          value += load_float(x, input_offset) * up_values[kernel];
-        }
-        value *= 2.0f;
-        const float sine = std::sin(value * a);
-        // Same near-zero beta convention as the snake kernels: identity.
-        activated[local] = std::fabs(b) < 1e-9f
-                               ? value
-                               : value + sine * sine / (b + 1e-9f);
+        activated[static_cast<size_t>(local)] = upsampled[clamped_upsample];
       }
 
       const int64_t tile_outputs =

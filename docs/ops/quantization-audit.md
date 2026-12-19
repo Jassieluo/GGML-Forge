@@ -100,6 +100,17 @@ F32 even though the F32 path has no conversion at all:
 - `ops_cpu_common.h` `read_val`/`write_val` now also use the F16C helpers, so
   other CPU ops with F16 element loops benefit too.
 
+## Non-quantized implementation-quality findings (CPU)
+
+- `ops.test_alias_free_activation --benchmark CPU` reported the fused CPU
+  kernel at 0.67x of the composed graph (1.56 ms vs 1.04 ms, length 2048,
+  channels 64, F32): the fused implementation was slower than just composing
+  conv_transpose_1d + snake + conv_1d. The 12-tap upsample filter only uses
+  every other tap per output parity, so the old per-sample branch loop is
+  replaced by two six-tap dot products over a clamped input row computed
+  once per (batch, channel). Fused 1.56 -> 0.18 ms (5.9x faster than the
+  composed graph). Correctness tests pass for F32/F16 on CPU/CUDA/SYCL.
+
 ## Known remaining gaps
 
 - GPU quantized convolution is also slower than F32 on the dev machine: CUDA
