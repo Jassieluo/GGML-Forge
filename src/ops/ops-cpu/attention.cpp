@@ -19,16 +19,16 @@ namespace cpu {
 
 static inline float attention_row_value(ggml_type type, const void* row, int64_t index) {
     if (type == GGML_TYPE_F32) return static_cast<const float*>(row)[index];
-    if (type == GGML_TYPE_F16) return ggml_fp16_to_fp32(static_cast<const ggml_fp16_t*>(row)[index]);
+    if (type == GGML_TYPE_F16) return ops_cpu_f16_to_f32(static_cast<const ggml_fp16_t*>(row)[index]);
     if (type == GGML_TYPE_Q8_0) {
         const block_q8_0& block = static_cast<const block_q8_0*>(row)[index / QK8_0];
-        return ggml_fp16_to_fp32(block.d) * block.qs[index % QK8_0];
+        return ops_cpu_f16_to_f32(block.d) * block.qs[index % QK8_0];
     }
     const block_q4_0& block = static_cast<const block_q4_0*>(row)[index / QK4_0];
     const int within = static_cast<int>(index % QK4_0);
     const uint8_t packed = block.qs[within % (QK4_0 / 2)];
     const int value = ((within < QK4_0 / 2 ? packed : packed >> 4) & 0x0f) - 8;
-    return ggml_fp16_to_fp32(block.d) * value;
+    return ops_cpu_f16_to_f32(block.d) * value;
 }
 
 static void compute_attention_streaming(
@@ -130,7 +130,7 @@ static void compute_attention_streaming(
                 const float inv_sum = running_sum > 0.0f ? 1.0f / running_sum : 0.0f;
                 for (int64_t d = 0; d < head_dim; ++d) {
                     if (dst->type == GGML_TYPE_F32) reinterpret_cast<float*>(dst_row)[d] = accumulator[d] * inv_sum;
-                    else reinterpret_cast<ggml_fp16_t*>(dst_row)[d] = ggml_fp32_to_fp16(accumulator[d] * inv_sum);
+                    else reinterpret_cast<ggml_fp16_t*>(dst_row)[d] = ops_cpu_f32_to_f16(accumulator[d] * inv_sum);
                 }
             }
         }
@@ -438,7 +438,7 @@ bool ops_cpu_op_attention(ggml_backend_t backend, struct ggml_tensor* node) {
                     const char* row = static_cast<const char*>(bias->data) +
                         i3 * bias->nb[3] + i2 * bias->nb[2] + i1 * bias->nb[1];
                     for (int64_t i0 = 0; i0 < bias->ne[0]; ++i0) {
-                        *out++ = ggml_fp16_to_fp32(
+                        *out++ = ops_cpu_f16_to_f32(
                             *reinterpret_cast<const ggml_fp16_t*>(row + i0 * bias->nb[0]));
                     }
                 }

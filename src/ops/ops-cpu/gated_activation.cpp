@@ -94,8 +94,8 @@ void execute_f16_slice(const ggml_fp16_t *gate, const ggml_fp16_t *linear,
 #endif
   for (; index < length; ++index) {
     output[index] =
-        ggml_fp32_to_fp16(activate<Activation>(ggml_fp16_to_fp32(gate[index])) *
-                          ggml_fp16_to_fp32(linear[index]));
+        ops_cpu_f32_to_f16(activate<Activation>(ops_cpu_f16_to_f32(gate[index])) *
+                          ops_cpu_f16_to_f32(linear[index]));
   }
 }
 

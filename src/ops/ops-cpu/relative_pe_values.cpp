@@ -89,7 +89,7 @@ bool ops_cpu_op_relative_pe_values(ggml_backend_t backend, ggml_tensor *node) {
     const auto *source = static_cast<const ggml_fp16_t *>(relative->data);
 #pragma omp parallel for num_threads(threads) schedule(static)
     for (int64_t index = 0; index < static_cast<int64_t>(count); ++index) {
-      converted_relative[index] = ggml_fp16_to_fp32(source[index]);
+      converted_relative[index] = ops_cpu_f16_to_f32(source[index]);
     }
     relative_data = converted_relative.data();
   } else {

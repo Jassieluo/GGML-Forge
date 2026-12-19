@@ -71,7 +71,7 @@ static void compute_instance_norm_f16_avx2(const ggml_fp16_t* input, const float
         }
         float sum = horizontal_sum(sum_vector);
         for (; index < length; ++index)
-            sum += ggml_fp16_to_fp32(input_group[index]);
+            sum += ops_cpu_f16_to_f32(input_group[index]);
         const float mean = sum / static_cast<float>(length);
         const __m256 mean_vector = _mm256_set1_ps(mean);
         __m256 squared_sum_vector = _mm256_setzero_ps();
@@ -82,7 +82,7 @@ static void compute_instance_norm_f16_avx2(const ggml_fp16_t* input, const float
         }
         float squared_sum = horizontal_sum(squared_sum_vector);
         for (; index < length; ++index) {
-            const float difference = ggml_fp16_to_fp32(input_group[index]) - mean;
+            const float difference = ops_cpu_f16_to_f32(input_group[index]) - mean;
             squared_sum += difference * difference;
         }
         const int64_t channel = group % channels;
@@ -102,8 +102,8 @@ static void compute_instance_norm_f16_avx2(const ggml_fp16_t* input, const float
         const float scale_scalar = _mm256_cvtss_f32(scale);
         const float shift_scalar = _mm256_cvtss_f32(shift);
         for (; index < length; ++index) {
-            output_group[index] = ggml_fp32_to_fp16(
-                (ggml_fp16_to_fp32(input_group[index]) - mean) * inverse_std_scalar * scale_scalar + shift_scalar);
+            output_group[index] = ops_cpu_f32_to_f16(
+                (ops_cpu_f16_to_f32(input_group[index]) - mean) * inverse_std_scalar * scale_scalar + shift_scalar);
         }
     }
 }
@@ -134,7 +134,7 @@ bool ops_cpu_op_instance_norm(ggml_backend_t backend, struct ggml_tensor* node) 
     if (gamma && gamma->type == GGML_TYPE_F16) {
         const int64_t n = ggml_nelements(gamma);
         gamma_f32.resize(static_cast<size_t>(n));
-        ggml_fp16_to_fp32_row(static_cast<const ggml_fp16_t*>(gamma->data), gamma_f32.data(), n);
+        ops_cpu_f16_to_f32_row(static_cast<const ggml_fp16_t*>(gamma->data), gamma_f32.data(), n);
     }
     const float* gamma_ptr =
         gamma ? (gamma->type == GGML_TYPE_F32 ? (const float*)gamma->data : gamma_f32.data()) : nullptr;
@@ -143,7 +143,7 @@ bool ops_cpu_op_instance_norm(ggml_backend_t backend, struct ggml_tensor* node) 
     if (beta && beta->type == GGML_TYPE_F16) {
         const int64_t n = ggml_nelements(beta);
         beta_f32.resize(static_cast<size_t>(n));
-        ggml_fp16_to_fp32_row(static_cast<const ggml_fp16_t*>(beta->data), beta_f32.data(), n);
+        ops_cpu_f16_to_f32_row(static_cast<const ggml_fp16_t*>(beta->data), beta_f32.data(), n);
     }
     const float* beta_ptr = beta ? (beta->type == GGML_TYPE_F32 ? (const float*)beta->data : beta_f32.data()) : nullptr;
 

@@ -1,3 +1,4 @@
+#include "f16_convert.h"
 #include "ops/cpu.h"
 #include "ops/ops.h"
 
@@ -10,14 +11,14 @@ namespace {
 template <ggml_type Type> float load(const ggml_tensor* t, size_t offset) {
     const char* p = static_cast<const char*>(t->data) + offset;
     if constexpr (Type == GGML_TYPE_F32) return *reinterpret_cast<const float*>(p);
-    if constexpr (Type == GGML_TYPE_F16) return ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(p));
-    return ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(p));
+    if constexpr (Type == GGML_TYPE_F16) return ops_cpu_f16_to_f32(*reinterpret_cast<const ggml_fp16_t*>(p));
+    return ops_cpu_bf16_to_f32(*reinterpret_cast<const ggml_bf16_t*>(p));
 }
 template <ggml_type Type> void store(ggml_tensor* t, size_t offset, float value) {
     char* p = static_cast<char*>(t->data) + offset;
     if constexpr (Type == GGML_TYPE_F32) *reinterpret_cast<float*>(p) = value;
-    else if constexpr (Type == GGML_TYPE_F16) *reinterpret_cast<ggml_fp16_t*>(p) = ggml_fp32_to_fp16(value);
-    else *reinterpret_cast<ggml_bf16_t*>(p) = ggml_fp32_to_bf16(value);
+    else if constexpr (Type == GGML_TYPE_F16) *reinterpret_cast<ggml_fp16_t*>(p) = ops_cpu_f32_to_f16(value);
+    else *reinterpret_cast<ggml_bf16_t*>(p) = ops_cpu_f32_to_bf16(value);
 }
 float unnormalize(float value, int64_t size, bool align) {
     return align ? (value + 1.0f) * (size - 1) * 0.5f : ((value + 1.0f) * size - 1.0f) * 0.5f;

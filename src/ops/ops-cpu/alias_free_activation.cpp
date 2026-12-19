@@ -18,7 +18,7 @@ float load_float(const ggml_tensor *tensor, int64_t byte_offset) {
   const char *address = static_cast<const char *>(tensor->data) + byte_offset;
   return tensor->type == GGML_TYPE_F32
              ? *reinterpret_cast<const float *>(address)
-             : ggml_fp16_to_fp32(
+             : ops_cpu_f16_to_f32(
                    *reinterpret_cast<const ggml_fp16_t *>(address));
 }
 

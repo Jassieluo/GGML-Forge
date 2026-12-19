@@ -1,5 +1,6 @@
 #pragma once
 
+#include "f16_convert.h"
 #include "ggml.h"
 #include "ggml-common.h"
 #include <immintrin.h>
@@ -23,7 +24,7 @@ static inline float dot_q8_0_block_avx2(const block_q8_0& block, const float* in
         const __m256 values = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
         sum = _mm256_fmadd_ps(values, _mm256_loadu_ps(input + offset), sum);
     }
-    return ggml_fp16_to_fp32(block.d) * horizontal_sum_avx2(sum);
+    return ops_cpu_f16_to_f32(block.d) * horizontal_sum_avx2(sum);
 }
 
 static inline float dot_q4_0_block_avx2(const block_q4_0& block, const float* input) {
@@ -41,7 +42,7 @@ static inline float dot_q4_0_block_avx2(const block_q4_0& block, const float* in
         sum = _mm256_fmadd_ps(low_values, _mm256_loadu_ps(input + half * 8), sum);
         sum = _mm256_fmadd_ps(high_values, _mm256_loadu_ps(input + 16 + half * 8), sum);
     }
-    return ggml_fp16_to_fp32(block.d) * horizontal_sum_avx2(sum);
+    return ops_cpu_f16_to_f32(block.d) * horizontal_sum_avx2(sum);
 }
 
 static inline void q4_k_group_params(const block_q4_K& block, int group, int& scale, int& minimum) {
@@ -65,8 +66,8 @@ static inline __m256 q4_k_values_avx2(const block_q4_K& block, int group, int of
 }
 
 static inline float dot_q4_k_block_avx2(const block_q4_K& block, const float* input) {
-    const float d = ggml_fp16_to_fp32(block.data.data.d);
-    const float dmin = ggml_fp16_to_fp32(block.data.data.dmin);
+    const float d = ops_cpu_f16_to_f32(block.data.data.d);
+    const float dmin = ops_cpu_f16_to_f32(block.data.data.dmin);
     __m256 sum = _mm256_setzero_ps();
     for (int group = 0; group < 8; ++group) {
         int scale;
@@ -101,7 +102,7 @@ static inline void decode_quantized_32_avx2(
         const __m128i low = _mm_and_si128(packed, mask);
         const __m128i high = _mm_and_si128(_mm_srli_epi16(packed, 4), mask);
         const __m256i offset8 = _mm256_set1_epi32(8);
-        tile.d = ggml_fp16_to_fp32(block.d);
+        tile.d = ops_cpu_f16_to_f32(block.d);
         tile.dmin = 0.0f;
         tile.scale = 1;
         tile.minimum = 0;
@@ -119,7 +120,7 @@ static inline void decode_quantized_32_avx2(
     }
     if (type == GGML_TYPE_Q8_0) {
         const auto& block = *static_cast<const block_q8_0*>(block_data);
-        tile.d = ggml_fp16_to_fp32(block.d);
+        tile.d = ops_cpu_f16_to_f32(block.d);
         tile.dmin = 0.0f;
         tile.scale = 1;
         tile.minimum = 0;
@@ -133,8 +134,8 @@ static inline void decode_quantized_32_avx2(
     if (type == GGML_TYPE_Q4_K) {
         const auto& block = *static_cast<const block_q4_K*>(block_data);
         const int group = static_cast<int>(block_offset / 32);
-        tile.d = ggml_fp16_to_fp32(block.data.data.d);
-        tile.dmin = ggml_fp16_to_fp32(block.data.data.dmin);
+        tile.d = ops_cpu_f16_to_f32(block.data.data.d);
+        tile.dmin = ops_cpu_f16_to_f32(block.data.data.dmin);
         q4_k_group_params(block, group, tile.scale, tile.minimum);
         for (int offset = 0; offset < 32; offset += 8) {
             _mm256_store_ps(tile.values + offset, q4_k_values_avx2(block, group, offset));

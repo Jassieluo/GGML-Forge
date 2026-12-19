@@ -1,3 +1,4 @@
+#include "f16_convert.h"
 #include "ggml.h"
 #include "ops/cpu.h"
 #include "ops/ops.h"
@@ -49,7 +50,7 @@ static bool execute_layer_norm_f16_avx2(ggml_backend_t backend, const ggml_tenso
         }
         float sum = horizontal_sum(sum_vector);
         for (; column < width; ++column) {
-            sum += ggml_fp16_to_fp32(input_row[column]);
+            sum += ops_cpu_f16_to_f32(input_row[column]);
         }
         const float mean = sum / static_cast<float>(width);
         const __m256 mean_vector = _mm256_set1_ps(mean);
@@ -62,7 +63,7 @@ static bool execute_layer_norm_f16_avx2(ggml_backend_t backend, const ggml_tenso
         }
         float squared_sum = horizontal_sum(squared_sum_vector);
         for (; column < width; ++column) {
-            const float difference = ggml_fp16_to_fp32(input_row[column]) - mean;
+            const float difference = ops_cpu_f16_to_f32(input_row[column]) - mean;
             squared_sum += difference * difference;
         }
         const float inverse_std = 1.0f / std::sqrt(squared_sum / static_cast<float>(width) + eps);
@@ -79,9 +80,9 @@ static bool execute_layer_norm_f16_avx2(ggml_backend_t backend, const ggml_tenso
             _mm_storeu_si128(reinterpret_cast<__m128i*>(output_row + column), packed);
         }
         for (; column < width; ++column) {
-            const float normalized = (ggml_fp16_to_fp32(input_row[column]) - mean) * inverse_std;
+            const float normalized = (ops_cpu_f16_to_f32(input_row[column]) - mean) * inverse_std;
             output_row[column] =
-                ggml_fp32_to_fp16(normalized * ggml_fp16_to_fp32(scale[column]) + ggml_fp16_to_fp32(shift[column]));
+                ops_cpu_f32_to_f16(normalized * ops_cpu_f16_to_f32(scale[column]) + ops_cpu_f16_to_f32(shift[column]));
         }
     }
     return true;
@@ -108,8 +109,8 @@ static bool execute_layer_norm(ggml_backend_t backend, const ggml_tensor* input,
         beta_f32.resize(static_cast<size_t>(width));
         const T* gamma_values = static_cast<const T*>(gamma->data);
         const T* beta_values = static_cast<const T*>(beta->data);
-        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(gamma_values), gamma_f32.data(), width);
-        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(beta_values), beta_f32.data(), width);
+        ops_cpu_f16_to_f32_row(reinterpret_cast<const ggml_fp16_t*>(gamma_values), gamma_f32.data(), width);
+        ops_cpu_f16_to_f32_row(reinterpret_cast<const ggml_fp16_t*>(beta_values), beta_f32.data(), width);
         scale = gamma_f32.data();
         shift = beta_f32.data();
     }
@@ -134,7 +135,7 @@ static bool execute_layer_norm(ggml_backend_t backend, const ggml_tensor* input,
             if constexpr (std::is_same_v<T, float>) {
                 values = input_row;
             } else {
-                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(input_row), converted, width);
+                ops_cpu_f16_to_f32_row(reinterpret_cast<const ggml_fp16_t*>(input_row), converted, width);
                 values = converted;
             }
 
@@ -209,7 +210,7 @@ static float ada_load(const T* value) {
 
 template <>
 [[maybe_unused]] float ada_load(const ggml_fp16_t* value) {
-    return ggml_fp16_to_fp32(*value);
+    return ops_cpu_f16_to_f32(*value);
 }
 
 template <typename T>
@@ -219,7 +220,7 @@ static void ada_store(T* destination, float value) {
 
 template <>
 [[maybe_unused]] void ada_store(ggml_fp16_t* destination, float value) {
-    *destination = ggml_fp32_to_fp16(value);
+    *destination = ops_cpu_f32_to_f16(value);
 }
 
 template <typename T>
@@ -287,7 +288,7 @@ static bool execute_ada_ln_f16_avx2(ggml_backend_t backend, const ggml_tensor* i
         }
         float sum = horizontal_sum(sum_vector);
         for (; column < width; ++column) {
-            sum += ggml_fp16_to_fp32(input_row[column]);
+            sum += ops_cpu_f16_to_f32(input_row[column]);
         }
         const float mean = sum / static_cast<float>(width);
         const __m256 mean_vector = _mm256_set1_ps(mean);
@@ -300,7 +301,7 @@ static bool execute_ada_ln_f16_avx2(ggml_backend_t backend, const ggml_tensor* i
         }
         float squared_sum = horizontal_sum(squared_sum_vector);
         for (; column < width; ++column) {
-            const float difference = ggml_fp16_to_fp32(input_row[column]) - mean;
+            const float difference = ops_cpu_f16_to_f32(input_row[column]) - mean;
             squared_sum += difference * difference;
         }
         const __m256 inverse_std_vector =
@@ -318,10 +319,10 @@ static bool execute_ada_ln_f16_avx2(ggml_backend_t backend, const ggml_tensor* i
         }
         const float inverse_std = _mm256_cvtss_f32(inverse_std_vector);
         for (; column < width; ++column) {
-            const float normalized = (ggml_fp16_to_fp32(input_row[column]) - mean) * inverse_std;
-            output_row[column] = ggml_fp32_to_fp16(
-                normalized * (1.0f + ggml_fp16_to_fp32(scale_row[column])) +
-                ggml_fp16_to_fp32(shift_row[column]));
+            const float normalized = (ops_cpu_f16_to_f32(input_row[column]) - mean) * inverse_std;
+            output_row[column] = ops_cpu_f32_to_f16(
+                normalized * (1.0f + ops_cpu_f16_to_f32(scale_row[column])) +
+                ops_cpu_f16_to_f32(shift_row[column]));
         }
     }
     return true;

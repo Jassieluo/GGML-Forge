@@ -1,3 +1,4 @@
+#include "f16_convert.h"
 #include "ops/cpu.h"
 #include "ops/ops.h"
 
@@ -14,9 +15,9 @@ template <ggml_type Type> float load_value(const ggml_tensor* tensor, size_t off
         return *reinterpret_cast<const float*>(address);
     }
     if constexpr (Type == GGML_TYPE_F16) {
-        return ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(address));
+        return ops_cpu_f16_to_f32(*reinterpret_cast<const ggml_fp16_t*>(address));
     }
-    return ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(address));
+    return ops_cpu_bf16_to_f32(*reinterpret_cast<const ggml_bf16_t*>(address));
 }
 
 template <ggml_type Type> void store_value(ggml_tensor* tensor, size_t offset, float value) {
@@ -24,9 +25,9 @@ template <ggml_type Type> void store_value(ggml_tensor* tensor, size_t offset, f
     if constexpr (Type == GGML_TYPE_F32) {
         *reinterpret_cast<float*>(address) = value;
     } else if constexpr (Type == GGML_TYPE_F16) {
-        *reinterpret_cast<ggml_fp16_t*>(address) = ggml_fp32_to_fp16(value);
+        *reinterpret_cast<ggml_fp16_t*>(address) = ops_cpu_f32_to_f16(value);
     } else {
-        *reinterpret_cast<ggml_bf16_t*>(address) = ggml_fp32_to_bf16(value);
+        *reinterpret_cast<ggml_bf16_t*>(address) = ops_cpu_f32_to_bf16(value);
     }
 }
 

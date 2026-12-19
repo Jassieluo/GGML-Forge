@@ -1,3 +1,4 @@
+#include "f16_convert.h"
 #include "ops/cpu.h"
 #include "ops/ops.h"
 
@@ -27,7 +28,7 @@ void convert_f16_to_f32(const ggml_fp16_t *source, float *destination,
   }
 #endif
   for (; index < width; ++index)
-    destination[index] = ggml_fp16_to_fp32(source[index]);
+    destination[index] = ops_cpu_f16_to_f32(source[index]);
 }
 
 void convert_f32_to_f16(const float *source, ggml_fp16_t *destination,
@@ -43,7 +44,7 @@ void convert_f32_to_f16(const float *source, ggml_fp16_t *destination,
   }
 #endif
   for (; index < width; ++index)
-    destination[index] = ggml_fp32_to_fp16(source[index]);
+    destination[index] = ops_cpu_f32_to_f16(source[index]);
 }
 
 float maximum_absolute(const float *values) {
@@ -73,7 +74,7 @@ void quantize_q8_0(const float *source, block_q8_0 *destination,
   for (int64_t block = 0; block < width / QK8_0; ++block) {
     const float *values = source + block * QK8_0;
     const float delta = maximum_absolute(values) / 127.0f;
-    destination[block].d = ggml_fp32_to_fp16(delta);
+    destination[block].d = ops_cpu_f32_to_f16(delta);
     const float inverse_delta = delta == 0.0f ? 0.0f : 1.0f / delta;
     for (int index = 0; index < QK8_0; ++index) {
       destination[block].qs[index] =
@@ -99,7 +100,7 @@ void quantize_q4_0(const float *source, block_q4_0 *destination,
       }
     }
     const float delta = max / -8.0f;
-    destination[block].d = ggml_fp32_to_fp16(delta);
+    destination[block].d = ops_cpu_f32_to_f16(delta);
     const float inverse_delta = delta == 0.0f ? 0.0f : 1.0f / delta;
     for (int index = 0; index < QK4_0 / 2; ++index) {
       const float x0 = values[index] * inverse_delta;

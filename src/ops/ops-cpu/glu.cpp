@@ -1,3 +1,4 @@
+#include "f16_convert.h"
 #include "ops/cpu.h"
 #include "ops/ops.h"
 
@@ -50,9 +51,9 @@ void compute_glu_f16(const ggml_fp16_t* input, ggml_fp16_t* output, int64_t widt
         }
 #endif
         for (; column < width; ++column) {
-            const float value_f32 = ggml_fp16_to_fp32(value[column]);
-            const float gate_f32 = ggml_fp16_to_fp32(gate[column]);
-            output_row[column] = ggml_fp32_to_fp16(value_f32 / (1.0f + std::exp(-gate_f32)));
+            const float value_f32 = ops_cpu_f16_to_f32(value[column]);
+            const float gate_f32 = ops_cpu_f16_to_f32(gate[column]);
+            output_row[column] = ops_cpu_f32_to_f16(value_f32 / (1.0f + std::exp(-gate_f32)));
         }
     }
 }

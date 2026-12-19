@@ -1,3 +1,4 @@
+#include "f16_convert.h"
 #include "ops/cpu.h"
 #include "ops/ops.h"
 
@@ -18,8 +19,8 @@ inline size_t offset(const ggml_tensor* tensor, const int64_t coord[4]) {
 template <ggml_type Type> float load_float(const ggml_tensor* tensor, size_t byte_offset) {
     const char* address = static_cast<const char*>(tensor->data) + byte_offset;
     if constexpr (Type == GGML_TYPE_F32) return *reinterpret_cast<const float*>(address);
-    if constexpr (Type == GGML_TYPE_F16) return ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t*>(address));
-    return ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(address));
+    if constexpr (Type == GGML_TYPE_F16) return ops_cpu_f16_to_f32(*reinterpret_cast<const ggml_fp16_t*>(address));
+    return ops_cpu_bf16_to_f32(*reinterpret_cast<const ggml_bf16_t*>(address));
 }
 
 template <typename T> bool compare_value(T lhs, T rhs, ops_compare_mode mode) {
