@@ -13,11 +13,15 @@ namespace cuda {
 //   1. GEMM (cuBLAS) or fallback grid-stride kernel projects x[t, b] * W_ih^T + b_ih
 //      across all batch * steps frames in one shot. Non-F32 weights run on FP16
 //      tensor cores (F32 accumulation) using dequantize_conv1d_weight_kernel (k=1).
-//   2. One block per batch sequence runs the sequential recurrence with h (and c
-//      for LSTM) plus the per-step gate scratch in shared memory for hidden <= 1024,
-//      or global-memory scratch for hidden > 1024. Warps cooperate on each gate
-//      row dot product for coalesced w_hh reads.
-//      F32/F16/BF16/Q8_0/Q4_0 read weight_hh directly with zero decode buffer.
+//   2. Phase 2 recurrence:
+//      - Narrow fast path (batch >= 24 && hidden <= 256): one block per batch
+//        sequence in shared memory with zero inter-step kernel launch overhead.
+//      - General default path (all other shapes/batches/weight types):
+//        * batch >= 8 with cuBLAS: per-step cuBLAS GEMM (F32 or FP16 tensor
+//          core for non-F32 weights prepared once) + elementwise gate update.
+//        * batch < 8 or no cuBLAS: per-step multi-block warp-per-row GEMV
+//          saturating all SMs (direct F32/F16/BF16/Q4_0/Q8_0, or half-decoded
+//          once for remaining quant types) + elementwise gate update.
 
 __device__ inline float recurrent_sigmoidf(float value) {
     return 1.0f / (1.0f + expf(-value));
@@ -92,24 +96,55 @@ static const half* prepare_weight_half(const ggml_tensor* w, int64_t cols, int64
     return buf.get();
 }
 
-template <ggml_type WeightType>
+template <ggml_type WeightType, bool UseLdgH = false>
 __device__ inline float recurrent_dot_row_warp(const void* w_hh, int64_t row, const float* h,
                                                int64_t hidden, int lane) {
     float sum = 0.0f;
     if constexpr (WeightType == GGML_TYPE_F32) {
         const float* w_row = static_cast<const float*>(w_hh) + row * hidden;
-        for (int64_t j = lane; j < hidden; j += 32) {
-            sum += __ldg(&w_row[j]) * h[j];
+        const bool aligned4 = ((hidden & 3) == 0) &&
+                              ((reinterpret_cast<uintptr_t>(w_row) & 15) == 0) &&
+                              ((reinterpret_cast<uintptr_t>(h) & 15) == 0);
+        if (aligned4) {
+            const int64_t n4 = hidden >> 2;
+            const float4* w_f4 = reinterpret_cast<const float4*>(w_row);
+            const float4* h_f4 = reinterpret_cast<const float4*>(h);
+            for (int64_t j = lane; j < n4; j += 32) {
+                const float4 wv = __ldg(&w_f4[j]);
+                const float4 hv = UseLdgH ? __ldg(&h_f4[j]) : h_f4[j];
+                sum += wv.x * hv.x + wv.y * hv.y + wv.z * hv.z + wv.w * hv.w;
+            }
+        } else {
+            for (int64_t j = lane; j < hidden; j += 32) {
+                const float hv = UseLdgH ? __ldg(&h[j]) : h[j];
+                sum += __ldg(&w_row[j]) * hv;
+            }
         }
     } else if constexpr (WeightType == GGML_TYPE_F16) {
         const half* w_row = static_cast<const half*>(w_hh) + row * hidden;
-        for (int64_t j = lane; j < hidden; j += 32) {
-            sum += __half2float(__ldg(&w_row[j])) * h[j];
+        const bool aligned2 = ((hidden & 1) == 0) &&
+                              ((reinterpret_cast<uintptr_t>(w_row) & 3) == 0) &&
+                              ((reinterpret_cast<uintptr_t>(h) & 7) == 0);
+        if (aligned2) {
+            const int64_t n2 = hidden >> 1;
+            const half2* w_h2 = reinterpret_cast<const half2*>(w_row);
+            const float2* h_f2 = reinterpret_cast<const float2*>(h);
+            for (int64_t j = lane; j < n2; j += 32) {
+                const float2 wv = __half22float2(__ldg(&w_h2[j]));
+                const float2 hv = UseLdgH ? __ldg(&h_f2[j]) : h_f2[j];
+                sum += wv.x * hv.x + wv.y * hv.y;
+            }
+        } else {
+            for (int64_t j = lane; j < hidden; j += 32) {
+                const float hv = UseLdgH ? __ldg(&h[j]) : h[j];
+                sum += __half2float(__ldg(&w_row[j])) * hv;
+            }
         }
     } else if constexpr (WeightType == GGML_TYPE_BF16) {
         const uint16_t* w_row = static_cast<const uint16_t*>(w_hh) + row * hidden;
         for (int64_t j = lane; j < hidden; j += 32) {
-            sum += recurrent_bf16_to_f32(__ldg(&w_row[j])) * h[j];
+            const float hv = UseLdgH ? __ldg(&h[j]) : h[j];
+            sum += recurrent_bf16_to_f32(__ldg(&w_row[j])) * hv;
         }
     } else if constexpr (WeightType == GGML_TYPE_Q4_0) {
         const int64_t blocks_per_row = hidden / QK4_0;
@@ -118,15 +153,18 @@ __device__ inline float recurrent_dot_row_warp(const void* w_hh, int64_t row, co
             const block_q4_0& blk = blocks[bi];
             const uint8_t packed = __ldg(&blk.qs[lane & 15]);
             const int q = ((lane < 16) ? (packed & 0x0f) : (packed >> 4)) - 8;
-            sum += __half2float(blk.d) * static_cast<float>(q) * h[bi * QK4_0 + lane];
+            const int64_t h_idx = bi * QK4_0 + lane;
+            const float hv = UseLdgH ? __ldg(&h[h_idx]) : h[h_idx];
+            sum += __half2float(__ldg(&blk.d)) * static_cast<float>(q) * hv;
         }
     } else if constexpr (WeightType == GGML_TYPE_Q8_0) {
         const int64_t blocks_per_row = hidden / QK8_0;
         const block_q8_0* blocks = static_cast<const block_q8_0*>(w_hh) + row * blocks_per_row;
         for (int64_t bi = 0; bi < blocks_per_row; ++bi) {
             const block_q8_0& blk = blocks[bi];
-            sum += __half2float(blk.d) * static_cast<float>(__ldg(&blk.qs[lane])) *
-                   h[bi * QK8_0 + lane];
+            const int64_t h_idx = bi * QK8_0 + lane;
+            const float hv = UseLdgH ? __ldg(&h[h_idx]) : h[h_idx];
+            sum += __half2float(__ldg(&blk.d)) * static_cast<float>(__ldg(&blk.qs[lane])) * hv;
         }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -276,6 +314,148 @@ __global__ void lstm_recurrence_kernel(const float* gates_x, const void* w_hh, c
     }
 }
 
+__global__ void recurrent_init_state_kernel(const float* h0, bool h0_batched,
+                                            const float* c0, bool c0_batched,
+                                            float* h_buf, float* c_buf,
+                                            int64_t hidden, int64_t batch) {
+    const int64_t b = static_cast<int64_t>(blockIdx.y);
+    if (b >= batch) {
+        return;
+    }
+    const int64_t j = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (j >= hidden) {
+        return;
+    }
+    const int64_t dst_idx = b * hidden + j;
+    h_buf[dst_idx] = h0 ? h0[(h0_batched ? b * hidden : 0) + j] : 0.0f;
+    if (c_buf) {
+        c_buf[dst_idx] = c0 ? c0[(c0_batched ? b * hidden : 0) + j] : 0.0f;
+    }
+}
+
+// Multi-block warp-per-row GEMV: 8 warps/block (256 threads), grid = (ceil(gate_rows/8), batch).
+// When UseSmemH is true, h_buf[b, :] is staged in shared memory once per block and read without __ldg().
+template <ggml_type WeightType, bool UseSmemH>
+__global__ void recurrent_gemv_step_kernel(const void* w_hh, const float* h_buf,
+                                           const float* b_hh, float* rh_buf,
+                                           int64_t hidden, int64_t gate_rows) {
+    extern __shared__ float s_h[];
+    constexpr int warps_per_block = 8;
+    const int64_t b = static_cast<int64_t>(blockIdx.y);
+    const float* h_global = h_buf + b * hidden;
+    const float* h_ptr = h_global;
+    if constexpr (UseSmemH) {
+        for (int64_t j = threadIdx.x; j < hidden; j += blockDim.x) {
+            s_h[j] = __ldg(&h_global[j]);
+        }
+        __syncthreads();
+        h_ptr = s_h;
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * warps_per_block + warp;
+    if (row >= gate_rows) {
+        return;
+    }
+    const float dot = recurrent_dot_row_warp<WeightType, !UseSmemH>(w_hh, row, h_ptr, hidden, lane);
+    if (lane == 0) {
+        rh_buf[b * gate_rows + row] = (b_hh ? __ldg(&b_hh[row]) : 0.0f) + dot;
+    }
+}
+
+__global__ void gru_gate_update_kernel(const float* gates_x, const float* rh_buf,
+                                       const float* b_hh, float* h_buf, float* out,
+                                       int64_t hidden, int64_t steps, int64_t t) {
+    const int64_t b = static_cast<int64_t>(blockIdx.y);
+    const int64_t j = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (j >= hidden) {
+        return;
+    }
+    const int64_t gate_rows = 3 * hidden;
+    const float* gx = gates_x + (b * steps + t) * gate_rows;
+    const float* rh = rh_buf + b * gate_rows;
+    const float rh0 = rh[j] + (b_hh ? b_hh[j] : 0.0f);
+    const float rh1 = rh[hidden + j] + (b_hh ? b_hh[hidden + j] : 0.0f);
+    const float rh2 = rh[2 * hidden + j] + (b_hh ? b_hh[2 * hidden + j] : 0.0f);
+    const float r = recurrent_sigmoidf(gx[j] + rh0);
+    const float z = recurrent_sigmoidf(gx[hidden + j] + rh1);
+    const float n = tanhf(gx[2 * hidden + j] + r * rh2);
+    const int64_t h_idx = b * hidden + j;
+    const float h_new = (1.0f - z) * n + z * h_buf[h_idx];
+    h_buf[h_idx] = h_new;
+    out[(b * steps + t) * hidden + j] = h_new;
+}
+
+__global__ void lstm_gate_update_kernel(const float* gates_x, const float* rh_buf,
+                                        const float* b_hh, float* h_buf, float* c_buf,
+                                        float* out, int64_t hidden, int64_t steps, int64_t t) {
+    const int64_t b = static_cast<int64_t>(blockIdx.y);
+    const int64_t j = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (j >= hidden) {
+        return;
+    }
+    const int64_t gate_rows = 4 * hidden;
+    const float* gx = gates_x + (b * steps + t) * gate_rows;
+    const float* rh = rh_buf + b * gate_rows;
+    const float rh0 = rh[j] + (b_hh ? b_hh[j] : 0.0f);
+    const float rh1 = rh[hidden + j] + (b_hh ? b_hh[hidden + j] : 0.0f);
+    const float rh2 = rh[2 * hidden + j] + (b_hh ? b_hh[2 * hidden + j] : 0.0f);
+    const float rh3 = rh[3 * hidden + j] + (b_hh ? b_hh[3 * hidden + j] : 0.0f);
+    const float i = recurrent_sigmoidf(gx[j] + rh0);
+    const float f = recurrent_sigmoidf(gx[hidden + j] + rh1);
+    const float g = tanhf(gx[2 * hidden + j] + rh2);
+    const float o = recurrent_sigmoidf(gx[3 * hidden + j] + rh3);
+    const int64_t h_idx = b * hidden + j;
+    const float c_new = f * c_buf[h_idx] + i * g;
+    const float h_new = o * tanhf(c_new);
+    c_buf[h_idx] = c_new;
+    h_buf[h_idx] = h_new;
+    out[(b * steps + t) * hidden + j] = h_new;
+}
+
+template <ggml_type WeightType>
+static void launch_gemv_step(cudaStream_t stream, dim3 grid, int threads, size_t smem_bytes,
+                             bool use_smem_h, const void* w_hh, const float* h_buf,
+                             const float* b_hh, float* rh_buf, int64_t hidden, int64_t gate_rows) {
+    if (use_smem_h) {
+        recurrent_gemv_step_kernel<WeightType, true><<<grid, threads, smem_bytes, stream>>>(
+            w_hh, h_buf, b_hh, rh_buf, hidden, gate_rows);
+    } else {
+        recurrent_gemv_step_kernel<WeightType, false><<<grid, threads, 0, stream>>>(
+            w_hh, h_buf, b_hh, rh_buf, hidden, gate_rows);
+    }
+}
+
+static void dispatch_gemv_step(cudaStream_t stream, ggml_type wtype, dim3 grid, int threads,
+                               size_t smem_bytes, bool use_smem_h, const void* w_hh,
+                               const float* h_buf, const float* b_hh, float* rh_buf,
+                               int64_t hidden, int64_t gate_rows) {
+    switch (wtype) {
+        case GGML_TYPE_F32:
+            launch_gemv_step<GGML_TYPE_F32>(stream, grid, threads, smem_bytes, use_smem_h,
+                                            w_hh, h_buf, b_hh, rh_buf, hidden, gate_rows);
+            break;
+        case GGML_TYPE_F16:
+            launch_gemv_step<GGML_TYPE_F16>(stream, grid, threads, smem_bytes, use_smem_h,
+                                            w_hh, h_buf, b_hh, rh_buf, hidden, gate_rows);
+            break;
+        case GGML_TYPE_BF16:
+            launch_gemv_step<GGML_TYPE_BF16>(stream, grid, threads, smem_bytes, use_smem_h,
+                                             w_hh, h_buf, b_hh, rh_buf, hidden, gate_rows);
+            break;
+        case GGML_TYPE_Q4_0:
+            launch_gemv_step<GGML_TYPE_Q4_0>(stream, grid, threads, smem_bytes, use_smem_h,
+                                             w_hh, h_buf, b_hh, rh_buf, hidden, gate_rows);
+            break;
+        case GGML_TYPE_Q8_0:
+            launch_gemv_step<GGML_TYPE_Q8_0>(stream, grid, threads, smem_bytes, use_smem_h,
+                                             w_hh, h_buf, b_hh, rh_buf, hidden, gate_rows);
+            break;
+        default:
+            break;
+    }
+}
+
 template <ggml_type WeightType>
 static void dispatch_recurrence(cudaStream_t stream, bool lstm, unsigned int grid,
                                 int threads, size_t shared_bytes, const float* gates_x,
@@ -391,62 +571,172 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
         return false;
     }
 
-    const int64_t state_per_batch = (lstm ? 2 : 1) * hidden + gate_rows;
-    const bool use_global_state = hidden > 1024;
-    const size_t shared_bytes = use_global_state ? 0 : static_cast<size_t>(state_per_batch) * sizeof(float);
-    ops_cuda_alloc<float> global_state_buf(stream);
-    if (use_global_state) {
-        if (!global_state_buf.alloc(static_cast<size_t>(batch * state_per_batch))) {
-            return false;
-        }
-    }
-    float* global_state_ptr = use_global_state ? global_state_buf.get() : nullptr;
     const float* b_hh_ptr = b_hh ? static_cast<const float*>(b_hh->data) : nullptr;
     const float* h0_ptr = h0 ? static_cast<const float*>(h0->data) : nullptr;
     const float* c0_ptr = c0 ? static_cast<const float*>(c0->data) : nullptr;
     float* out_ptr = static_cast<float*>(node->data);
     ops_cuda_alloc<half> w_hh_half_buf(stream);
-    switch (w_hh->type) {
-        case GGML_TYPE_F32:
-            dispatch_recurrence<GGML_TYPE_F32>(stream, lstm, (unsigned)batch, threads, shared_bytes,
-                                               gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
-                                               c0_ptr, c0_batched, out_ptr, global_state_ptr, hidden,
-                                               steps, params.reverse);
-            break;
-        case GGML_TYPE_F16:
-            dispatch_recurrence<GGML_TYPE_F16>(stream, lstm, (unsigned)batch, threads, shared_bytes,
-                                               gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
-                                               c0_ptr, c0_batched, out_ptr, global_state_ptr, hidden,
-                                               steps, params.reverse);
-            break;
-        case GGML_TYPE_BF16:
-            dispatch_recurrence<GGML_TYPE_BF16>(stream, lstm, (unsigned)batch, threads, shared_bytes,
-                                                gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
-                                                c0_ptr, c0_batched, out_ptr, global_state_ptr, hidden,
-                                                steps, params.reverse);
-            break;
-        case GGML_TYPE_Q4_0:
-            dispatch_recurrence<GGML_TYPE_Q4_0>(stream, lstm, (unsigned)batch, threads, shared_bytes,
-                                                gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
-                                                c0_ptr, c0_batched, out_ptr, global_state_ptr, hidden,
-                                                steps, params.reverse);
-            break;
-        case GGML_TYPE_Q8_0:
-            dispatch_recurrence<GGML_TYPE_Q8_0>(stream, lstm, (unsigned)batch, threads, shared_bytes,
-                                                gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
-                                                c0_ptr, c0_batched, out_ptr, global_state_ptr, hidden,
-                                                steps, params.reverse);
-            break;
-        default: {
+
+    // Narrow fast path: many small independent sequences saturate SMs with 1 block/sequence.
+    if (batch >= 24 && hidden <= 256) {
+        const int64_t state_per_batch = (lstm ? 2 : 1) * hidden + gate_rows;
+        const size_t shared_bytes = static_cast<size_t>(state_per_batch) * sizeof(float);
+        switch (w_hh->type) {
+            case GGML_TYPE_F32:
+                dispatch_recurrence<GGML_TYPE_F32>(stream, lstm, (unsigned)batch, threads, shared_bytes,
+                                                   gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
+                                                   c0_ptr, c0_batched, out_ptr, nullptr, hidden,
+                                                   steps, params.reverse);
+                break;
+            case GGML_TYPE_F16:
+                dispatch_recurrence<GGML_TYPE_F16>(stream, lstm, (unsigned)batch, threads, shared_bytes,
+                                                   gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
+                                                   c0_ptr, c0_batched, out_ptr, nullptr, hidden,
+                                                   steps, params.reverse);
+                break;
+            case GGML_TYPE_BF16:
+                dispatch_recurrence<GGML_TYPE_BF16>(stream, lstm, (unsigned)batch, threads, shared_bytes,
+                                                    gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
+                                                    c0_ptr, c0_batched, out_ptr, nullptr, hidden,
+                                                    steps, params.reverse);
+                break;
+            case GGML_TYPE_Q4_0:
+                dispatch_recurrence<GGML_TYPE_Q4_0>(stream, lstm, (unsigned)batch, threads, shared_bytes,
+                                                    gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
+                                                    c0_ptr, c0_batched, out_ptr, nullptr, hidden,
+                                                    steps, params.reverse);
+                break;
+            case GGML_TYPE_Q8_0:
+                dispatch_recurrence<GGML_TYPE_Q8_0>(stream, lstm, (unsigned)batch, threads, shared_bytes,
+                                                    gates_x.get(), w_hh->data, b_hh_ptr, h0_ptr, h0_batched,
+                                                    c0_ptr, c0_batched, out_ptr, nullptr, hidden,
+                                                    steps, params.reverse);
+                break;
+            default: {
+                const half* w_hh_half = prepare_weight_half(w_hh, hidden, gate_rows, w_hh_half_buf, stream);
+                if (!w_hh_half) {
+                    return false;
+                }
+                dispatch_recurrence<GGML_TYPE_F16>(stream, lstm, (unsigned)batch, threads, shared_bytes,
+                                                   gates_x.get(), w_hh_half, b_hh_ptr, h0_ptr, h0_batched,
+                                                   c0_ptr, c0_batched, out_ptr, nullptr, hidden,
+                                                   steps, params.reverse);
+                break;
+            }
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // General default path: multi-block recurrence across all hidden sizes, batches, and weight types.
+    ops_cuda_alloc<float> h_buf(stream);
+    ops_cuda_alloc<float> c_buf(stream);
+    ops_cuda_alloc<float> rh_buf(stream);
+    if (!h_buf.alloc(static_cast<size_t>(batch * hidden)) ||
+        (lstm && !c_buf.alloc(static_cast<size_t>(batch * hidden))) ||
+        !rh_buf.alloc(static_cast<size_t>(batch * gate_rows))) {
+        return false;
+    }
+    const dim3 gate_grid(static_cast<unsigned int>((hidden + threads - 1) / threads),
+                         static_cast<unsigned int>(batch));
+    recurrent_init_state_kernel<<<gate_grid, threads, 0, stream>>>(
+        h0_ptr, h0_batched, c0_ptr, c0_batched, h_buf.get(), lstm ? c_buf.get() : nullptr,
+        hidden, batch);
+    if (cudaGetLastError() != cudaSuccess) {
+        return false;
+    }
+
+    if (batch >= 8 && cublas != nullptr) {
+        CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        if (w_hh->type == GGML_TYPE_F32) {
+            for (int64_t step = 0; step < steps; ++step) {
+                const int64_t t = params.reverse ? steps - 1 - step : step;
+                CUBLAS_CHECK(cublasGemmEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    (int)gate_rows, (int)batch, (int)hidden,
+                    &alpha,
+                    w_hh->data, CUDA_R_32F, (int)hidden,
+                    h_buf.get(), CUDA_R_32F, (int)hidden,
+                    &beta,
+                    rh_buf.get(), CUDA_R_32F, (int)gate_rows,
+                    CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+                if (lstm) {
+                    lstm_gate_update_kernel<<<gate_grid, threads, 0, stream>>>(
+                        gates_x.get(), rh_buf.get(), b_hh_ptr, h_buf.get(), c_buf.get(), out_ptr,
+                        hidden, steps, t);
+                } else {
+                    gru_gate_update_kernel<<<gate_grid, threads, 0, stream>>>(
+                        gates_x.get(), rh_buf.get(), b_hh_ptr, h_buf.get(), out_ptr,
+                        hidden, steps, t);
+                }
+            }
+        } else {
             const half* w_hh_half = prepare_weight_half(w_hh, hidden, gate_rows, w_hh_half_buf, stream);
             if (!w_hh_half) {
                 return false;
             }
-            dispatch_recurrence<GGML_TYPE_F16>(stream, lstm, (unsigned)batch, threads, shared_bytes,
-                                               gates_x.get(), w_hh_half, b_hh_ptr, h0_ptr, h0_batched,
-                                               c0_ptr, c0_batched, out_ptr, global_state_ptr, hidden,
-                                               steps, params.reverse);
-            break;
+            ops_cuda_alloc<half> h_half_buf(stream);
+            const int64_t h_count = batch * hidden;
+            if (!h_half_buf.alloc(static_cast<size_t>(h_count))) {
+                return false;
+            }
+            const int h_blocks = static_cast<int>(std::min<int64_t>((h_count + threads - 1) / threads, 4096));
+            for (int64_t step = 0; step < steps; ++step) {
+                const int64_t t = params.reverse ? steps - 1 - step : step;
+                recurrent_cast_f32_to_f16_kernel<<<h_blocks, threads, 0, stream>>>(
+                    h_buf.get(), h_half_buf.get(), h_count);
+                CUBLAS_CHECK(cublasGemmEx(
+                    cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    (int)gate_rows, (int)batch, (int)hidden,
+                    &alpha,
+                    w_hh_half, CUDA_R_16F, (int)hidden,
+                    h_half_buf.get(), CUDA_R_16F, (int)hidden,
+                    &beta,
+                    rh_buf.get(), CUDA_R_32F, (int)gate_rows,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                if (lstm) {
+                    lstm_gate_update_kernel<<<gate_grid, threads, 0, stream>>>(
+                        gates_x.get(), rh_buf.get(), b_hh_ptr, h_buf.get(), c_buf.get(), out_ptr,
+                        hidden, steps, t);
+                } else {
+                    gru_gate_update_kernel<<<gate_grid, threads, 0, stream>>>(
+                        gates_x.get(), rh_buf.get(), b_hh_ptr, h_buf.get(), out_ptr,
+                        hidden, steps, t);
+                }
+            }
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    ggml_type gemv_type = w_hh->type;
+    const void* gemv_w_hh = w_hh->data;
+    if (gemv_type != GGML_TYPE_F32 && gemv_type != GGML_TYPE_F16 &&
+        gemv_type != GGML_TYPE_BF16 && gemv_type != GGML_TYPE_Q4_0 &&
+        gemv_type != GGML_TYPE_Q8_0) {
+        const half* w_hh_half = prepare_weight_half(w_hh, hidden, gate_rows, w_hh_half_buf, stream);
+        if (!w_hh_half) {
+            return false;
+        }
+        gemv_type = GGML_TYPE_F16;
+        gemv_w_hh = w_hh_half;
+    }
+    const bool use_smem_h = hidden <= 4096;
+    const size_t gemv_smem = use_smem_h ? static_cast<size_t>(hidden) * sizeof(float) : 0;
+    const dim3 gemv_grid(static_cast<unsigned int>((gate_rows + 7) / 8),
+                         static_cast<unsigned int>(batch));
+    for (int64_t step = 0; step < steps; ++step) {
+        const int64_t t = params.reverse ? steps - 1 - step : step;
+        dispatch_gemv_step(stream, gemv_type, gemv_grid, threads, gemv_smem, use_smem_h,
+                           gemv_w_hh, h_buf.get(), b_hh_ptr, rh_buf.get(), hidden, gate_rows);
+        if (lstm) {
+            lstm_gate_update_kernel<<<gate_grid, threads, 0, stream>>>(
+                gates_x.get(), rh_buf.get(), nullptr, h_buf.get(), c_buf.get(), out_ptr,
+                hidden, steps, t);
+        } else {
+            gru_gate_update_kernel<<<gate_grid, threads, 0, stream>>>(
+                gates_x.get(), rh_buf.get(), nullptr, h_buf.get(), out_ptr,
+                hidden, steps, t);
         }
     }
     return cudaGetLastError() == cudaSuccess;

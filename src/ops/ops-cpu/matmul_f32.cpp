@@ -374,3 +374,29 @@ void ops_matmul_f32_tn_accumulate(
     }
 #endif
 }
+
+void ops_matmul_f32_nt(
+    int64_t m, int64_t n, int64_t k,
+    const float * A, const float * B, float * C, int n_threads
+) {
+#if defined(GGML_USE_BLAS)
+#if defined(GGML_BLAS_USE_MKL)
+    const int previous_threads = mkl_set_num_threads_local(n_threads);
+#endif
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
+                1.0f, A, static_cast<int>(k), B, static_cast<int>(k),
+                0.0f, C, static_cast<int>(n));
+#if defined(GGML_BLAS_USE_MKL)
+    mkl_set_num_threads_local(previous_threads);
+#endif
+#else
+    #pragma omp parallel for num_threads(n_threads) schedule(static)
+    for (int64_t row = 0; row < m; ++row) {
+        const float* a_row = A + row * k;
+        for (int64_t column = 0; column < n; ++column) {
+            C[row * n + column] = ops_vec_dot_f32(static_cast<int>(k), a_row, B + column * k);
+        }
+    }
+#endif
+}

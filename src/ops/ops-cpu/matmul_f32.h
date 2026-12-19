@@ -41,6 +41,14 @@ void ops_matmul_f32_tn(
     float * C,
     int n_threads);
 
+// C[m][n] = A[m][k] x B[n][k]^T, all row-major contiguous.
+void ops_matmul_f32_nt(
+    int64_t m, int64_t n, int64_t k,
+    const float * A,
+    const float * B,
+    float * C,
+    int n_threads);
+
 // C = A^T x B + beta * C, row-major contiguous.
 void ops_matmul_f32_tn_accumulate(
     int64_t m, int64_t n, int64_t k,

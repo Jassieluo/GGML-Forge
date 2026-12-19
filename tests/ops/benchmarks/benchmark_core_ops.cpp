@@ -95,11 +95,11 @@ void print_result(const std::string& backend_name, const std::string& label, dou
 
 void bench_recurrent(ggml_backend_t backend, const std::string& name, bool lstm,
                      int64_t input_dim, int64_t hidden, int64_t steps, ggml_type wtype,
-                     int iterations) {
+                     int iterations, int64_t batch = 1) {
     const int64_t gates = lstm ? 4 : 3;
     GraphCase gc;
     gc.context = ggml_init({16 * 1024 * 1024, nullptr, true});
-    ggml_tensor* x = ggml_new_tensor_3d(gc.context, GGML_TYPE_F32, input_dim, steps, 1);
+    ggml_tensor* x = ggml_new_tensor_3d(gc.context, GGML_TYPE_F32, input_dim, steps, batch);
     ggml_tensor* w_ih = ggml_new_tensor_2d(gc.context, wtype, input_dim, gates * hidden);
     ggml_tensor* w_hh = ggml_new_tensor_2d(gc.context, wtype, hidden, gates * hidden);
     ggml_tensor* b_ih = ggml_new_tensor_1d(gc.context, GGML_TYPE_F32, gates * hidden);
@@ -109,13 +109,14 @@ void bench_recurrent(ggml_backend_t backend, const std::string& name, bool lstm,
         : ggml_ops_gru(gc.context, x, w_ih, w_hh, b_ih, b_hh, nullptr, false, backend);
     const std::string label = std::string(lstm ? "LSTM" : "GRU") + " in=" +
         std::to_string(input_dim) + " h=" + std::to_string(hidden) + " T=" +
-        std::to_string(steps) + " " + ggml_type_name(wtype);
+        std::to_string(steps) + (batch > 1 ? (" B=" + std::to_string(batch)) : "") + " " +
+        ggml_type_name(wtype);
     if (!gc.output) {
         std::cout << name << " " << label << ": UNSUPPORTED\n";
         return;
     }
     gc.buffer = ggml_backend_alloc_ctx_tensors(gc.context, backend);
-    set_tensor_values(x, make_wave(static_cast<size_t>(input_dim * steps), 0.013f));
+    set_tensor_values(x, make_wave(static_cast<size_t>(input_dim * steps * batch), 0.013f));
     set_tensor_values(w_ih, make_wave(static_cast<size_t>(gates * hidden * input_dim), 0.007f));
     set_tensor_values(w_hh, make_wave(static_cast<size_t>(gates * hidden * hidden), 0.009f));
     set_tensor_values(b_ih, make_wave(static_cast<size_t>(gates * hidden), 0.03f, 0.05f));
@@ -280,6 +281,9 @@ int main(int argc, char** argv) {
         bench_recurrent(backend, name, true, 256, 256, 32, GGML_TYPE_Q4_0, 10);
         bench_recurrent(backend, name, true, 256, 1024, 32, GGML_TYPE_F32, 5);
         bench_recurrent(backend, name, true, 256, 1024, 32, GGML_TYPE_Q4_0, 5);
+        bench_recurrent(backend, name, false, 256, 1024, 32, GGML_TYPE_Q4_K, 5, 1);
+        bench_recurrent(backend, name, false, 256, 1024, 32, GGML_TYPE_F32, 5, 4);
+        bench_recurrent(backend, name, false, 256, 1024, 32, GGML_TYPE_Q4_K, 5, 8);
         bench_stft_istft(backend, name, 1024, 256, 16384, 2, 10);
         bench_norms(backend, name, 512, 256, 2, 30);
         bench_sample_dist(backend, name, 1024, 1, 50, 0.9f, 10);
