@@ -26,6 +26,7 @@ template <int GateCount>
 class RecurrentGateUpdateSYCLKernel;
 template <int WeightType>
 class RecurrentGemvSYCLKernel;
+class RecurrentGemvF32Batch4SYCLKernel;
 
 // Sequence-level fused GRU / LSTM (torch.nn gate order; see
 // contracts/recurrent.h). Phase 1 uses oneMKL F32 GEMM to project all batch * steps
@@ -37,10 +38,11 @@ class RecurrentGemvSYCLKernel;
 //     hidden / large batch corner (batch >= 32 && hidden <= 256), where one WG
 //     per sequence already fills the machine and the local-memory state fits.
 //   * The generic path keeps h / c / rh in pool-allocated global memory, so any
-//     hidden size (including > 1024) and any batch works. batch >= 8 uses oneMKL
-//     GEMM once per step; batch < 8 uses a multi-work-group sub-group GEMV that
-//     covers the whole gate-row range. Both are followed by a light gate-update
-//     kernel that applies the bias and writes the new state.
+//     hidden size (including > 1024) and any batch works. batch >= 4 uses oneMKL
+//     GEMM once per step (batch == 4 uses a multi-batch sub-group GEMV that
+//     loads each weight row once); batch < 4 uses the single-batch sub-group
+//     GEMV. Both are followed by a light gate-update kernel that applies the
+//     bias and writes the new state.
 
 static inline float recurrent_sigmoidf(float value) {
     return 1.0f / (1.0f + ::sycl::exp(-value));
@@ -97,8 +99,9 @@ static inline float recurrent_dot_row_sg(const void* w_hh, int64_t row, const HV
     return ::sycl::reduce_over_group(sg, sum, ::sycl::plus<float>());
 }
 
-static bool decode_weight_2d_to_f32_sycl(::sycl::queue* queue, const ggml_tensor* w,
-                                         float* dst, int64_t cols, int64_t rows) {
+static bool decode_weight_2d_to_f32_sycl(ggml_backend_t backend, ::sycl::queue* queue,
+                                         const ggml_tensor* w, float* dst,
+                                         int64_t cols, int64_t rows) {
     const int64_t count = cols * rows;
     if (w->type == GGML_TYPE_F16) {
         const ::sycl::half* src = static_cast<const ::sycl::half*>(w->data);
@@ -120,6 +123,11 @@ static bool decode_weight_2d_to_f32_sycl(::sycl::queue* queue, const ggml_tensor
                     dst[idx] = recurrent_bf16_to_f32(src[idx]);
                 });
         });
+        return true;
+    }
+    // Prefer the ggml-sycl row dequantizers (wide, block-cooperative kernels):
+    // the per-element conv-weight walkers above are notably slow for K-quants.
+    if (ggml_ops_ext_bridge_sycl_dequantize(backend, w, dst, GGML_TYPE_F32)) {
         return true;
     }
 #define OPS_SYCL_RECURRENT_DEQUANT_CASE(GGML_T)                                             \
@@ -491,6 +499,65 @@ static void launch_recurrent_gemv(::sycl::queue* queue, const void* w_hh, const 
     });
 }
 
+// F32 / batch==4: one sub-group per gate row accumulates all four batch
+// columns together so each weight is loaded once (instead of four times).
+static void launch_recurrent_gemv_f32_batch4(::sycl::queue* queue, const float* w_hh,
+                                             const float* h_buf, float* rh_buf,
+                                             int64_t hidden, int64_t gate_rows) {
+    constexpr size_t local_size = 256;
+    constexpr size_t subgroup_size = 32;
+    constexpr int64_t sgs_per_wg = static_cast<int64_t>(local_size / subgroup_size);
+    const int64_t row_blocks = (gate_rows + sgs_per_wg - 1) / sgs_per_wg;
+    queue->submit([&](::sycl::handler& handler) {
+        handler.parallel_for<RecurrentGemvF32Batch4SYCLKernel>(
+            ::sycl::nd_range<1>(static_cast<size_t>(row_blocks) * local_size, local_size),
+            [=](::sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(subgroup_size)]] {
+                const ::sycl::sub_group sg = item.get_sub_group();
+                const int64_t row = static_cast<int64_t>(item.get_group_linear_id()) * sgs_per_wg +
+                                    static_cast<int64_t>(sg.get_group_linear_id());
+                if (row >= gate_rows) return;
+                const int64_t lane = static_cast<int64_t>(sg.get_local_linear_id());
+                const int64_t sg_size = static_cast<int64_t>(sg.get_local_range()[0]);
+                const float* w_row = w_hh + row * hidden;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                if ((hidden & 3) == 0) {
+                    const auto* w4 = reinterpret_cast<const ::sycl::vec<float, 4>*>(w_row);
+                    const auto* h0 = reinterpret_cast<const ::sycl::vec<float, 4>*>(h_buf);
+                    const int64_t n4 = hidden >> 2;
+                    for (int64_t i = lane; i < n4; i += sg_size) {
+                        const auto wv = w4[i];
+                        const auto a0 = h0[i];
+                        const auto a1 = h0[n4 + i];
+                        const auto a2 = h0[2 * n4 + i];
+                        const auto a3 = h0[3 * n4 + i];
+                        s0 += wv[0] * a0[0] + wv[1] * a0[1] + wv[2] * a0[2] + wv[3] * a0[3];
+                        s1 += wv[0] * a1[0] + wv[1] * a1[1] + wv[2] * a1[2] + wv[3] * a1[3];
+                        s2 += wv[0] * a2[0] + wv[1] * a2[1] + wv[2] * a2[2] + wv[3] * a2[3];
+                        s3 += wv[0] * a3[0] + wv[1] * a3[1] + wv[2] * a3[2] + wv[3] * a3[3];
+                    }
+                } else {
+                    for (int64_t j = lane; j < hidden; j += sg_size) {
+                        const float wv = w_row[j];
+                        s0 += wv * h_buf[j];
+                        s1 += wv * h_buf[hidden + j];
+                        s2 += wv * h_buf[2 * hidden + j];
+                        s3 += wv * h_buf[3 * hidden + j];
+                    }
+                }
+                s0 = ::sycl::reduce_over_group(sg, s0, ::sycl::plus<float>());
+                s1 = ::sycl::reduce_over_group(sg, s1, ::sycl::plus<float>());
+                s2 = ::sycl::reduce_over_group(sg, s2, ::sycl::plus<float>());
+                s3 = ::sycl::reduce_over_group(sg, s3, ::sycl::plus<float>());
+                if (lane == 0) {
+                    rh_buf[row] = s0;
+                    rh_buf[gate_rows + row] = s1;
+                    rh_buf[2 * gate_rows + row] = s2;
+                    rh_buf[3 * gate_rows + row] = s3;
+                }
+            });
+    });
+}
+
 static bool launch_recurrent_gemv_default(ggml_backend_t backend, ::sycl::queue* queue,
                                           const ggml_tensor* w_hh, const float* h_buf,
                                           float* rh_buf, int64_t hidden, int64_t gate_rows,
@@ -518,6 +585,11 @@ static bool launch_recurrent_gemv_default(ggml_backend_t backend, ::sycl::queue*
     ops_sycl_pool_alloc<::sycl::half> w_hh_half_buf(backend);
     if (!w_hh_half_buf.alloc(static_cast<size_t>(hidden * gate_rows))) {
         return false;
+    }
+    if (ggml_ops_ext_bridge_sycl_dequantize(backend, w_hh, w_hh_half_buf.get(), GGML_TYPE_F16)) {
+        launch_recurrent_gemv<GGML_TYPE_F16>(queue, w_hh_half_buf.get(), h_buf, rh_buf, hidden,
+                                             gate_rows, batch);
+        return true;
     }
     switch (w_hh->type) {
 #define OPS_SYCL_RECURRENT_DECODE_HALF_CASE(GGML_T)                                         \
@@ -573,24 +645,34 @@ static bool launch_recurrent_default(ggml_backend_t backend, ::sycl::queue* queu
                                            nullptr, false, hidden, batch);
     }
 
-    if (batch >= 8) {
+    if (batch >= 4) {
         ops_sycl_pool_alloc<float> w_hh_f32_buf(backend);
         const float* w_hh_f32 = static_cast<const float*>(w_hh->data);
         if (w_hh->type != GGML_TYPE_F32) {
             if (!w_hh_f32_buf.alloc(static_cast<size_t>(hidden * gate_rows))) {
                 return false;
             }
-            if (!decode_weight_2d_to_f32_sycl(queue, w_hh, w_hh_f32_buf.get(), hidden, gate_rows)) {
+            if (!decode_weight_2d_to_f32_sycl(backend, queue, w_hh, w_hh_f32_buf.get(), hidden, gate_rows)) {
                 return false;
             }
             w_hh_f32 = w_hh_f32_buf.get();
         }
+        const bool use_batch4_gemv = batch == 4;
         for (int64_t step = 0; step < steps; ++step) {
             const int64_t t = reverse ? steps - 1 - step : step;
-            oneapi::mkl::blas::column_major::gemm(
-                *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
-                gate_rows, batch, hidden, 1.0f, w_hh_f32, hidden,
-                h_buf.get(), hidden, 0.0f, rh_buf.get(), gate_rows);
+            if (use_batch4_gemv) {
+                for (int64_t c = 0; c < batch; c += 4) {
+                    launch_recurrent_gemv_f32_batch4(queue, w_hh_f32,
+                                                     h_buf.get() + c * hidden,
+                                                     rh_buf.get() + c * gate_rows,
+                                                     hidden, gate_rows);
+                }
+            } else {
+                oneapi::mkl::blas::column_major::gemm(
+                    *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+                    gate_rows, batch, hidden, 1.0f, w_hh_f32, hidden,
+                    h_buf.get(), hidden, 0.0f, rh_buf.get(), gate_rows);
+            }
             if (lstm) {
                 launch_recurrent_gate_update<4>(queue, gates_x, rh_buf.get(), b_hh, h_buf.get(),
                                                 c_buf.get(), out, hidden, steps, batch, t);
@@ -656,7 +738,7 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
             if (!w_ih_f32_buf.alloc(static_cast<size_t>(input_dim * gate_rows))) {
                 return false;
             }
-            if (!decode_weight_2d_to_f32_sycl(queue, w_ih, w_ih_f32_buf.get(),
+            if (!decode_weight_2d_to_f32_sycl(backend, queue, w_ih, w_ih_f32_buf.get(),
                                               input_dim, gate_rows)) {
                 return false;
             }
@@ -711,7 +793,7 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
                     if (!w_hh_f32_buf.alloc(static_cast<size_t>(hidden * gate_rows))) {
                         return false;
                     }
-                    if (!decode_weight_2d_to_f32_sycl(queue, w_hh, w_hh_f32_buf.get(),
+                    if (!decode_weight_2d_to_f32_sycl(backend, queue, w_hh, w_hh_f32_buf.get(),
                                                       hidden, gate_rows)) {
                         return false;
                     }

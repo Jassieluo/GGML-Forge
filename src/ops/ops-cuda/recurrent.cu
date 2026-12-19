@@ -17,11 +17,14 @@ namespace cuda {
 //      - Narrow fast path (batch >= 24 && hidden <= 256): one block per batch
 //        sequence in shared memory with zero inter-step kernel launch overhead.
 //      - General default path (all other shapes/batches/weight types):
-//        * batch >= 8 with cuBLAS: per-step cuBLAS GEMM (F32 or FP16 tensor
+//        * batch >= 4 with cuBLAS: per-step cuBLAS GEMM (F32 or FP16 tensor
 //          core for non-F32 weights prepared once) + elementwise gate update.
-//        * batch < 8 or no cuBLAS: per-step multi-block warp-per-row GEMV
-//          saturating all SMs (direct F32/F16/BF16/Q4_0/Q8_0, or half-decoded
-//          once for remaining quant types) + elementwise gate update.
+//          F32 / batch == 4 uses a multi-batch warp GEMV that loads each
+//          weight row once across the four sequences.
+//        * batch < 4 or no cuBLAS: per-step multi-block warp-per-row GEMV
+//          saturating all SMs (direct F32/F16/BF16/Q8_0, or half-decoded
+//          once for remaining quant types including Q4_0) + elementwise gate
+//          update.
 
 __device__ inline float recurrent_sigmoidf(float value) {
     return 1.0f / (1.0f + expf(-value));
@@ -363,6 +366,68 @@ __global__ void recurrent_gemv_step_kernel(const void* w_hh, const float* h_buf,
     }
 }
 
+// F32 / batch==4 fast path: one warp per gate row computes all four batch
+// columns together, so every weight is loaded once instead of four times.
+template <bool UseSmemH>
+__global__ void recurrent_gemv_step_f32_batch4_kernel(const float* w_hh, const float* h_buf,
+                                                      const float* b_hh, float* rh_buf,
+                                                      int64_t hidden, int64_t gate_rows) {
+    extern __shared__ float s_h[];
+    const float* h_ptr = h_buf;
+    if constexpr (UseSmemH) {
+        for (int64_t i = threadIdx.x; i < 4 * hidden; i += blockDim.x) {
+            s_h[i] = __ldg(&h_buf[i]);
+        }
+        __syncthreads();
+        h_ptr = s_h;
+    }
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+    if (row >= gate_rows) {
+        return;
+    }
+    const float* w_row = w_hh + row * hidden;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if ((hidden & 3) == 0) {
+        const int64_t n4 = hidden >> 2;
+        const float4* w4 = reinterpret_cast<const float4*>(w_row);
+        const float4* h4 = reinterpret_cast<const float4*>(h_ptr);
+        for (int64_t j = lane; j < n4; j += 32) {
+            const float4 wv = __ldg(&w4[j]);
+            const float4 h0 = h4[j];
+            const float4 h1 = h4[n4 + j];
+            const float4 h2 = h4[2 * n4 + j];
+            const float4 h3 = h4[3 * n4 + j];
+            s0 += wv.x * h0.x + wv.y * h0.y + wv.z * h0.z + wv.w * h0.w;
+            s1 += wv.x * h1.x + wv.y * h1.y + wv.z * h1.z + wv.w * h1.w;
+            s2 += wv.x * h2.x + wv.y * h2.y + wv.z * h2.z + wv.w * h2.w;
+            s3 += wv.x * h3.x + wv.y * h3.y + wv.z * h3.z + wv.w * h3.w;
+        }
+    } else {
+        for (int64_t j = lane; j < hidden; j += 32) {
+            const float wv = __ldg(&w_row[j]);
+            s0 += wv * h_ptr[j];
+            s1 += wv * h_ptr[hidden + j];
+            s2 += wv * h_ptr[2 * hidden + j];
+            s3 += wv * h_ptr[3 * hidden + j];
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        s0 += __shfl_down_sync(0xffffffff, s0, offset);
+        s1 += __shfl_down_sync(0xffffffff, s1, offset);
+        s2 += __shfl_down_sync(0xffffffff, s2, offset);
+        s3 += __shfl_down_sync(0xffffffff, s3, offset);
+    }
+    if (lane == 0) {
+        const float bias = b_hh ? __ldg(&b_hh[row]) : 0.0f;
+        rh_buf[row] = bias + s0;
+        rh_buf[gate_rows + row] = bias + s1;
+        rh_buf[2 * gate_rows + row] = bias + s2;
+        rh_buf[3 * gate_rows + row] = bias + s3;
+    }
+}
+
 __global__ void gru_gate_update_kernel(const float* gates_x, const float* rh_buf,
                                        const float* b_hh, float* h_buf, float* out,
                                        int64_t hidden, int64_t steps, int64_t t) {
@@ -645,7 +710,30 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
         return false;
     }
 
-    if (batch >= 8 && cublas != nullptr) {
+    // F32 / batch==4: one warp per gate row reuses each weight across all four
+    // sequences (the plain warp-per-row GEMV re-reads W_hh once per batch).
+    if (batch == 4 && w_hh->type == GGML_TYPE_F32 && hidden <= 2048) {
+        const dim3 batched_grid(static_cast<unsigned int>((gate_rows + 7) / 8));
+        const size_t batched_smem = static_cast<size_t>(4 * hidden) * sizeof(float);
+        for (int64_t step = 0; step < steps; ++step) {
+            const int64_t t = params.reverse ? steps - 1 - step : step;
+            recurrent_gemv_step_f32_batch4_kernel<true><<<batched_grid, threads, batched_smem, stream>>>(
+                static_cast<const float*>(w_hh->data), h_buf.get(), b_hh_ptr, rh_buf.get(),
+                hidden, gate_rows);
+            if (lstm) {
+                lstm_gate_update_kernel<<<gate_grid, threads, 0, stream>>>(
+                    gates_x.get(), rh_buf.get(), nullptr, h_buf.get(), c_buf.get(), out_ptr,
+                    hidden, steps, t);
+            } else {
+                gru_gate_update_kernel<<<gate_grid, threads, 0, stream>>>(
+                    gates_x.get(), rh_buf.get(), nullptr, h_buf.get(), out_ptr,
+                    hidden, steps, t);
+            }
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    if (batch >= 4 && cublas != nullptr) {
         CUBLAS_CHECK(cublasSetStream(cublas, stream));
         const float alpha = 1.0f;
         const float beta = 0.0f;
@@ -712,8 +800,7 @@ static bool launch_recurrent(ggml_backend_t backend, ggml_tensor* node, bool lst
     ggml_type gemv_type = w_hh->type;
     const void* gemv_w_hh = w_hh->data;
     if (gemv_type != GGML_TYPE_F32 && gemv_type != GGML_TYPE_F16 &&
-        gemv_type != GGML_TYPE_BF16 && gemv_type != GGML_TYPE_Q4_0 &&
-        gemv_type != GGML_TYPE_Q8_0) {
+        gemv_type != GGML_TYPE_BF16 && gemv_type != GGML_TYPE_Q8_0) {
         const half* w_hh_half = prepare_weight_half(w_hh, hidden, gate_rows, w_hh_half_buf, stream);
         if (!w_hh_half) {
             return false;
