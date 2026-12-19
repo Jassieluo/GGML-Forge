@@ -196,8 +196,9 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
     const bool quantized_cache =
         k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_Q8_0 ||
         v->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q8_0;
-    if (!attn_w && !valid_length_d && quantized_cache && seq_len_q <= 8 &&
-        head_dim <= 128) {
+    const bool f16_cache = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+    if (!attn_w && !valid_length_d && (quantized_cache || f16_cache) &&
+        seq_len_q <= 8 && head_dim <= 128) {
       // Quantized decode: split the KV range across work-groups (each a
       // 32-lane sub-group) so the device has enough parallelism, then merge
       // the partial online-softmax states in a second pass.

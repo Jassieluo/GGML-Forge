@@ -117,7 +117,7 @@ struct ggml_tensor *ggml_ops_attention(
   // for SYCL, where the F16 decode kernel measured slower than the cast path.
   const bool gpu_f16_cache =
       (is_cuda || is_sycl) && compressed_cache && !quantized_cache &&
-      (q->ne[1] > 8 || is_sycl);
+      q->ne[1] > 8;
   const bool gpu_quantized_prefill =
       (is_cuda || is_sycl) && quantized_cache && q->ne[1] > 8;
   if (backend && !attn_w && !valid_length && !dependency && q->type == GGML_TYPE_F32 &&

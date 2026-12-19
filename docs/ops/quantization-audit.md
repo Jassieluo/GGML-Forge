@@ -111,6 +111,17 @@ F32 even though the F32 path has no conversion at all:
   once per (batch, channel). Fused 1.56 -> 0.18 ms (5.9x faster than the
   composed graph). Correctness tests pass for F32/F16 on CPU/CUDA/SYCL.
 
+## F16 KV attention decode (after the quantized work)
+
+The quantized decode split-KV kernels are generic over KType/VType via
+`attention_load`, but the gates only enabled them for quantized caches. F16
+KV caches fell into the old paths: CUDA F16 decode used cast-to-F32, and SYCL
+used the same cast path. Enable the split-KV decode for F16 caches too
+(CUDA: 47 -> 44 us mean, min 36 us; SYCL: ~560 -> ~445 us; max_error ~6-8e-8)
+and keep the cast path for CUDA/SYCL F16 prefill and for SYCL F16 prefill.
+F16 prefill continues to use the cast-to-F32 composed path where it is
+faster.
+
 ## Known remaining gaps
 
 - GPU quantized convolution is also slower than F32 on the dev machine: CUDA
