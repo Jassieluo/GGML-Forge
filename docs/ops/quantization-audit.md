@@ -122,6 +122,14 @@ and keep the cast path for CUDA/SYCL F16 prefill and for SYCL F16 prefill.
 F16 prefill continues to use the cast-to-F32 composed path where it is
 faster.
 
+## CPU attention F16 decode (streaming)
+
+`compute_attention_streaming` had vectorized paths only for F32 and
+quantized K/V; F16 K/V went through the scalar per-element `attention_row_value`
+loop. Add AVX2 F16C dot/accumulate paths (`attention_dot_f16_avx2` and a
+vector V accumulate) and use the hardware F16 row converter for the F16
+prefill dequant block. CPU decode f16 ~30 -> ~25 us (now at or below f32).
+
 ## Known remaining gaps
 
 - GPU quantized convolution is also slower than F32 on the dev machine: CUDA

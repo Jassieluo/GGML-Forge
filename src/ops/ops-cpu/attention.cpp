@@ -31,6 +31,20 @@ static inline float attention_row_value(ggml_type type, const void* row, int64_t
     return ops_cpu_f16_to_f32(block.d) * value;
 }
 
+#if defined(__AVX2__)
+static inline float attention_dot_f16_avx2(const ggml_fp16_t* k_row, const float* q_row, int64_t head_dim) {
+    __m256 sum = _mm256_setzero_ps();
+    int64_t d = 0;
+    for (; d + 8 <= head_dim; d += 8) {
+        sum = _mm256_fmadd_ps(_mm256_loadu_ps(q_row + d),
+                              _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k_row + d))), sum);
+    }
+    float dot = horizontal_sum_avx2(sum);
+    for (; d < head_dim; ++d) dot += q_row[d] * ops_cpu_f16_to_f32(k_row[d]);
+    return dot;
+}
+#endif
+
 static void compute_attention_streaming(
     const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v,
     const ggml_tensor* bias, ggml_tensor* dst, float scale, int omp_threads
@@ -70,6 +84,16 @@ static void compute_attention_streaming(
                     } else if (q->type == GGML_TYPE_F32 &&
                                (k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_Q8_0)) {
                         dot = dot_quantized_row_avx2(k->type, k_row, reinterpret_cast<const float*>(q_row), head_dim);
+                    } else if (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16) {
+#if defined(__AVX2__)
+                        dot = attention_dot_f16_avx2(reinterpret_cast<const ggml_fp16_t*>(k_row),
+                                                     reinterpret_cast<const float*>(q_row), head_dim);
+#else
+                        for (int64_t d = 0; d < head_dim; ++d) {
+                            dot += reinterpret_cast<const float*>(q_row)[d] *
+                                   attention_row_value(GGML_TYPE_F16, k_row, d);
+                        }
+#endif
                     } else {
                         for (int64_t d = 0; d < head_dim; ++d) {
                             dot += attention_row_value(q->type, q_row, d) * attention_row_value(k->type, k_row, d);
@@ -118,6 +142,20 @@ static void compute_attention_streaming(
 #endif
                         for (; i < head_dim; ++i) {
                             accumulator[i] += current_scale * reinterpret_cast<const float*>(v_row)[i];
+                        }
+                    } else if (v->type == GGML_TYPE_F16) {
+                        int64_t i = 0;
+#if defined(__AVX2__)
+                        const __m256 current = _mm256_set1_ps(current_scale);
+                        const ggml_fp16_t* values = reinterpret_cast<const ggml_fp16_t*>(v_row);
+                        for (; i <= head_dim - 8; i += 8) {
+                            _mm256_storeu_ps(accumulator + i, _mm256_fmadd_ps(
+                                current, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(values + i))),
+                                _mm256_loadu_ps(accumulator + i)));
+                        }
+#endif
+                        for (; i < head_dim; ++i) {
+                            accumulator[i] += current_scale * attention_row_value(GGML_TYPE_F16, v_row, i);
                         }
                     } else {
                         for (int64_t i = 0; i < head_dim; ++i) {
@@ -361,8 +399,10 @@ bool ops_cpu_op_attention(ggml_backend_t backend, struct ggml_tensor* node) {
                     const char* k_row = static_cast<const char*>(k->data) + b * k->nb[3] + h * k->nb[2] + ik * k->nb[1];
                     const char* v_row = static_cast<const char*>(v->data) + b * v->nb[3] + h * v->nb[2] + ik * v->nb[1];
                     if (k->type == GGML_TYPE_F32) std::memcpy(dequantized_k.data() + row * head_dim, k_row, head_dim * sizeof(float));
+                    else if (k->type == GGML_TYPE_F16) ops_cpu_f16_to_f32_row(reinterpret_cast<const ggml_fp16_t*>(k_row), dequantized_k.data() + row * head_dim, head_dim);
                     else k_traits->to_float(k_row, dequantized_k.data() + row * head_dim, head_dim);
                     if (v->type == GGML_TYPE_F32) std::memcpy(dequantized_v.data() + row * head_dim, v_row, head_dim * sizeof(float));
+                    else if (v->type == GGML_TYPE_F16) ops_cpu_f16_to_f32_row(reinterpret_cast<const ggml_fp16_t*>(v_row), dequantized_v.data() + row * head_dim, head_dim);
                     else v_traits->to_float(v_row, dequantized_v.data() + row * head_dim, head_dim);
                 }
             }
