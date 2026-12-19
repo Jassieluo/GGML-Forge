@@ -163,7 +163,7 @@ class SourceEditor:
             return
         scope = self._function(function)
         body = self.text[scope.brace + 1:scope.end]
-        pattern = re.compile(rf"^(?P<indent>[ \t]*).*\b{re.escape(callee)}\s*\([^;]*\);[ \t]*$", re.MULTILINE)
+        pattern = re.compile(rf"^(?P<indent>[ \t]*)(?!//)[^\n]*\b{re.escape(callee)}\s*\([^;\n]*\);[ \t]*$", re.MULTILINE)
         matches = list(pattern.finditer(body))
         if not matches:
             raise BridgeConflict(f"{self.path}: no {callee} call statements in {function}")

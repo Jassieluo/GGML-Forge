@@ -469,6 +469,192 @@ void run_depthwise_conv_1d_test(ggml_backend_t backend, const std::string& backe
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     ggml_ops_ext::release_ops_hook();
+
+    // Large-group depthwise Conv1D F32 (matches w2v_bert groups=1024, kernel=31) with batch=2 and bias.
+    {
+        constexpr int64_t large_channels = 1024;
+        constexpr int64_t large_kernel = 31;
+        constexpr int64_t large_input_length = 64;
+        constexpr int64_t large_batch = 2;
+        constexpr int large_stride = 1;
+        constexpr int large_padding = 15;
+        constexpr int64_t large_output_length =
+            (large_input_length + 2 * large_padding - (large_kernel - 1) - 1) / large_stride + 1;
+
+        std::vector<float> large_weights(static_cast<size_t>(large_kernel * large_channels));
+        std::vector<float> large_input(static_cast<size_t>(large_input_length * large_channels * large_batch));
+        std::vector<float> large_bias(static_cast<size_t>(large_channels));
+        fill_random(large_weights.data(), large_weights.size(), -0.5f, 0.5f);
+        fill_random(large_input.data(), large_input.size(), -1.0f, 1.0f);
+        fill_random(large_bias.data(), large_bias.size(), -0.5f, 0.5f);
+
+        std::vector<float> large_ref(static_cast<size_t>(large_output_length * large_channels * large_batch), 0.0f);
+        for (int64_t n = 0; n < large_batch; ++n) {
+            for (int64_t c = 0; c < large_channels; ++c) {
+                for (int64_t ow = 0; ow < large_output_length; ++ow) {
+                    float sum = large_bias[static_cast<size_t>(c)];
+                    for (int64_t kw = 0; kw < large_kernel; ++kw) {
+                        const int64_t iw = ow * large_stride - large_padding + kw;
+                        if (iw >= 0 && iw < large_input_length) {
+                            const size_t x_idx = static_cast<size_t>(
+                                iw + large_input_length * (c + large_channels * n));
+                            const size_t w_idx = static_cast<size_t>(kw + large_kernel * c);
+                            sum += large_input[x_idx] * large_weights[w_idx];
+                        }
+                    }
+                    const size_t dst_idx = static_cast<size_t>(
+                        ow + large_output_length * (c + large_channels * n));
+                    large_ref[dst_idx] = sum;
+                }
+            }
+        }
+
+        ggml_context* large_ctx = ggml_init({16 * 1024 * 1024, nullptr, true});
+        ggml_tensor* lw = ggml_new_tensor_3d(large_ctx, GGML_TYPE_F32, large_kernel, 1, large_channels);
+        ggml_tensor* lx = ggml_new_tensor_3d(large_ctx, GGML_TYPE_F32, large_input_length, large_channels, large_batch);
+        ggml_tensor* lb = ggml_new_tensor_1d(large_ctx, GGML_TYPE_F32, large_channels);
+        ggml_ops_ext::acquire_ops_hook();
+        ggml_tensor* ldst = ggml_ops_conv_1d(
+            large_ctx, lw, lx, large_stride, large_padding, 1, large_channels, backend, lb);
+        ggml_backend_buffer_t large_buffer = ggml_backend_alloc_ctx_tensors(large_ctx, backend);
+        set_tensor_data(lw, large_weights.data(), large_weights.size());
+        set_tensor_data(lx, large_input.data(), large_input.size());
+        set_tensor_data(lb, large_bias.data(), large_bias.size());
+
+        ggml_cgraph* large_graph = ggml_new_graph(large_ctx);
+        ggml_build_forward_expand(large_graph, ldst);
+        ggml_ops_ext::ops_backend_graph_compute(backend, large_graph);
+
+        std::vector<float> large_out(large_ref.size());
+        get_tensor_data(ldst, large_out.data(), large_out.size());
+        verify_results(
+            "Depthwise Conv1D Large (1024ch k31 B2 Bias) F32 (" + backend_name + ")",
+            large_ref.data(), large_out.data(), large_out.size(), 1e-4f);
+
+        ggml_backend_buffer_free(large_buffer);
+        ggml_free(large_ctx);
+        ggml_ops_ext::release_ops_hook();
+    }
+
+    // Depthwise Conv1D F16 (weight + input + bias).
+    {
+        constexpr int64_t f16_channels = 64;
+        constexpr int64_t f16_kernel = 7;
+        constexpr int64_t f16_input_length = 33;
+        constexpr int f16_stride = 1;
+        constexpr int f16_padding = 3;
+        constexpr int64_t f16_output_length =
+            (f16_input_length + 2 * f16_padding - (f16_kernel - 1) - 1) / f16_stride + 1;
+
+        std::vector<float> f16_weights(static_cast<size_t>(f16_kernel * f16_channels));
+        std::vector<float> f16_input(static_cast<size_t>(f16_input_length * f16_channels));
+        std::vector<float> f16_bias(static_cast<size_t>(f16_channels));
+        fill_random(f16_weights.data(), f16_weights.size(), -1.0f, 1.0f);
+        fill_random(f16_input.data(), f16_input.size(), -1.0f, 1.0f);
+        fill_random(f16_bias.data(), f16_bias.size(), -0.5f, 0.5f);
+
+        for (float& v : f16_weights) v = ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+        for (float& v : f16_input) v = ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+        for (float& v : f16_bias) v = ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+
+        std::vector<float> f16_ref(static_cast<size_t>(f16_output_length * f16_channels), 0.0f);
+        for (int64_t c = 0; c < f16_channels; ++c) {
+            for (int64_t ow = 0; ow < f16_output_length; ++ow) {
+                float sum = f16_bias[static_cast<size_t>(c)];
+                for (int64_t kw = 0; kw < f16_kernel; ++kw) {
+                    const int64_t iw = ow * f16_stride - f16_padding + kw;
+                    if (iw >= 0 && iw < f16_input_length) {
+                        sum += f16_input[static_cast<size_t>(iw + f16_input_length * c)] *
+                               f16_weights[static_cast<size_t>(kw + f16_kernel * c)];
+                    }
+                }
+                f16_ref[static_cast<size_t>(ow + f16_output_length * c)] = sum;
+            }
+        }
+
+        ggml_context* f16_ctx = ggml_init({16 * 1024 * 1024, nullptr, true});
+        ggml_tensor* fw = ggml_new_tensor_3d(f16_ctx, GGML_TYPE_F16, f16_kernel, 1, f16_channels);
+        ggml_tensor* fx = ggml_new_tensor_3d(f16_ctx, GGML_TYPE_F16, f16_input_length, f16_channels, 1);
+        ggml_tensor* fb = ggml_new_tensor_1d(f16_ctx, GGML_TYPE_F16, f16_channels);
+        ggml_ops_ext::acquire_ops_hook();
+        ggml_tensor* fdst = ggml_ops_conv_1d(
+            f16_ctx, fw, fx, f16_stride, f16_padding, 1, f16_channels, backend, fb);
+        ggml_backend_buffer_t f16_buffer = ggml_backend_alloc_ctx_tensors(f16_ctx, backend);
+        set_tensor_data(fw, f16_weights.data(), f16_weights.size());
+        set_tensor_data(fx, f16_input.data(), f16_input.size());
+        set_tensor_data(fb, f16_bias.data(), f16_bias.size());
+
+        ggml_cgraph* f16_graph = ggml_new_graph(f16_ctx);
+        ggml_build_forward_expand(f16_graph, fdst);
+        ggml_ops_ext::ops_backend_graph_compute(backend, f16_graph);
+
+        std::vector<float> f16_out(f16_ref.size());
+        get_tensor_data(fdst, f16_out.data(), f16_out.size());
+        verify_results(
+            "Depthwise Conv1D F16 (" + backend_name + ")",
+            f16_ref.data(), f16_out.data(), f16_out.size(), 1e-2f);
+
+        ggml_backend_buffer_free(f16_buffer);
+        ggml_free(f16_ctx);
+        ggml_ops_ext::release_ops_hook();
+    }
+
+    // 1x1 Conv1D F32 shortcut path (batch=2, bias).
+    {
+        constexpr int64_t in_c = 64;
+        constexpr int64_t out_c = 128;
+        constexpr int64_t len = 32;
+        constexpr int64_t batch = 2;
+
+        std::vector<float> w_1x1(static_cast<size_t>(in_c * out_c));
+        std::vector<float> x_1x1(static_cast<size_t>(len * in_c * batch));
+        std::vector<float> b_1x1(static_cast<size_t>(out_c));
+        fill_random(w_1x1.data(), w_1x1.size(), -0.5f, 0.5f);
+        fill_random(x_1x1.data(), x_1x1.size(), -1.0f, 1.0f);
+        fill_random(b_1x1.data(), b_1x1.size(), -0.5f, 0.5f);
+
+        std::vector<float> ref_1x1(static_cast<size_t>(len * out_c * batch), 0.0f);
+        for (int64_t n = 0; n < batch; ++n) {
+            for (int64_t oc = 0; oc < out_c; ++oc) {
+                const float bias_val = b_1x1[static_cast<size_t>(oc)];
+                for (int64_t t = 0; t < len; ++t) {
+                    float sum = bias_val;
+                    for (int64_t ic = 0; ic < in_c; ++ic) {
+                        const size_t x_idx = static_cast<size_t>(t + len * (ic + in_c * n));
+                        const size_t w_idx = static_cast<size_t>(ic + in_c * oc);
+                        sum += x_1x1[x_idx] * w_1x1[w_idx];
+                    }
+                    const size_t dst_idx = static_cast<size_t>(t + len * (oc + out_c * n));
+                    ref_1x1[dst_idx] = sum;
+                }
+            }
+        }
+
+        ggml_context* c1_ctx = ggml_init({16 * 1024 * 1024, nullptr, true});
+        ggml_tensor* c1w = ggml_new_tensor_3d(c1_ctx, GGML_TYPE_F32, 1, in_c, out_c);
+        ggml_tensor* c1x = ggml_new_tensor_3d(c1_ctx, GGML_TYPE_F32, len, in_c, batch);
+        ggml_tensor* c1b = ggml_new_tensor_1d(c1_ctx, GGML_TYPE_F32, out_c);
+        ggml_ops_ext::acquire_ops_hook();
+        ggml_tensor* c1dst = ggml_ops_conv_1d(c1_ctx, c1w, c1x, 1, 0, 1, 1, backend, c1b);
+        ggml_backend_buffer_t c1_buffer = ggml_backend_alloc_ctx_tensors(c1_ctx, backend);
+        set_tensor_data(c1w, w_1x1.data(), w_1x1.size());
+        set_tensor_data(c1x, x_1x1.data(), x_1x1.size());
+        set_tensor_data(c1b, b_1x1.data(), b_1x1.size());
+
+        ggml_cgraph* c1_graph = ggml_new_graph(c1_ctx);
+        ggml_build_forward_expand(c1_graph, c1dst);
+        ggml_ops_ext::ops_backend_graph_compute(backend, c1_graph);
+
+        std::vector<float> out_1x1(ref_1x1.size());
+        get_tensor_data(c1dst, out_1x1.data(), out_1x1.size());
+        verify_results(
+            "Conv1D 1x1 Shortcut (C64 K128 W32 B2 Bias) F32 (" + backend_name + ")",
+            ref_1x1.data(), out_1x1.data(), out_1x1.size(), 2e-3f);
+
+        ggml_backend_buffer_free(c1_buffer);
+        ggml_free(c1_ctx);
+        ggml_ops_ext::release_ops_hook();
+    }
 }
 
 void run_grouped_conv_transpose_1d_test(ggml_backend_t backend, const std::string& backend_name) {

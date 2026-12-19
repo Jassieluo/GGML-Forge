@@ -135,6 +135,99 @@ static void pack_weights_sycl(
     });
 }
 
+template <typename T>
+class DepthwiseConv1DKernel;
+
+template <typename T>
+static void launch_depthwise_conv_1d_sycl(
+    ::sycl::queue* q,
+    const T* x,
+    const T* w,
+    T* dst,
+    int64_t C,
+    int64_t K,
+    int64_t W,
+    int64_t OW,
+    int64_t kW,
+    int stride,
+    int padding,
+    int dilation,
+    int64_t N,
+    size_t nb_x0,
+    size_t nb_x1,
+    size_t nb_x2,
+    size_t nb_dst0,
+    size_t nb_dst1,
+    size_t nb_dst2
+) {
+    const int64_t total = N * K * OW;
+    constexpr int64_t local_size = 256;
+    const int64_t global_size = ((total + local_size - 1) / local_size) * local_size;
+    const int64_t c_out_per_group = K / C;
+    q->submit([&](::sycl::handler& cgh) {
+        cgh.parallel_for<DepthwiseConv1DKernel<T>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t idx = item.get_global_id(0);
+                if (idx >= total) return;
+
+                const int64_t ow = idx % OW;
+                const int64_t tmp = idx / OW;
+                const int64_t oc = tmp % K;
+                const int64_t n = tmp / K;
+
+                const int64_t ic = (c_out_per_group == 1) ? oc : (oc / c_out_per_group);
+                const T* w_row = w + oc * kW;
+                const char* x_base = reinterpret_cast<const char*>(x) + n * nb_x2 + ic * nb_x1;
+
+                float sum = 0.0f;
+                for (int64_t ik = 0; ik < kW; ++ik) {
+                    const int64_t iw = ow * stride - padding + ik * dilation;
+                    if (iw >= 0 && iw < W) {
+                        const T* px = reinterpret_cast<const T*>(x_base + iw * nb_x0);
+                        sum += static_cast<float>(*px) * static_cast<float>(w_row[ik]);
+                    }
+                }
+                T* pdst = reinterpret_cast<T*>(
+                    reinterpret_cast<char*>(dst) + n * nb_dst2 + oc * nb_dst1 + ow * nb_dst0);
+                *pdst = static_cast<T>(sum);
+            }
+        );
+    });
+}
+
+template <typename T>
+static bool try_launch_conv1d_1x1_sycl(
+    ::sycl::queue* q,
+    const T* x,
+    const T* w,
+    T* dst,
+    int64_t OW,
+    int64_t C,
+    int64_t K,
+    int64_t N
+) {
+    if (OW < 4 || K < 16 || C < 16) {
+        return false;
+    }
+    try {
+        for (int64_t n = 0; n < N; ++n) {
+            oneapi::mkl::blas::column_major::gemm(
+                *q,
+                oneapi::mkl::transpose::nontrans,
+                oneapi::mkl::transpose::nontrans,
+                OW, K, C,
+                T(1), x + n * (OW * C), OW,
+                w, C,
+                T(0), dst + n * (OW * K), OW
+            );
+        }
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 template <typename T_in, typename T_out, typename KernelName>
 static void launch_im2col_1d_sycl(
     ::sycl::queue* q,
@@ -441,68 +534,106 @@ bool ggml_sycl_op_conv_1d(
         w_d_actual = transposed_w_f16.get();
     }
 
-    const int64_t CHUNK_SIZE = 2048;
-    int64_t cur_chunk_size = std::min(CHUNK_SIZE, OW);
-    size_t workspace_size = N * C_in_group * kW * cur_chunk_size;
+    const bool is_depthwise = (C_in_group == 1 && groups == C && C_out_group >= 1);
+    const bool is_1x1 = (kW == 1 && stride == 1 && padding == 0 && dilation == 1 && groups == 1 &&
+                         ggml_is_contiguous(x) && ggml_is_contiguous(dst));
 
-    ops_sycl_pool_alloc<float> data_col_f32(backend);
-    ops_sycl_pool_alloc<::sycl::half> data_col_f16(backend);
-    void* data_col = nullptr;
-
-    if (x->type == GGML_TYPE_F16) {
-        if (!data_col_f16.alloc(workspace_size)) return false;
-        data_col = data_col_f16.get();
-    } else {
-        if (!data_col_f32.alloc(workspace_size)) return false;
-        data_col = data_col_f32.get();
+    bool computed = false;
+    if (is_depthwise) {
+        if (x->type == GGML_TYPE_F16) {
+            launch_depthwise_conv_1d_sycl<::sycl::half>(
+                q, (const ::sycl::half*)x_d, (const ::sycl::half*)w_d_actual, (::sycl::half*)dst_d,
+                C, K, W, OW, kW, stride, padding, dilation, N,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]
+            );
+        } else {
+            launch_depthwise_conv_1d_sycl<float>(
+                q, (const float*)x_d, (const float*)w_d_actual, (float*)dst_d,
+                C, K, W, OW, kW, stride, padding, dilation, N,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]
+            );
+        }
+        computed = true;
+    } else if (is_1x1) {
+        if (x->type == GGML_TYPE_F16) {
+            computed = try_launch_conv1d_1x1_sycl<::sycl::half>(
+                q, (const ::sycl::half*)x_d, (const ::sycl::half*)w_d_actual, (::sycl::half*)dst_d,
+                OW, C, K, N
+            );
+        } else {
+            computed = try_launch_conv1d_1x1_sycl<float>(
+                q, (const float*)x_d, (const float*)w_d_actual, (float*)dst_d,
+                OW, C, K, N
+            );
+        }
     }
 
-    size_t w_actual_elem_size = (x->type == GGML_TYPE_F16) ? sizeof(::sycl::half) : sizeof(float);
-    size_t w_channel_stride_bytes = C_in_group * kW * w_actual_elem_size;
+    if (!computed) {
+        const int64_t CHUNK_SIZE = 2048;
+        int64_t cur_chunk_size = std::min(CHUNK_SIZE, OW);
+        size_t workspace_size = N * C_in_group * kW * cur_chunk_size;
 
-    for (int64_t ow_start = 0; ow_start < OW; ow_start += CHUNK_SIZE) {
-        int64_t cur_chunk_size = std::min<int64_t>(CHUNK_SIZE, OW - ow_start);
+        ops_sycl_pool_alloc<float> data_col_f32(backend);
+        ops_sycl_pool_alloc<::sycl::half> data_col_f16(backend);
+        void* data_col = nullptr;
 
-        for (int g = 0; g < groups; ++g) {
-            const void* x_d_g = (const char*)x_d + g * C_in_group * x->nb[1];
-            const void* w_d_g = (const char*)w_d_actual + g * C_out_group * w_channel_stride_bytes;
-            void* dst_d_g = (char*)dst_d + g * C_out_group * dst->nb[1];
+        if (x->type == GGML_TYPE_F16) {
+            if (!data_col_f16.alloc(workspace_size)) return false;
+            data_col = data_col_f16.get();
+        } else {
+            if (!data_col_f32.alloc(workspace_size)) return false;
+            data_col = data_col_f32.get();
+        }
 
-            if (x->type == GGML_TYPE_F16) {
-                launch_im2col_1d_sycl<::sycl::half, ::sycl::half, Im2ColKernel<::sycl::half, ::sycl::half>>(
-                    q, (const ::sycl::half*)x_d_g, (::sycl::half*)data_col,
-                    C_in_group, W, OW, kW, stride, padding, dilation,
-                    N, x->nb[0], x->nb[1], x->nb[2],
-                    ow_start, cur_chunk_size
-                );
-            } else {
-                launch_im2col_1d_sycl<float, float, Im2ColKernel<float, float>>(
-                    q, (const float*)x_d_g, (float*)data_col,
-                    C_in_group, W, OW, kW, stride, padding, dilation,
-                    N, x->nb[0], x->nb[1], x->nb[2],
-                    ow_start, cur_chunk_size
-                );
-            }
+        size_t w_actual_elem_size = (x->type == GGML_TYPE_F16) ? sizeof(::sycl::half) : sizeof(float);
+        size_t w_channel_stride_bytes = C_in_group * kW * w_actual_elem_size;
 
-            for (int64_t n = 0; n < N; ++n) {
+        for (int64_t ow_start = 0; ow_start < OW; ow_start += CHUNK_SIZE) {
+            int64_t cur_chunk_size = std::min<int64_t>(CHUNK_SIZE, OW - ow_start);
+
+            for (int g = 0; g < groups; ++g) {
+                const void* x_d_g = (const char*)x_d + g * C_in_group * x->nb[1];
+                const void* w_d_g = (const char*)w_d_actual + g * C_out_group * w_channel_stride_bytes;
+                void* dst_d_g = (char*)dst_d + g * C_out_group * dst->nb[1];
+
                 if (x->type == GGML_TYPE_F16) {
-                    const ::sycl::half* cur_data_col = (const ::sycl::half*)data_col + n * (cur_chunk_size * C_in_group * kW);
-                    launch_gemm_sycl<::sycl::half>(
-                        q,
-                        cur_chunk_size, C_out_group, C_in_group * kW,
-                        cur_data_col,
-                        (const ::sycl::half*)w_d_g,
-                        (::sycl::half*)((char*)dst_d_g + n * dst->nb[2] + ow_start * dst->nb[0]), dst->nb[1] / dst_elem_size
+                    launch_im2col_1d_sycl<::sycl::half, ::sycl::half, Im2ColKernel<::sycl::half, ::sycl::half>>(
+                        q, (const ::sycl::half*)x_d_g, (::sycl::half*)data_col,
+                        C_in_group, W, OW, kW, stride, padding, dilation,
+                        N, x->nb[0], x->nb[1], x->nb[2],
+                        ow_start, cur_chunk_size
                     );
                 } else {
-                    const float* cur_data_col = (const float*)data_col + n * (cur_chunk_size * C_in_group * kW);
-                    launch_gemm_sycl<float>(
-                        q,
-                        cur_chunk_size, C_out_group, C_in_group * kW,
-                        cur_data_col,
-                        (const float*)w_d_g,
-                        (float*)((char*)dst_d_g + n * dst->nb[2] + ow_start * dst->nb[0]), dst->nb[1] / dst_elem_size
+                    launch_im2col_1d_sycl<float, float, Im2ColKernel<float, float>>(
+                        q, (const float*)x_d_g, (float*)data_col,
+                        C_in_group, W, OW, kW, stride, padding, dilation,
+                        N, x->nb[0], x->nb[1], x->nb[2],
+                        ow_start, cur_chunk_size
                     );
+                }
+
+                for (int64_t n = 0; n < N; ++n) {
+                    if (x->type == GGML_TYPE_F16) {
+                        const ::sycl::half* cur_data_col = (const ::sycl::half*)data_col + n * (cur_chunk_size * C_in_group * kW);
+                        launch_gemm_sycl<::sycl::half>(
+                            q,
+                            cur_chunk_size, C_out_group, C_in_group * kW,
+                            cur_data_col,
+                            (const ::sycl::half*)w_d_g,
+                            (::sycl::half*)((char*)dst_d_g + n * dst->nb[2] + ow_start * dst->nb[0]), dst->nb[1] / dst_elem_size
+                        );
+                    } else {
+                        const float* cur_data_col = (const float*)data_col + n * (cur_chunk_size * C_in_group * kW);
+                        launch_gemm_sycl<float>(
+                            q,
+                            cur_chunk_size, C_out_group, C_in_group * kW,
+                            cur_data_col,
+                            (const float*)w_d_g,
+                            (float*)((char*)dst_d_g + n * dst->nb[2] + ow_start * dst->nb[0]), dst->nb[1] / dst_elem_size
+                        );
+                    }
                 }
             }
         }

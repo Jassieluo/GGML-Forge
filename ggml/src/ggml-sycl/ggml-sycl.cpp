@@ -7407,8 +7407,8 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     auto * sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
 
     // set the device on every call: a graph replay does not go through
-    // @GGML_FORGE_BRIDGE: sycl_status_call
-        if (ggml_backend_sycl_graph_compute_impl(backend, sycl_ctx, cgraph) != GGML_STATUS_SUCCESS) return GGML_STATUS_FAILED;
+    // ggml_backend_sycl_graph_compute_impl()
+    ggml_sycl_set_device(sycl_ctx->device);
 
 #ifdef GGML_SYCL_GRAPH
     bool              use_sycl_graph = false;
