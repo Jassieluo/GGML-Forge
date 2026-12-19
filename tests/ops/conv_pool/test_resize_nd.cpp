@@ -99,7 +99,7 @@ std::vector<float> make_reference(const std::vector<float>& input, const ggml_op
 }
 
 bool run_case(ggml_backend_t backend, const std::string& backend_name, int spatial_dims,
-              ggml_ops_ext::ops_resize_mode mode, bool align_corners) {
+              ggml_ops_ext::ops_resize_mode mode, bool align_corners, ggml_type type = GGML_TYPE_F32) {
     ggml_ops_ext::ops_resize_nd_config config;
     config.spatial_dims = spatial_dims;
     config.mode = mode;
@@ -118,14 +118,22 @@ bool run_case(ggml_backend_t backend, const std::string& backend_name, int spati
     for (size_t index = 0; index < input.size(); ++index) {
         input[index] = std::sin(float(index + 2) * 0.113f);
     }
+    std::vector<ggml_bf16_t> input_bf16;
+    if (type == GGML_TYPE_BF16) {
+        input_bf16.resize(input.size());
+        for (size_t index = 0; index < input.size(); ++index) {
+            input_bf16[index] = ggml_fp32_to_bf16(input[index]);
+            input[index] = ggml_bf16_to_fp32(input_bf16[index]);
+        }
+    }
     const std::vector<float> reference = make_reference(input, config, channels, batch);
 
     ggml_context* context = ggml_init({2 * 1024 * 1024, nullptr, true});
     ggml_tensor* input_tensor =
-        spatial_dims == 1 ? ggml_new_tensor_3d(context, GGML_TYPE_F32, config.input_size[0], channels, batch)
+        spatial_dims == 1 ? ggml_new_tensor_3d(context, type, config.input_size[0], channels, batch)
         : spatial_dims == 2
-            ? ggml_new_tensor_4d(context, GGML_TYPE_F32, config.input_size[0], config.input_size[1], channels, batch)
-            : ggml_new_tensor_3d(context, GGML_TYPE_F32, input_volume, channels, batch);
+            ? ggml_new_tensor_4d(context, type, config.input_size[0], config.input_size[1], channels, batch)
+            : ggml_new_tensor_3d(context, type, input_volume, channels, batch);
     ggml_tensor* output_tensor = spatial_dims == 1   ? ggml_ops_resize_1d(context, input_tensor, config, backend)
                                  : spatial_dims == 2 ? ggml_ops_resize_2d(context, input_tensor, config, backend)
                                                      : ggml_ops_resize_3d(context, input_tensor, config, backend);
@@ -135,21 +143,34 @@ bool run_case(ggml_backend_t backend, const std::string& backend_name, int spati
     }
 
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context, backend);
-    ggml_backend_tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    if (type == GGML_TYPE_BF16) {
+        ggml_backend_tensor_set(input_tensor, input_bf16.data(), 0, input_bf16.size() * sizeof(ggml_bf16_t));
+    } else {
+        ggml_backend_tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    }
     ggml_cgraph* graph = ggml_new_graph(context);
     ggml_build_forward_expand(graph, output_tensor);
     const ggml_status status = ggml_ops_ext::ops_backend_graph_compute(backend, graph);
     std::vector<float> actual(reference.size());
     if (status == GGML_STATUS_SUCCESS) {
-        ggml_backend_tensor_get(output_tensor, actual.data(), 0, actual.size() * sizeof(float));
+        if (type == GGML_TYPE_BF16) {
+            std::vector<ggml_bf16_t> actual_bf16(reference.size());
+            ggml_backend_tensor_get(output_tensor, actual_bf16.data(), 0, actual_bf16.size() * sizeof(ggml_bf16_t));
+            for (size_t index = 0; index < actual.size(); ++index) {
+                actual[index] = ggml_bf16_to_fp32(actual_bf16[index]);
+            }
+        } else {
+            ggml_backend_tensor_get(output_tensor, actual.data(), 0, actual.size() * sizeof(float));
+        }
     }
 
     float maximum_error = 0.0f;
     for (size_t index = 0; index < actual.size(); ++index) {
         maximum_error = std::max(maximum_error, std::abs(actual[index] - reference[index]));
     }
-    const bool passed = status == GGML_STATUS_SUCCESS && maximum_error < 3e-5f;
-    std::cout << backend_name << " resize" << spatial_dims << "d "
+    const float tolerance = type == GGML_TYPE_BF16 ? 1e-2f : 3e-5f;
+    const bool passed = status == GGML_STATUS_SUCCESS && maximum_error < tolerance;
+    std::cout << backend_name << " resize" << spatial_dims << "d " << (type == GGML_TYPE_BF16 ? "bf16 " : "f32 ")
               << (mode == ggml_ops_ext::ops_resize_mode::nearest ? "nearest" : "linear")
               << " align_corners=" << align_corners << " error=" << maximum_error
               << (passed ? " PASSED\n" : " FAILED\n");
@@ -239,6 +260,9 @@ int main(int argc, char** argv) {
             passed &= run_case(backend, backend_name, spatial_dims, ggml_ops_ext::ops_resize_mode::linear, false);
             passed &= run_case(backend, backend_name, spatial_dims, ggml_ops_ext::ops_resize_mode::linear, true);
         }
+        passed &= run_case(backend, backend_name, 2, ggml_ops_ext::ops_resize_mode::nearest, false, GGML_TYPE_BF16);
+        passed &= run_case(backend, backend_name, 2, ggml_ops_ext::ops_resize_mode::linear, false, GGML_TYPE_BF16);
+        passed &= run_case(backend, backend_name, 2, ggml_ops_ext::ops_resize_mode::linear, true, GGML_TYPE_BF16);
         ggml_backend_free(backend);
     }
     return passed ? 0 : 1;

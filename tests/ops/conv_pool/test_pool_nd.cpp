@@ -277,9 +277,7 @@ int main(int argc, char** argv) {
         all_passed &= run_case(backend, name, 3, ggml_ops_ext::ops_pool_mode::average, true, true);
         all_passed &= run_case(backend, name, 2, ggml_ops_ext::ops_pool_mode::maximum, true, false, GGML_TYPE_F16);
         all_passed &= run_case(backend, name, 3, ggml_ops_ext::ops_pool_mode::average, false, false, GGML_TYPE_F16);
-        if (name.rfind("SYCL", 0) != 0) {
-            all_passed &= run_case(backend, name, 2, ggml_ops_ext::ops_pool_mode::maximum, true, false, GGML_TYPE_BF16);
-        }
+        all_passed &= run_case(backend, name, 2, ggml_ops_ext::ops_pool_mode::maximum, true, false, GGML_TYPE_BF16);
         ggml_backend_free(backend);
     }
     return all_passed ? 0 : 1;

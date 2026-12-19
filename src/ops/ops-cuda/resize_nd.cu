@@ -112,6 +112,55 @@ __global__ void resize_kernel(const T* input, T* output, ops_resize_nd_desc desc
     *reinterpret_cast<T*>(output_address) = from_float<T>(result);
 }
 
+// Fast path for the common contiguous 2D bilinear case. The generic kernel
+// above evaluates the source position in double precision per element, which
+// is very slow on consumer GPUs (1/64 FP32 rate) and is unnecessary here.
+// This kernel computes the weights in float, uses a 3D grid so that no
+// integer divisions are needed, and relies on the L1/L2 cache for the
+// neighbouring input pixels (no per-element stride math).
+template <typename T>
+__global__ void resize_2d_linear_contiguous_kernel(
+    const T* __restrict__ input, T* __restrict__ output,
+    int input_w, int input_h, int output_w, int output_h,
+    float scale_x, float scale_y, bool align_corners) {
+    const int output_x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int output_y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (output_x >= output_w || output_y >= output_h) {
+        return;
+    }
+    const int plane = blockIdx.z;
+    const int64_t input_plane = static_cast<int64_t>(plane) * input_h * input_w;
+    const int64_t output_plane = static_cast<int64_t>(plane) * output_h * output_w;
+
+    float fx = (align_corners && output_w > 1)
+        ? static_cast<float>(output_x) * scale_x
+        : (static_cast<float>(output_x) + 0.5f) * scale_x - 0.5f;
+    float fy = (align_corners && output_h > 1)
+        ? static_cast<float>(output_y) * scale_y
+        : (static_cast<float>(output_y) + 0.5f) * scale_y - 0.5f;
+    fx = fminf(fmaxf(fx, 0.0f), static_cast<float>(input_w - 1));
+    fy = fminf(fmaxf(fy, 0.0f), static_cast<float>(input_h - 1));
+    const int x0 = __float2int_rd(fx);
+    const int y0 = __float2int_rd(fy);
+    const int x1 = min(x0 + 1, input_w - 1);
+    const int y1 = min(y0 + 1, input_h - 1);
+    const float wx = fx - static_cast<float>(x0);
+    const float wy = fy - static_cast<float>(y0);
+
+    const T* row0 = input + input_plane + static_cast<int64_t>(y0) * input_w;
+    const T* row1 = input + input_plane + static_cast<int64_t>(y1) * input_w;
+    const float v00 = to_float(row0[x0]);
+    const float v01 = to_float(row0[x1]);
+    const float v10 = to_float(row1[x0]);
+    const float v11 = to_float(row1[x1]);
+    float result = 0.0f;
+    result += (1.0f - wx) * (1.0f - wy) * v00;
+    result += wx * (1.0f - wy) * v01;
+    result += (1.0f - wx) * wy * v10;
+    result += wx * wy * v11;
+    output[output_plane + static_cast<int64_t>(output_y) * output_w + output_x] = from_float<T>(result);
+}
+
 template <int Dims, ops_resize_mode Mode, typename T>
 bool launch_resize(cudaStream_t stream, ggml_tensor* input, ggml_tensor* output, const ops_resize_nd_desc& desc) {
     bool equal_size = true;
@@ -120,6 +169,35 @@ bool launch_resize(cudaStream_t stream, ggml_tensor* input, ggml_tensor* output,
     if (equal_size && ggml_is_contiguous(input) && ggml_is_contiguous(output)) {
         return cudaMemcpyAsync(output->data, input->data, ggml_nbytes(input), cudaMemcpyDeviceToDevice, stream) ==
                cudaSuccess;
+    }
+    if constexpr (Dims == 2 && Mode == ops_resize_mode::linear) {
+        if (ggml_is_contiguous(input) && ggml_is_contiguous(output)) {
+            const int64_t input_w = desc.input_size[0];
+            const int64_t input_h = desc.input_size[1];
+            const int64_t output_w = desc.output_size[0];
+            const int64_t output_h = desc.output_size[1];
+            const int64_t planes = desc.batch * desc.channels;
+            if (input_w > 0 && input_h > 0 && output_w > 0 && output_h > 0 &&
+                input_w <= 65535 && input_h <= 65535 &&
+                output_w <= 65535 && output_h <= 65535 && planes <= 65535) {
+                const dim3 block(32, 8);
+                const dim3 grid(static_cast<unsigned>((output_w + block.x - 1) / block.x),
+                                static_cast<unsigned>((output_h + block.y - 1) / block.y),
+                                static_cast<unsigned>(planes));
+                const float scale_x = desc.align_corners && output_w > 1
+                    ? static_cast<float>(static_cast<double>(input_w - 1) / static_cast<double>(output_w - 1))
+                    : static_cast<float>(static_cast<double>(input_w) / static_cast<double>(output_w));
+                const float scale_y = desc.align_corners && output_h > 1
+                    ? static_cast<float>(static_cast<double>(input_h - 1) / static_cast<double>(output_h - 1))
+                    : static_cast<float>(static_cast<double>(input_h) / static_cast<double>(output_h));
+                resize_2d_linear_contiguous_kernel<T><<<grid, block, 0, stream>>>(
+                    static_cast<const T*>(input->data), static_cast<T*>(output->data),
+                    static_cast<int>(input_w), static_cast<int>(input_h),
+                    static_cast<int>(output_w), static_cast<int>(output_h),
+                    scale_x, scale_y, desc.align_corners);
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
     }
     const int64_t total_elements =
         desc.batch * desc.channels * desc.output_size[0] * desc.output_size[1] * desc.output_size[2];

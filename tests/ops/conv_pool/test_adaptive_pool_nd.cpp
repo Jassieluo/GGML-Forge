@@ -11,7 +11,7 @@
 static int64_t volume(const int32_t s[3]) { return int64_t(s[0]) * s[1] * s[2]; }
 
 static bool run_case(ggml_backend_t backend, const std::string& name, int dims, ggml_ops_ext::ops_pool_mode mode,
-                     bool global = false) {
+                     bool global = false, ggml_type type = GGML_TYPE_F32) {
     ggml_ops_ext::ops_adaptive_pool_nd_config config;
     config.spatial_dims = dims;
     config.mode = mode;
@@ -28,6 +28,14 @@ static bool run_case(ggml_backend_t backend, const std::string& name, int dims, 
     std::vector<float> input(static_cast<size_t>(input_volume * channels * batch));
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = std::sin(float(i + 1) * 0.137f);
+    }
+    std::vector<ggml_bf16_t> input_bf16;
+    if (type == GGML_TYPE_BF16) {
+        input_bf16.resize(input.size());
+        for (size_t i = 0; i < input.size(); ++i) {
+            input_bf16[i] = ggml_fp32_to_bf16(input[i]);
+            input[i] = ggml_bf16_to_fp32(input_bf16[i]);
+        }
     }
     std::vector<float> reference(static_cast<size_t>(output_volume * channels * batch));
     for (int64_t batch_index = 0; batch_index < batch; ++batch_index) {
@@ -68,10 +76,10 @@ static bool run_case(ggml_backend_t backend, const std::string& name, int dims, 
     }
     ggml_context* context = ggml_init({2 * 1024 * 1024, nullptr, true});
     ggml_tensor* input_tensor =
-        dims == 1 ? ggml_new_tensor_3d(context, GGML_TYPE_F32, config.input_size[0], channels, batch)
+        dims == 1 ? ggml_new_tensor_3d(context, type, config.input_size[0], channels, batch)
         : dims == 2
-            ? ggml_new_tensor_4d(context, GGML_TYPE_F32, config.input_size[0], config.input_size[1], channels, batch)
-            : ggml_new_tensor_3d(context, GGML_TYPE_F32, input_volume, channels, batch);
+            ? ggml_new_tensor_4d(context, type, config.input_size[0], config.input_size[1], channels, batch)
+            : ggml_new_tensor_3d(context, type, input_volume, channels, batch);
     ggml_tensor* output_tensor = dims == 1   ? ggml_ops_adaptive_pool_1d(context, input_tensor, config, backend)
                                  : dims == 2 ? ggml_ops_adaptive_pool_2d(context, input_tensor, config, backend)
                                              : ggml_ops_adaptive_pool_3d(context, input_tensor, config, backend);
@@ -80,20 +88,33 @@ static bool run_case(ggml_backend_t backend, const std::string& name, int dims, 
         return false;
     }
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context, backend);
-    ggml_backend_tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    if (type == GGML_TYPE_BF16) {
+        ggml_backend_tensor_set(input_tensor, input_bf16.data(), 0, input_bf16.size() * sizeof(ggml_bf16_t));
+    } else {
+        ggml_backend_tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    }
     ggml_cgraph* graph = ggml_new_graph(context);
     ggml_build_forward_expand(graph, output_tensor);
     const ggml_status status = ggml_ops_ext::ops_backend_graph_compute(backend, graph);
     std::vector<float> actual(reference.size());
     if (status == GGML_STATUS_SUCCESS) {
-        ggml_backend_tensor_get(output_tensor, actual.data(), 0, actual.size() * sizeof(float));
+        if (type == GGML_TYPE_BF16) {
+            std::vector<ggml_bf16_t> actual_bf16(reference.size());
+            ggml_backend_tensor_get(output_tensor, actual_bf16.data(), 0, actual_bf16.size() * sizeof(ggml_bf16_t));
+            for (size_t i = 0; i < actual.size(); ++i) {
+                actual[i] = ggml_bf16_to_fp32(actual_bf16[i]);
+            }
+        } else {
+            ggml_backend_tensor_get(output_tensor, actual.data(), 0, actual.size() * sizeof(float));
+        }
     }
     float maximum_error = 0.0f;
     for (size_t i = 0; i < actual.size(); ++i) {
         maximum_error = std::max(maximum_error, std::abs(actual[i] - reference[i]));
     }
-    const bool passed = status == GGML_STATUS_SUCCESS && maximum_error < 2e-5f;
-    std::cout << name << " adaptive_pool" << dims << "d "
+    const float tolerance = type == GGML_TYPE_BF16 ? 1e-2f : 2e-5f;
+    const bool passed = status == GGML_STATUS_SUCCESS && maximum_error < tolerance;
+    std::cout << name << " adaptive_pool" << dims << "d " << (type == GGML_TYPE_BF16 ? "bf16 " : "f32 ")
               << (mode == ggml_ops_ext::ops_pool_mode::maximum ? "max" : "avg") << (global ? " global" : "")
               << " error=" << maximum_error << (passed ? " PASSED\n" : " FAILED\n");
     ggml_backend_buffer_free(buffer);
@@ -182,6 +203,9 @@ int main(int argc, char** argv) {
             all_passed &= run_case(backend, name, dims, ggml_ops_ext::ops_pool_mode::average);
             all_passed &= run_case(backend, name, dims, ggml_ops_ext::ops_pool_mode::average, true);
         }
+        all_passed &= run_case(backend, name, 2, ggml_ops_ext::ops_pool_mode::maximum, false, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, 2, ggml_ops_ext::ops_pool_mode::average, false, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, 2, ggml_ops_ext::ops_pool_mode::average, true, GGML_TYPE_BF16);
         ggml_backend_free(backend);
     }
     return all_passed ? 0 : 1;

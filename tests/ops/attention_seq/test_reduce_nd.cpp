@@ -95,14 +95,23 @@ const char* mode_name(ggml_ops_ext::ops_reduce_mode mode) {
 }
 
 bool run_case(ggml_backend_t backend, const std::string& backend_name,
-              ggml_ops_ext::ops_reduce_mode mode, uint8_t axis_mask, bool keep_dims) {
+              ggml_ops_ext::ops_reduce_mode mode, uint8_t axis_mask, bool keep_dims,
+              ggml_type type = GGML_TYPE_F32) {
     constexpr int64_t shape[4] = {3, 4, 2, 2};
     std::vector<float> input(48);
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = std::sin(static_cast<float>(i + 1) * 0.31f) + static_cast<float>(i % 7) * 0.1f;
     }
+    std::vector<ggml_bf16_t> input_bf16;
+    if (type == GGML_TYPE_BF16) {
+        input_bf16.resize(input.size());
+        for (size_t i = 0; i < input.size(); ++i) {
+            input_bf16[i] = ggml_fp32_to_bf16(input[i]);
+            input[i] = ggml_bf16_to_fp32(input_bf16[i]);
+        }
+    }
     ggml_context* context = ggml_init({1024 * 1024, nullptr, true});
-    ggml_tensor* input_tensor = ggml_new_tensor_4d(context, GGML_TYPE_F32,
+    ggml_tensor* input_tensor = ggml_new_tensor_4d(context, type,
                                                     shape[0], shape[1], shape[2], shape[3]);
     ggml_ops_ext::ops_reduce_nd_config config;
     config.mode = mode;
@@ -127,20 +136,33 @@ bool run_case(ggml_backend_t backend, const std::string& backend_name,
     }
     const std::vector<float> reference = reference_reduce(input, desc);
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context, backend);
-    ggml_backend_tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    if (type == GGML_TYPE_BF16) {
+        ggml_backend_tensor_set(input_tensor, input_bf16.data(), 0, input_bf16.size() * sizeof(ggml_bf16_t));
+    } else {
+        ggml_backend_tensor_set(input_tensor, input.data(), 0, input.size() * sizeof(float));
+    }
     ggml_cgraph* graph = ggml_new_graph(context);
     ggml_build_forward_expand(graph, output_tensor);
     const ggml_status status = ggml_ops_ext::ops_backend_graph_compute(backend, graph);
     std::vector<float> actual(reference.size());
     if (status == GGML_STATUS_SUCCESS) {
-        ggml_backend_tensor_get(output_tensor, actual.data(), 0, actual.size() * sizeof(float));
+        if (type == GGML_TYPE_BF16) {
+            std::vector<ggml_bf16_t> actual_bf16(reference.size());
+            ggml_backend_tensor_get(output_tensor, actual_bf16.data(), 0, actual_bf16.size() * sizeof(ggml_bf16_t));
+            for (size_t i = 0; i < actual.size(); ++i) {
+                actual[i] = ggml_bf16_to_fp32(actual_bf16[i]);
+            }
+        } else {
+            ggml_backend_tensor_get(output_tensor, actual.data(), 0, actual.size() * sizeof(float));
+        }
     }
     float max_error = 0.0f;
     for (size_t i = 0; i < actual.size(); ++i) {
         max_error = std::max(max_error, std::abs(actual[i] - reference[i]));
     }
-    const bool passed = status == GGML_STATUS_SUCCESS && max_error < 2e-5f;
-    std::cout << backend_name << " reduce_nd " << mode_name(mode)
+    const float tolerance = type == GGML_TYPE_BF16 ? 2e-2f : 2e-5f;
+    const bool passed = status == GGML_STATUS_SUCCESS && max_error < tolerance;
+    std::cout << backend_name << " reduce_nd " << (type == GGML_TYPE_BF16 ? "bf16 " : "f32 ") << mode_name(mode)
               << " axes=0x" << std::hex << static_cast<int>(axis_mask) << std::dec
               << (keep_dims ? " keep" : " compact") << " error=" << max_error
               << (passed ? " PASSED\n" : " FAILED\n");
@@ -150,18 +172,27 @@ bool run_case(ggml_backend_t backend, const std::string& backend_name,
 }
 
 bool run_arg_case(ggml_backend_t backend, const std::string& backend_name,
-                  ggml_ops_ext::ops_arg_reduce_mode mode, uint8_t axis_mask) {
+                  ggml_ops_ext::ops_arg_reduce_mode mode, uint8_t axis_mask, ggml_type type = GGML_TYPE_F32) {
     constexpr int64_t shape[4] = {3, 4, 2, 2};
     std::vector<float> input(48);
+    std::vector<ggml_bf16_t> input_bf16;
     for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(i);
+    if (type == GGML_TYPE_BF16) {
+        input_bf16.resize(input.size());
+        for (size_t i = 0; i < input.size(); ++i) input_bf16[i] = ggml_fp32_to_bf16(input[i]);
+    }
     ggml_context* context = ggml_init({1024 * 1024, nullptr, true});
-    ggml_tensor* x = ggml_new_tensor_4d(context, GGML_TYPE_F32, shape[0], shape[1], shape[2], shape[3]);
+    ggml_tensor* x = ggml_new_tensor_4d(context, type, shape[0], shape[1], shape[2], shape[3]);
     ggml_ops_ext::ops_arg_reduce_nd_config config;
     config.mode = mode; config.axis_mask = axis_mask; config.keep_dims = false;
     ggml_tensor* output = ggml_ops_arg_reduce_nd(context, x, config, backend);
     if (!output) { ggml_free(context); return false; }
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context, backend);
-    ggml_backend_tensor_set(x, input.data(), 0, input.size() * sizeof(float));
+    if (type == GGML_TYPE_BF16) {
+        ggml_backend_tensor_set(x, input_bf16.data(), 0, input_bf16.size() * sizeof(ggml_bf16_t));
+    } else {
+        ggml_backend_tensor_set(x, input.data(), 0, input.size() * sizeof(float));
+    }
     ggml_cgraph* graph = ggml_new_graph(context); ggml_build_forward_expand(graph, output);
     const ggml_status status = ggml_ops_ext::ops_backend_graph_compute(backend, graph);
     std::vector<int32_t> actual(static_cast<size_t>(ggml_nelements(output)));
@@ -170,7 +201,7 @@ bool run_arg_case(ggml_backend_t backend, const std::string& backend_name,
                                  ? (axis_mask == 0x01 ? 2 : 11) : 0;
     const bool passed = status == GGML_STATUS_SUCCESS &&
                         std::all_of(actual.begin(), actual.end(), [=](int32_t value) { return value == expected; });
-    std::cout << backend_name << " arg_reduce "
+    std::cout << backend_name << " arg_reduce " << (type == GGML_TYPE_BF16 ? "bf16 " : "f32 ")
               << (mode == ggml_ops_ext::ops_arg_reduce_mode::maximum ? "max" : "min")
               << (passed ? " PASSED\n" : " FAILED\n");
     ggml_backend_buffer_free(buffer); ggml_free(context); return passed;
@@ -198,6 +229,16 @@ int main() {
         all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::logsumexp, 0x03, false);
         all_passed &= run_arg_case(backend, name, ggml_ops_ext::ops_arg_reduce_mode::maximum, 0x01);
         all_passed &= run_arg_case(backend, name, ggml_ops_ext::ops_arg_reduce_mode::minimum, 0x03);
+        all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::sum, 0x01, true, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::mean, 0x06, false, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::maximum, 0x03, true, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::minimum, 0x0f, false, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::product, 0x01, true, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::variance, 0x03, false, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::standard_deviation, 0x06, true, GGML_TYPE_BF16);
+        all_passed &= run_case(backend, name, ggml_ops_ext::ops_reduce_mode::logsumexp, 0x03, false, GGML_TYPE_BF16);
+        all_passed &= run_arg_case(backend, name, ggml_ops_ext::ops_arg_reduce_mode::maximum, 0x01, GGML_TYPE_BF16);
+        all_passed &= run_arg_case(backend, name, ggml_ops_ext::ops_arg_reduce_mode::minimum, 0x03, GGML_TYPE_BF16);
         ggml_backend_free(backend);
     }
     return all_passed ? 0 : 1;

@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
                 ok = run_benchmark(backend, name, GGML_TYPE_Q4_1, GGML_TYPE_F32, transposed) && ok;
                 ok = run_benchmark(backend, name, GGML_TYPE_Q5_0, GGML_TYPE_F32, transposed) && ok;
                 ok = run_benchmark(backend, name, GGML_TYPE_F16, GGML_TYPE_F16, transposed) && ok;
-                if (name.rfind("CPU", 0) == 0 || name.rfind("CUDA", 0) == 0) {
+                if (name.rfind("CPU", 0) == 0 || name.rfind("CUDA", 0) == 0 || name.rfind("SYCL", 0) == 0) {
                     ok = run_benchmark(backend, name, GGML_TYPE_BF16, GGML_TYPE_BF16, transposed) && ok;
                 }
             }
@@ -404,7 +404,7 @@ int main(int argc, char** argv) {
                     ok = run_benchmark(backend, name, GGML_TYPE_F16, GGML_TYPE_F16, transposed,
                                        8, 8, 64, 10, 3, 2, 3, 8) && ok;
                 }
-                if (name.rfind("CPU", 0) == 0 || name.rfind("CUDA", 0) == 0) {
+                if (name.rfind("CPU", 0) == 0 || name.rfind("CUDA", 0) == 0 || name.rfind("SYCL", 0) == 0) {
                     ok = run_benchmark(backend, name, GGML_TYPE_BF16, GGML_TYPE_BF16, transposed,
                                        8, 8, 64, 10, 3, 2, 3, 8) && ok;
                 }
@@ -489,7 +489,7 @@ int main(int argc, char** argv) {
         ok = run_case(backend, name, 3, true, GGML_TYPE_F16, 1,
                       ggml_ops_ext::ops_weight_layout::flattened_rows, true,
                       GGML_TYPE_F16, 3, 2, 64, 4) && ok;
-        if (name.rfind("CPU", 0) == 0 || name.rfind("CUDA", 0) == 0) {
+        if (name.rfind("CPU", 0) == 0 || name.rfind("CUDA", 0) == 0 || name.rfind("SYCL", 0) == 0) {
             ok = run_case(backend, name, 2, false, GGML_TYPE_BF16, 1,
                           ggml_ops_ext::ops_weight_layout::flattened_rows, true,
                           GGML_TYPE_BF16, 3, 2, 64) && ok;
