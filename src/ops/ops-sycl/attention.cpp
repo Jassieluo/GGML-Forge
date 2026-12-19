@@ -10,86 +10,11 @@
 namespace ggml_ops_ext {
 namespace sycl {
 
-struct SyclAttentionWorkspace {
-  float *ptr = nullptr;
-  size_t size = 0;
-
-  const float **q_ptrs = nullptr;
-  const float **k_ptrs = nullptr;
-  const float **v_ptrs = nullptr;
-  float **scores_ptrs = nullptr;
-  float **dst_ptrs = nullptr;
-  size_t max_ptrs_count = 0;
-
-  ::sycl::queue *last_queue = nullptr;
-
-  // Intentionally no freeing destructor: the workspace lives as a
-  // thread_local, and at thread/process teardown the SYCL runtime (and the
-  // owning queue) may already be gone 鈥?sycl::free would then crash. The USM
-  // allocations are reclaimed with the device context.
-  ~SyclAttentionWorkspace() = default;
-
-  void allocate(::sycl::queue *q, size_t req_size, size_t ptrs_count) {
-    if (last_queue != q || size < req_size || max_ptrs_count < ptrs_count) {
-      if (last_queue) {
-        if (ptr)
-          ::sycl::free(ptr, *last_queue);
-        if (q_ptrs)
-          ::sycl::free((void *)q_ptrs, *last_queue);
-        if (k_ptrs)
-          ::sycl::free((void *)k_ptrs, *last_queue);
-        if (v_ptrs)
-          ::sycl::free((void *)v_ptrs, *last_queue);
-        if (scores_ptrs)
-          ::sycl::free(scores_ptrs, *last_queue);
-        if (dst_ptrs)
-          ::sycl::free(dst_ptrs, *last_queue);
-        ptr = nullptr;
-        q_ptrs = nullptr;
-        k_ptrs = nullptr;
-        v_ptrs = nullptr;
-        scores_ptrs = nullptr;
-        dst_ptrs = nullptr;
-      }
-      last_queue = q;
-
-      if (req_size > 0) {
-        ptr = ::sycl::malloc_device<float>(req_size, *q);
-        size = req_size;
-      }
-      if (ptrs_count > 0) {
-        q_ptrs = ::sycl::malloc_shared<const float *>(ptrs_count, *q);
-        k_ptrs = ::sycl::malloc_shared<const float *>(ptrs_count, *q);
-        v_ptrs = ::sycl::malloc_shared<const float *>(ptrs_count, *q);
-        scores_ptrs = ::sycl::malloc_shared<float *>(ptrs_count, *q);
-        dst_ptrs = ::sycl::malloc_shared<float *>(ptrs_count, *q);
-        max_ptrs_count = ptrs_count;
-      }
-    }
-  }
-};
-
 class AttentionSoftmaxBiasSYCLKernel;
 class AttentionStreamingF32SYCLKernel;
 class AttentionTiledQuantizedPrefillSYCLKernel;
 class AttentionQuantizedDecodeSplitSYCLKernel;
 class AttentionQuantizedDecodeReduceSYCLKernel;
-
-struct SyclAttentionDecodePartials {
-  float *ptr = nullptr;
-  size_t size = 0;
-  ::sycl::queue *last_queue = nullptr;
-
-  void ensure(::sycl::queue *q, size_t required) {
-    if (last_queue == q && size >= required)
-      return;
-    if (ptr && last_queue)
-      ::sycl::free(ptr, *last_queue);
-    ptr = ::sycl::malloc_device<float>(required, *q);
-    size = required;
-    last_queue = q;
-  }
-};
 
 inline float attention_load_sycl(const char *row, int64_t index, size_t nb0,
                                  int64_t row_elements, int type) {
@@ -137,10 +62,6 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
         (::sycl::queue *)ggml_ops_ext_bridge_sycl_get_queue(backend);
     if (!q_sycl)
       return false;
-    // thread_local so the allocate() reuse logic actually caches across calls;
-    // a per-call stack local would malloc/free six USM buffers on every node.
-    static thread_local SyclAttentionWorkspace workspace;
-
     const void *q_raw = q->data;
     const void *k_raw = k->data;
     const void *v_raw = v->data;
@@ -207,11 +128,10 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
       const int64_t groups = batch * n_heads_q * seq_len_q;
       const size_t partial_floats = static_cast<size_t>(groups) * n_splits *
                                     static_cast<size_t>(2 + head_dim);
-      static thread_local SyclAttentionDecodePartials partials;
-      partials.ensure(q_sycl, partial_floats);
-      float *partials_d = partials.ptr;
-      if (!partials_d)
+      ops_sycl_pool_alloc<float> partials_alloc(backend);
+      if (!partials_alloc.alloc(partial_floats))
         return false;
+      float *partials_d = partials_alloc.get();
 
       q_sycl->submit([&](::sycl::handler &handler) {
         handler.parallel_for<AttentionQuantizedDecodeSplitSYCLKernel>(
@@ -625,44 +545,31 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
       return false;
 
     size_t scores_size = batch * n_heads_q * seq_len_q * seq_len_kv;
-    size_t ptrs_count = batch * n_heads_q;
-    const bool strided_mha =
-        n_heads_q == n_heads_kv &&
+    const bool packed_batch_layout =
         nb_q3 == static_cast<size_t>(n_heads_q) * nb_q2 &&
         nb_k3 == static_cast<size_t>(n_heads_kv) * nb_k2 &&
         nb_v3 == static_cast<size_t>(n_heads_kv) * nb_v2 &&
         nb_dst3 == static_cast<size_t>(n_heads_q) * nb_dst2;
+    const bool strided_mha = packed_batch_layout && n_heads_q == n_heads_kv;
     ops_sycl_pool_alloc<float> pooled_scores(backend);
-    float *scores_base_ptr = nullptr;
+    if (!pooled_scores.alloc(scores_size))
+      return false;
+    float *scores_base_ptr = pooled_scores.get();
 
-    if (strided_mha) {
-      if (!pooled_scores.alloc(scores_size))
-        return false;
-      scores_base_ptr = pooled_scores.get();
-    } else {
-      workspace.allocate(q_sycl, scores_size, ptrs_count);
-      scores_base_ptr = workspace.ptr;
-      for (int64_t b = 0; b < batch; ++b) {
-        for (int64_t h_q = 0; h_q < n_heads_q; ++h_q) {
-          int64_t h_kv = h_q / group_size;
-          int64_t idx = b * n_heads_q + h_q;
+    const int64_t score_head_stride = seq_len_q * seq_len_kv;
+    const int64_t q_head_stride = static_cast<int64_t>(nb_q2 / sizeof(float));
+    const int64_t k_head_stride = static_cast<int64_t>(nb_k2 / sizeof(float));
+    const int64_t v_head_stride = static_cast<int64_t>(nb_v2 / sizeof(float));
+    const int64_t dst_head_stride = static_cast<int64_t>(nb_dst2 / sizeof(float));
+    const int64_t q_batch_stride = static_cast<int64_t>(nb_q3 / sizeof(float));
+    const int64_t k_batch_stride = static_cast<int64_t>(nb_k3 / sizeof(float));
+    const int64_t v_batch_stride = static_cast<int64_t>(nb_v3 / sizeof(float));
+    const int64_t dst_batch_stride = static_cast<int64_t>(nb_dst3 / sizeof(float));
 
-          workspace.q_ptrs[idx] =
-              (const float *)((const char *)q_d + b * nb_q3 + h_q * nb_q2);
-          workspace.k_ptrs[idx] =
-              (const float *)((const char *)k_d + b * nb_k3 + h_kv * nb_k2);
-          workspace.v_ptrs[idx] =
-              (const float *)((const char *)v_d + b * nb_v3 + h_kv * nb_v2);
-          workspace.scores_ptrs[idx] =
-              workspace.ptr + idx * seq_len_q * seq_len_kv;
-          workspace.dst_ptrs[idx] =
-              (float *)((char *)dst_d + b * nb_dst3 + h_q * nb_dst2);
-        }
-      }
-    }
-
-    // 1. Compute dot products: scores = scale * K^T @ Q using pointer-based
-    // gemm_batch
+    // 1. Compute dot products: scores = scale * K^T @ Q.  Every layout uses
+    // strided gemm_batch: MHA in one call, packed GQA in group_size calls
+    // (one per query-head slot inside a KV group), and non-packed layouts in
+    // batch * group_size calls.  This removes the shared pointer arrays.
     oneapi::mkl::transpose transa1 = oneapi::mkl::transpose::trans;
     oneapi::mkl::transpose transb1 = oneapi::mkl::transpose::nontrans;
     int64_t m1 = seq_len_kv;
@@ -673,19 +580,40 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
     int64_t ldc1 = seq_len_kv;
     float alpha1 = scale;
     float beta1 = 0.0f;
-    int64_t gsize1 = ptrs_count;
+
+    auto launch_scores_gemm = [&](const float *a, int64_t stride_a,
+                                  const float *b, int64_t stride_b,
+                                  float *c, int64_t stride_c,
+                                  int64_t batch_size) {
+      oneapi::mkl::blas::column_major::gemm_batch(
+          *q_sycl, transa1, transb1, m1, n1, k1, alpha1, a, lda1, stride_a,
+          b, ldb1, stride_b, beta1, c, ldc1, stride_c, batch_size);
+    };
 
     if (strided_mha) {
-      oneapi::mkl::blas::column_major::gemm_batch(
-          *q_sycl, transa1, transb1, m1, n1, k1, alpha1, k_d, lda1,
-          static_cast<int64_t>(nb_k2 / sizeof(float)), q_d, ldb1,
-          static_cast<int64_t>(nb_q2 / sizeof(float)), beta1, scores_base_ptr,
-          ldc1, seq_len_q * seq_len_kv, gsize1);
+      launch_scores_gemm(k_d, k_head_stride, q_d, q_head_stride,
+                         scores_base_ptr, score_head_stride,
+                         batch * n_heads_q);
+    } else if (packed_batch_layout) {
+      const int64_t gqa_batch = batch * n_heads_kv;
+      for (int64_t g = 0; g < group_size; ++g) {
+        launch_scores_gemm(k_d, k_head_stride,
+                           q_d + g * q_head_stride,
+                           group_size * q_head_stride,
+                           scores_base_ptr + g * score_head_stride,
+                           group_size * score_head_stride, gqa_batch);
+      }
     } else {
-      oneapi::mkl::blas::column_major::gemm_batch(
-          *q_sycl, &transa1, &transb1, &m1, &n1, &k1, &alpha1, workspace.k_ptrs,
-          &lda1, workspace.q_ptrs, &ldb1, &beta1, workspace.scores_ptrs, &ldc1,
-          1, &gsize1);
+      for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t g = 0; g < group_size; ++g) {
+          launch_scores_gemm(
+              k_d + b * k_batch_stride, k_head_stride,
+              q_d + b * q_batch_stride + g * q_head_stride,
+              group_size * q_head_stride,
+              scores_base_ptr + (b * n_heads_q + g) * score_head_stride,
+              group_size * score_head_stride, n_heads_kv);
+        }
+      }
     }
 
     // 2. Compute Softmax and Add Bias on SYCL Device
@@ -774,7 +702,8 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
           });
     });
 
-    // 3. Compute weighted sum: dst = V @ scores using pointer-based gemm_batch
+    // 3. Compute weighted sum: dst = V @ scores with the same strided
+    // gemm_batch layout dispatch.
     oneapi::mkl::transpose transa2 = oneapi::mkl::transpose::nontrans;
     oneapi::mkl::transpose transb2 = oneapi::mkl::transpose::nontrans;
     int64_t m2 = head_dim;
@@ -785,20 +714,39 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
     int64_t ldc2 = nb_dst1 / 4;
     float alpha2 = 1.0f;
     float beta2 = 0.0f;
-    int64_t gsize2 = ptrs_count;
+
+    auto launch_value_gemm = [&](const float *a, int64_t stride_a,
+                                 const float *b, int64_t stride_b,
+                                 float *c, int64_t stride_c,
+                                 int64_t batch_size) {
+      oneapi::mkl::blas::column_major::gemm_batch(
+          *q_sycl, transa2, transb2, m2, n2, k2, alpha2, a, lda2, stride_a,
+          b, ldb2, stride_b, beta2, c, ldc2, stride_c, batch_size);
+    };
 
     if (strided_mha) {
-      oneapi::mkl::blas::column_major::gemm_batch(
-          *q_sycl, transa2, transb2, m2, n2, k2, alpha2, v_d, lda2,
-          static_cast<int64_t>(nb_v2 / sizeof(float)), scores_base_ptr, ldb2,
-          seq_len_q * seq_len_kv, beta2, dst_d, ldc2,
-          static_cast<int64_t>(nb_dst2 / sizeof(float)), gsize2);
+      launch_value_gemm(v_d, v_head_stride, scores_base_ptr, score_head_stride,
+                        dst_d, dst_head_stride, batch * n_heads_q);
+    } else if (packed_batch_layout) {
+      const int64_t gqa_batch = batch * n_heads_kv;
+      for (int64_t g = 0; g < group_size; ++g) {
+        launch_value_gemm(v_d, v_head_stride,
+                          scores_base_ptr + g * score_head_stride,
+                          group_size * score_head_stride,
+                          dst_d + g * dst_head_stride,
+                          group_size * dst_head_stride, gqa_batch);
+      }
     } else {
-      oneapi::mkl::blas::column_major::gemm_batch(
-          *q_sycl, &transa2, &transb2, &m2, &n2, &k2, &alpha2, workspace.v_ptrs,
-          &lda2, (const float **)workspace.scores_ptrs, &ldb2, &beta2,
-          workspace.dst_ptrs, &ldc2, 1, &gsize2);
-      q_sycl->wait_and_throw();
+      for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t g = 0; g < group_size; ++g) {
+          launch_value_gemm(
+              v_d + b * v_batch_stride, v_head_stride,
+              scores_base_ptr + (b * n_heads_q + g) * score_head_stride,
+              group_size * score_head_stride,
+              dst_d + b * dst_batch_stride + g * dst_head_stride,
+              group_size * dst_head_stride, n_heads_kv);
+        }
+      }
     }
     return true;
   } catch (const std::exception &e) {

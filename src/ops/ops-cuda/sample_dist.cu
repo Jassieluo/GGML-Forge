@@ -6,27 +6,69 @@
 namespace ggml_ops_ext {
 namespace cuda {
 
-// Deterministic fused temperature-softmax + top-k/top-p sampling.
+// Deterministic fused temperature-softmax + top-k/top-p sampling (batched).
 //
 // Mirrors src/ops/ops-cpu/sample.cpp bit-for-bit in structure: a full sort of
 // (logit, index) pairs ordered by (logit desc, index asc), then a sequential
 // single-threaded softmax/normalize/scan so float summation order matches the
 // host reference exactly. Determinism and tie-breaking matter more than speed.
 //
-// Design: one block. The candidates are padded to a power of two and bitonic
-// sorted in shared memory (padding entries are (-inf, INT32_MAX) so they sort
-// strictly last and ties inside the padding still break by index). Thread 0
-// then performs the sequential selection. Shared memory is
-// padded * (sizeof(float) + sizeof(int32_t)) bytes, so the supported vocab is
-// capped at SAMPLE_DIST_MAX_VOCAB (4096 -> 32 KiB, within the 48 KiB default
-// static limit). The supports_ probe in ops_cuda.cu rejects larger vocabs and
-// the graph builder falls back.
-constexpr int64_t SAMPLE_DIST_MAX_VOCAB = 4096;
+// Small vocabs (<= 4096) sort entirely in shared memory inside one block per
+// batch item. Larger vocabs use a tiled global-memory bitonic sort with 2048-
+// element shared-memory tiles followed by the same sequential selection kernel.
+constexpr int64_t SAMPLE_DIST_MAX_SMEM_VOCAB = 4096;
+constexpr int64_t SAMPLE_DIST_GLOBAL_TILE = 2048;
 
-// Strict total order over (logit, index): logit descending, index ascending.
 __device__ inline bool sample_comes_before(float value_a, int32_t index_a, float value_b,
                                            int32_t index_b) {
     return value_a > value_b || (value_a == value_b && index_a < index_b);
+}
+
+__device__ inline int32_t sample_select_sorted(float* vals, const int32_t* idxs, int64_t vocab,
+                                               float raw_u, int32_t top_k, float top_p,
+                                               float temperature) {
+    const float u = fminf(fmaxf(raw_u, 0.0f), 0.999999f);
+    const int64_t keep = top_k > 0 ? (top_k < vocab ? top_k : vocab) : vocab;
+    const float max_logit = vals[0];
+
+    float total = 0.0f;
+    for (int64_t i = 0; i < keep; ++i) {
+        const float p = expf((vals[i] - max_logit) / temperature);
+        vals[i] = p;
+        total += p;
+    }
+    for (int64_t i = 0; i < keep; ++i) {
+        vals[i] /= total;
+    }
+
+    int64_t kept = keep;
+    if (top_p < 1.0f) {
+        float cumulative = 0.0f;
+        for (int64_t i = 0; i < keep; ++i) {
+            cumulative += vals[i];
+            if (cumulative >= top_p) {
+                kept = i + 1;
+                break;
+            }
+        }
+    }
+
+    float kept_total = 0.0f;
+    for (int64_t i = 0; i < kept; ++i) {
+        kept_total += vals[i];
+    }
+    const float threshold = u * kept_total;
+
+    float cumulative = 0.0f;
+    int32_t selected = idxs[kept - 1];
+    for (int64_t i = 0; i < kept; ++i) {
+        cumulative += vals[i];
+        if (cumulative > threshold) {
+            selected = idxs[i];
+            break;
+        }
+    }
+    return selected;
 }
 
 template <int block_size>
@@ -34,19 +76,18 @@ __global__ void sample_dist_kernel(const float* logits, const float* uniform, in
                                    int vocab, int padded, int32_t top_k, float top_p,
                                    float temperature) {
     extern __shared__ char smem[];
-    float* vals = (float*)smem;
-    int32_t* idxs = (int32_t*)(vals + padded);
+    float* vals = reinterpret_cast<float*>(smem);
+    int32_t* idxs = reinterpret_cast<int32_t*>(vals + padded);
     const int tid = threadIdx.x;
+    const int batch_idx = blockIdx.x;
+    const float* row_logits = logits + static_cast<int64_t>(batch_idx) * vocab;
 
     for (int i = tid; i < padded; i += block_size) {
-        vals[i] = i < vocab ? logits[i] : -INFINITY;
+        vals[i] = i < vocab ? row_logits[i] : -INFINITY;
         idxs[i] = i < vocab ? i : INT32_MAX;
     }
     __syncthreads();
 
-    // Bitonic sort; "ascending" means sample_comes_before order. Within one
-    // (k, j) step every pair (i, i^j) is touched by exactly one loop index, so
-    // steps only need a barrier between them.
     for (int k = 2; k <= padded; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
             for (int i = tid; i < padded; i += block_size) {
@@ -72,69 +113,160 @@ __global__ void sample_dist_kernel(const float* logits, const float* uniform, in
         }
     }
 
-    if (tid != 0) {
+    if (tid == 0) {
+        out[batch_idx] = sample_select_sorted(vals, idxs, vocab, uniform[batch_idx], top_k, top_p,
+                                              temperature);
+    }
+}
+
+template <int block_size, int tile_size>
+__global__ void sample_dist_init_local_sort_kernel(const float* logits, float* g_vals,
+                                                   int32_t* g_idxs, int64_t vocab,
+                                                   int64_t padded) {
+    __shared__ float s_vals[tile_size];
+    __shared__ int32_t s_idxs[tile_size];
+    const int tid = threadIdx.x;
+    const int64_t tile_base = static_cast<int64_t>(blockIdx.x) * tile_size;
+    const int64_t batch_idx = static_cast<int64_t>(blockIdx.y);
+    const float* row_logits = logits + batch_idx * vocab;
+    float* out_vals = g_vals + batch_idx * padded + tile_base;
+    int32_t* out_idxs = g_idxs + batch_idx * padded + tile_base;
+
+    for (int i = tid; i < tile_size; i += block_size) {
+        const int64_t global_i = tile_base + i;
+        s_vals[i] = global_i < vocab ? row_logits[global_i] : -INFINITY;
+        s_idxs[i] = global_i < vocab ? static_cast<int32_t>(global_i) : INT32_MAX;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= tile_size; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < tile_size; i += block_size) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const int64_t global_i = tile_base + i;
+                    const bool ascending = (global_i & k) == 0;
+                    const float vi = s_vals[i];
+                    const int32_t ii = s_idxs[i];
+                    const float vx = s_vals[ixj];
+                    const int32_t ix = s_idxs[ixj];
+                    const bool out_of_order = ascending
+                                                  ? sample_comes_before(vx, ix, vi, ii)
+                                                  : sample_comes_before(vi, ii, vx, ix);
+                    if (out_of_order) {
+                        s_vals[i] = vx;
+                        s_idxs[i] = ix;
+                        s_vals[ixj] = vi;
+                        s_idxs[ixj] = ii;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int i = tid; i < tile_size; i += block_size) {
+        out_vals[i] = s_vals[i];
+        out_idxs[i] = s_idxs[i];
+    }
+}
+
+__global__ void sample_dist_global_step_kernel(float* g_vals, int32_t* g_idxs, int64_t padded,
+                                               int64_t k, int64_t j) {
+    const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (pair_idx >= (padded >> 1)) {
         return;
     }
+    const int64_t batch_idx = static_cast<int64_t>(blockIdx.y);
+    float* vals = g_vals + batch_idx * padded;
+    int32_t* idxs = g_idxs + batch_idx * padded;
 
-    // Sequential selection replicating the host reference float-for-float:
-    // same operations in the same order over the sorted prefix.
-    float u = uniform[0];
-    u = fminf(fmaxf(u, 0.0f), 0.999999f);
-
-    const int keep = top_k > 0 ? (top_k < vocab ? top_k : vocab) : vocab;
-    const float max_logit = vals[0];
-
-    float total = 0.0f;
-    for (int i = 0; i < keep; ++i) {
-        const float p = expf((vals[i] - max_logit) / temperature);
-        vals[i] = p;
-        total += p;
+    const int64_t i = (pair_idx / j) * (j << 1) + (pair_idx & (j - 1));
+    const int64_t ixj = i + j;
+    const bool ascending = (i & k) == 0;
+    const float vi = vals[i];
+    const int32_t ii = idxs[i];
+    const float vx = vals[ixj];
+    const int32_t ix = idxs[ixj];
+    const bool out_of_order = ascending ? sample_comes_before(vx, ix, vi, ii)
+                                        : sample_comes_before(vi, ii, vx, ix);
+    if (out_of_order) {
+        vals[i] = vx;
+        idxs[i] = ix;
+        vals[ixj] = vi;
+        idxs[ixj] = ii;
     }
-    for (int i = 0; i < keep; ++i) {
-        vals[i] /= total;
-    }
+}
 
-    int kept = keep;
-    if (top_p < 1.0f) {
-        float cumulative = 0.0f;
-        for (int i = 0; i < keep; ++i) {
-            cumulative += vals[i];
-            if (cumulative >= top_p) {
-                kept = i + 1;
-                break;
+template <int block_size, int tile_size>
+__global__ void sample_dist_local_merge_kernel(float* g_vals, int32_t* g_idxs, int64_t padded,
+                                               int64_t k) {
+    __shared__ float s_vals[tile_size];
+    __shared__ int32_t s_idxs[tile_size];
+    const int tid = threadIdx.x;
+    const int64_t tile_base = static_cast<int64_t>(blockIdx.x) * tile_size;
+    const int64_t batch_idx = static_cast<int64_t>(blockIdx.y);
+    float* vals = g_vals + batch_idx * padded + tile_base;
+    int32_t* idxs = g_idxs + batch_idx * padded + tile_base;
+
+    const bool ascending = (tile_base & k) == 0;
+    for (int i = tid; i < tile_size; i += block_size) {
+        s_vals[i] = vals[i];
+        s_idxs[i] = idxs[i];
+    }
+    __syncthreads();
+
+    for (int j = tile_size >> 1; j > 0; j >>= 1) {
+        for (int i = tid; i < tile_size; i += block_size) {
+            const int ixj = i ^ j;
+            if (ixj > i) {
+                const float vi = s_vals[i];
+                const int32_t ii = s_idxs[i];
+                const float vx = s_vals[ixj];
+                const int32_t ix = s_idxs[ixj];
+                const bool out_of_order = ascending
+                                              ? sample_comes_before(vx, ix, vi, ii)
+                                              : sample_comes_before(vi, ii, vx, ix);
+                if (out_of_order) {
+                    s_vals[i] = vx;
+                    s_idxs[i] = ix;
+                    s_vals[ixj] = vi;
+                    s_idxs[ixj] = ii;
+                }
             }
         }
+        __syncthreads();
     }
 
-    float kept_total = 0.0f;
-    for (int i = 0; i < kept; ++i) {
-        kept_total += vals[i];
+    for (int i = tid; i < tile_size; i += block_size) {
+        vals[i] = s_vals[i];
+        idxs[i] = s_idxs[i];
     }
-    const float threshold = u * kept_total;
+}
 
-    float cumulative = 0.0f;
-    int32_t selected = idxs[kept - 1];
-    for (int i = 0; i < kept; ++i) {
-        cumulative += vals[i];
-        if (cumulative > threshold) {
-            selected = idxs[i];
-            break;
-        }
-    }
-    out[0] = selected;
+__global__ void sample_dist_select_kernel(float* g_vals, const int32_t* g_idxs,
+                                          const float* uniform, int32_t* out, int64_t vocab,
+                                          int64_t padded, int32_t top_k, float top_p,
+                                          float temperature) {
+    const int64_t batch_idx = static_cast<int64_t>(blockIdx.x);
+    out[batch_idx] = sample_select_sorted(g_vals + batch_idx * padded,
+                                          g_idxs + batch_idx * padded, vocab, uniform[batch_idx],
+                                          top_k, top_p, temperature);
 }
 
 bool ggml_cuda_op_sample_dist(ggml_backend_t backend, struct ggml_tensor* logits,
                               struct ggml_tensor* uniform, struct ggml_tensor* dst, int32_t top_k,
                               float top_p, float temperature) {
-    int device = ggml_ops_ext_bridge_cuda_get_device(backend);
-    cudaStream_t stream = (cudaStream_t)ggml_ops_ext_bridge_cuda_get_stream(backend);
+    const int device = ggml_ops_ext_bridge_cuda_get_device(backend);
+    cudaStream_t stream = static_cast<cudaStream_t>(ggml_ops_ext_bridge_cuda_get_stream(backend));
 
     CUDA_CHECK(cudaSetDevice(device));
 
     const int64_t vocab = logits->ne[0];
-    if (vocab <= 0 || vocab > SAMPLE_DIST_MAX_VOCAB) {
-        fprintf(stderr, "CUDA SampleDist: vocab out of range (%lld)\n", (long long)vocab);
+    const int64_t batch = logits->ne[1];
+    if (vocab <= 0 || batch <= 0) {
+        fprintf(stderr, "CUDA SampleDist: invalid shape (%lld, %lld)\n", (long long)vocab,
+                (long long)batch);
         return false;
     }
 
@@ -142,13 +274,45 @@ bool ggml_cuda_op_sample_dist(ggml_backend_t backend, struct ggml_tensor* logits
     while (padded < vocab) {
         padded <<= 1;
     }
-    const size_t shared_size = (size_t)padded * (sizeof(float) + sizeof(int32_t));
 
-    // The uniform scalar lives in DEVICE memory; it is read inside the kernel.
     constexpr int block_size = 256;
-    sample_dist_kernel<block_size><<<1, block_size, shared_size, stream>>>(
-        (const float*)logits->data, (const float*)uniform->data, (int32_t*)dst->data, (int)vocab,
-        (int)padded, top_k, top_p, temperature);
+    if (vocab <= SAMPLE_DIST_MAX_SMEM_VOCAB) {
+        const size_t shared_size = static_cast<size_t>(padded) * (sizeof(float) + sizeof(int32_t));
+        sample_dist_kernel<block_size><<<static_cast<unsigned>(batch), block_size, shared_size, stream>>>(
+            static_cast<const float*>(logits->data), static_cast<const float*>(uniform->data),
+            static_cast<int32_t*>(dst->data), static_cast<int>(vocab), static_cast<int>(padded),
+            top_k, top_p, temperature);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    const size_t total_padded = static_cast<size_t>(padded) * static_cast<size_t>(batch);
+    ops_cuda_alloc<float> vals_alloc(stream);
+    ops_cuda_alloc<int32_t> idxs_alloc(stream);
+    if (!vals_alloc.alloc(total_padded) || !idxs_alloc.alloc(total_padded)) {
+        return false;
+    }
+
+    const dim3 tile_grid(static_cast<unsigned>(padded / SAMPLE_DIST_GLOBAL_TILE),
+                         static_cast<unsigned>(batch));
+    sample_dist_init_local_sort_kernel<block_size, SAMPLE_DIST_GLOBAL_TILE>
+        <<<tile_grid, block_size, 0, stream>>>(static_cast<const float*>(logits->data),
+                                               vals_alloc.get(), idxs_alloc.get(), vocab, padded);
+
+    const int64_t half_padded = padded >> 1;
+    const dim3 pair_grid(static_cast<unsigned>((half_padded + block_size - 1) / block_size),
+                         static_cast<unsigned>(batch));
+    for (int64_t k = SAMPLE_DIST_GLOBAL_TILE << 1; k <= padded; k <<= 1) {
+        for (int64_t j = k >> 1; j >= SAMPLE_DIST_GLOBAL_TILE; j >>= 1) {
+            sample_dist_global_step_kernel<<<pair_grid, block_size, 0, stream>>>(
+                vals_alloc.get(), idxs_alloc.get(), padded, k, j);
+        }
+        sample_dist_local_merge_kernel<block_size, SAMPLE_DIST_GLOBAL_TILE>
+            <<<tile_grid, block_size, 0, stream>>>(vals_alloc.get(), idxs_alloc.get(), padded, k);
+    }
+
+    sample_dist_select_kernel<<<static_cast<unsigned>(batch), 1, 0, stream>>>(
+        vals_alloc.get(), idxs_alloc.get(), static_cast<const float*>(uniform->data),
+        static_cast<int32_t*>(dst->data), vocab, padded, top_k, top_p, temperature);
 
     return cudaGetLastError() == cudaSuccess;
 }

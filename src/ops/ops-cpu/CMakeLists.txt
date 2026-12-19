@@ -3,7 +3,8 @@ add_library(ggml_ops_ext_cpu
     matmul_f32.cpp
     conv_1d.cpp
     conv_transpose_1d.cpp
-    conv_nd.cpp
+    conv_nd/conv_nd.cpp
+    conv_nd/conv_nd_gemm.cpp
     pool_nd.cpp
     pad_nd.cpp
     adaptive_pool_nd.cpp

@@ -29,10 +29,10 @@ __device__ inline float attention_load_warp_slot(const char *row, int slot,
     const block_q4_0 *blk = reinterpret_cast<const block_q4_0 *>(row) + slot;
     const uint8_t packed = __ldg(&blk->qs[lane & 15]);
     const int quant = ((lane < 16) ? (packed & 0x0f) : (packed >> 4)) - 8;
-    return __half2float(blk->d) * static_cast<float>(quant);
+    return __half2float(__ldg(&blk->d)) * static_cast<float>(quant);
   } else if constexpr (Type == GGML_TYPE_Q8_0) {
     const block_q8_0 *blk = reinterpret_cast<const block_q8_0 *>(row) + slot;
-    return __half2float(blk->d) * static_cast<float>(__ldg(&blk->qs[lane]));
+    return __half2float(__ldg(&blk->d)) * static_cast<float>(__ldg(&blk->qs[lane]));
   } else {
     return load_quantized_row_value<Type>(row, 0, d, row_elements);
   }
@@ -80,13 +80,15 @@ __global__ void attention_streaming_kernel(
       dot += __shfl_down_sync(0xffffffff, dot, offset);
 
     float score = __shfl_sync(0xffffffff, dot, 0) * scale;
-    if (lane == 0 && bias) {
-      const char *bias_value = reinterpret_cast<const char *>(bias) +
-                               batch * nb_bias3 + h_q * nb_bias2 +
-                               iq * nb_bias1 + ik * nb_bias0;
-      score += *reinterpret_cast<const float *>(bias_value);
+    if (bias) {
+      if (lane == 0) {
+        const char *bias_value = reinterpret_cast<const char *>(bias) +
+                                 batch * nb_bias3 + h_q * nb_bias2 +
+                                 iq * nb_bias1 + ik * nb_bias0;
+        score += *reinterpret_cast<const float *>(bias_value);
+      }
+      score = __shfl_sync(0xffffffff, score, 0);
     }
-    score = __shfl_sync(0xffffffff, score, 0);
     if (isinf(score) && score < 0.0f)
       continue;
 
@@ -247,7 +249,8 @@ __global__ void attention_tiled_quantized_prefill_kernel(
 
 // Single-launch multi-warp fused decode kernel (head_dim <= 128, seq_len_q <= 8):
 // avoids scratch allocation, global partial round-trip, and the second reduction launch.
-template <ggml_type QType, ggml_type KType, ggml_type VType, int WarpsPerBlock>
+template <ggml_type QType, ggml_type KType, ggml_type VType, int WarpsPerBlock,
+          int MaxSlots>
 __global__ void attention_decode_fused_kernel(
     const void *q, const void *k, const void *v, const float *bias, void *dst,
     int64_t head_dim, int64_t seq_len_q, int64_t seq_len_kv, int64_t n_heads_q,
@@ -276,36 +279,108 @@ __global__ void attention_decode_fused_kernel(
 
   const char *q_row = reinterpret_cast<const char *>(q) + batch * nb_q3 +
                       h_q * nb_q2 + iq * nb_q1;
-  const int n_slots = static_cast<int>((head_dim + 31) >> 5);
+  const char *k_base =
+      reinterpret_cast<const char *>(k) + batch * nb_k3 + h_kv * nb_k2;
+  const char *v_base =
+      reinterpret_cast<const char *>(v) + batch * nb_v3 + h_kv * nb_v2;
+  const char *bias_base =
+      bias ? reinterpret_cast<const char *>(bias) + batch * nb_bias3 +
+                 h_q * nb_bias2 + iq * nb_bias1
+           : nullptr;
 
-  float q_reg[4] = {};
+  float q_reg[MaxSlots] = {};
 #pragma unroll
-  for (int slot = 0; slot < 4; ++slot) {
-    if (slot < n_slots) {
-      const int64_t d = lane + slot * 32;
-      if (d < head_dim) {
-        q_reg[slot] =
-            attention_load_warp_slot<QType>(q_row, slot, lane, nb_q0, head_dim);
-      }
+  for (int slot = 0; slot < MaxSlots; ++slot) {
+    const int64_t d = lane + slot * 32;
+    if (d < head_dim) {
+      q_reg[slot] =
+          attention_load_warp_slot<QType>(q_row, slot, lane, nb_q0, head_dim);
     }
   }
 
-  float accumulator[4] = {};
+  float accumulator[MaxSlots] = {};
   float running_max = -3.402823466e+38F;
   float running_sum = 0.0f;
 
-  for (int64_t ik = ik_begin; ik < ik_end; ++ik) {
-    const char *k_row = reinterpret_cast<const char *>(k) + batch * nb_k3 +
-                        h_kv * nb_k2 + ik * nb_k1;
-    float dot = 0.0f;
+  int64_t ik = ik_begin;
+  for (; ik + 4 <= ik_end; ik += 4) {
+    float s[4];
+    bool valid[4];
+    float tile_max = -3.402823466e+38F;
+    bool any_valid = false;
 #pragma unroll
-    for (int slot = 0; slot < 4; ++slot) {
-      if (slot < n_slots) {
+    for (int j = 0; j < 4; ++j) {
+      const char *k_row = k_base + (ik + j) * nb_k1;
+      float dot = 0.0f;
+#pragma unroll
+      for (int slot = 0; slot < MaxSlots; ++slot) {
         const int64_t d = lane + slot * 32;
         if (d < head_dim) {
           dot += q_reg[slot] * attention_load_warp_slot<KType>(
                                    k_row, slot, lane, nb_k0, head_dim);
         }
+      }
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        dot += __shfl_down_sync(0xffffffff, dot, offset);
+      }
+      float score = __shfl_sync(0xffffffff, dot, 0) * scale;
+      if (bias_base) {
+        if (lane == 0) {
+          score += *reinterpret_cast<const float *>(bias_base +
+                                                    (ik + j) * nb_bias0);
+        }
+        score = __shfl_sync(0xffffffff, score, 0);
+      }
+      s[j] = score;
+      valid[j] = !(isinf(score) && score < 0.0f);
+      if (valid[j]) {
+        tile_max = fmaxf(tile_max, score);
+        any_valid = true;
+      }
+    }
+    if (!any_valid) {
+      continue;
+    }
+    const float next_max = fmaxf(running_max, tile_max);
+    const float prev_scale =
+        running_sum == 0.0f ? 0.0f : __expf(running_max - next_max);
+    float w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      w[j] = valid[j] ? __expf(s[j] - next_max) : 0.0f;
+    }
+    running_sum = running_sum * prev_scale + (w[0] + w[1] + w[2] + w[3]);
+#pragma unroll
+    for (int slot = 0; slot < MaxSlots; ++slot) {
+      accumulator[slot] *= prev_scale;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (valid[j]) {
+        const char *v_row = v_base + (ik + j) * nb_v1;
+        const float wj = w[j];
+#pragma unroll
+        for (int slot = 0; slot < MaxSlots; ++slot) {
+          const int64_t d = lane + slot * 32;
+          if (d < head_dim) {
+            accumulator[slot] += wj * attention_load_warp_slot<VType>(
+                                          v_row, slot, lane, nb_v0, head_dim);
+          }
+        }
+      }
+    }
+    running_max = next_max;
+  }
+
+  for (; ik < ik_end; ++ik) {
+    const char *k_row = k_base + ik * nb_k1;
+    float dot = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < MaxSlots; ++slot) {
+      const int64_t d = lane + slot * 32;
+      if (d < head_dim) {
+        dot += q_reg[slot] * attention_load_warp_slot<KType>(
+                                 k_row, slot, lane, nb_k0, head_dim);
       }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -313,35 +388,31 @@ __global__ void attention_decode_fused_kernel(
     }
 
     float score = __shfl_sync(0xffffffff, dot, 0) * scale;
-    if (lane == 0 && bias) {
-      const char *bias_value = reinterpret_cast<const char *>(bias) +
-                               batch * nb_bias3 + h_q * nb_bias2 +
-                               iq * nb_bias1 + ik * nb_bias0;
-      score += *reinterpret_cast<const float *>(bias_value);
+    if (bias_base) {
+      if (lane == 0) {
+        score += *reinterpret_cast<const float *>(bias_base + ik * nb_bias0);
+      }
+      score = __shfl_sync(0xffffffff, score, 0);
     }
-    score = __shfl_sync(0xffffffff, score, 0);
     if (isinf(score) && score < 0.0f) {
       continue;
     }
 
     const float next_max = fmaxf(running_max, score);
     const float previous_scale =
-        running_sum == 0.0f ? 0.0f : expf(running_max - next_max);
-    const float current_scale = expf(score - next_max);
+        running_sum == 0.0f ? 0.0f : __expf(running_max - next_max);
+    const float current_scale = __expf(score - next_max);
     running_sum = running_sum * previous_scale + current_scale;
 
-    const char *v_row = reinterpret_cast<const char *>(v) + batch * nb_v3 +
-                        h_kv * nb_v2 + ik * nb_v1;
+    const char *v_row = v_base + ik * nb_v1;
 #pragma unroll
-    for (int slot = 0; slot < 4; ++slot) {
-      if (slot < n_slots) {
-        const int64_t d = lane + slot * 32;
-        if (d < head_dim) {
-          const float value = attention_load_warp_slot<VType>(
-              v_row, slot, lane, nb_v0, head_dim);
-          accumulator[slot] =
-              accumulator[slot] * previous_scale + current_scale * value;
-        }
+    for (int slot = 0; slot < MaxSlots; ++slot) {
+      const int64_t d = lane + slot * 32;
+      if (d < head_dim) {
+        const float value = attention_load_warp_slot<VType>(
+            v_row, slot, lane, nb_v0, head_dim);
+        accumulator[slot] =
+            accumulator[slot] * previous_scale + current_scale * value;
       }
     }
     running_max = next_max;
@@ -349,19 +420,17 @@ __global__ void attention_decode_fused_kernel(
 
   __shared__ float smem_max[WarpsPerBlock];
   __shared__ float smem_sum[WarpsPerBlock];
-  __shared__ float smem_acc[WarpsPerBlock][128];
+  __shared__ float smem_acc[WarpsPerBlock][MaxSlots * 32];
 
   if (lane == 0) {
     smem_max[warp] = running_max;
     smem_sum[warp] = running_sum;
   }
 #pragma unroll
-  for (int slot = 0; slot < 4; ++slot) {
-    if (slot < n_slots) {
-      const int64_t d = lane + slot * 32;
-      if (d < head_dim) {
-        smem_acc[warp][d] = accumulator[slot];
-      }
+  for (int slot = 0; slot < MaxSlots; ++slot) {
+    const int64_t d = lane + slot * 32;
+    if (d < head_dim) {
+      smem_acc[warp][d] = accumulator[slot];
     }
   }
   __syncthreads();
@@ -369,7 +438,7 @@ __global__ void attention_decode_fused_kernel(
   if (warp == 0) {
     float final_max = -3.402823466e+38F;
     float final_sum = 0.0f;
-    float final_acc[4] = {};
+    float final_acc[MaxSlots] = {};
 #pragma unroll
     for (int w = 0; w < WarpsPerBlock; ++w) {
       const float m = smem_max[w];
@@ -379,17 +448,15 @@ __global__ void attention_decode_fused_kernel(
       }
       const float new_max = fmaxf(final_max, m);
       const float old_scale =
-          final_sum == 0.0f ? 0.0f : expf(final_max - new_max);
-      const float w_scale = expf(m - new_max);
+          final_sum == 0.0f ? 0.0f : __expf(final_max - new_max);
+      const float w_scale = __expf(m - new_max);
       final_sum = final_sum * old_scale + ns * w_scale;
 #pragma unroll
-      for (int slot = 0; slot < 4; ++slot) {
-        if (slot < n_slots) {
-          const int64_t d = lane + slot * 32;
-          if (d < head_dim) {
-            final_acc[slot] =
-                final_acc[slot] * old_scale + smem_acc[w][d] * w_scale;
-          }
+      for (int slot = 0; slot < MaxSlots; ++slot) {
+        const int64_t d = lane + slot * 32;
+        if (d < head_dim) {
+          final_acc[slot] =
+              final_acc[slot] * old_scale + smem_acc[w][d] * w_scale;
         }
       }
       final_max = new_max;
@@ -399,17 +466,15 @@ __global__ void attention_decode_fused_kernel(
                     h_q * nb_dst2 + iq * nb_dst1;
     const float inv_sum = final_sum > 0.0f ? 1.0f / final_sum : 0.0f;
 #pragma unroll
-    for (int slot = 0; slot < 4; ++slot) {
-      if (slot < n_slots) {
-        const int64_t d = lane + slot * 32;
-        if (d < head_dim) {
-          if constexpr (QType == GGML_TYPE_F32) {
-            *reinterpret_cast<float *>(dst_row + d * nb_dst0) =
-                final_acc[slot] * inv_sum;
-          } else {
-            *reinterpret_cast<half *>(dst_row + d * nb_dst0) =
-                __float2half(final_acc[slot] * inv_sum);
-          }
+    for (int slot = 0; slot < MaxSlots; ++slot) {
+      const int64_t d = lane + slot * 32;
+      if (d < head_dim) {
+        if constexpr (QType == GGML_TYPE_F32) {
+          *reinterpret_cast<float *>(dst_row + d * nb_dst0) =
+              final_acc[slot] * inv_sum;
+        } else {
+          *reinterpret_cast<half *>(dst_row + d * nb_dst0) =
+              __float2half(final_acc[slot] * inv_sum);
         }
       }
     }
@@ -481,13 +546,15 @@ __global__ void attention_quantized_decode_split_kernel(
       dot += __shfl_down_sync(0xffffffff, dot, offset);
 
     float score = __shfl_sync(0xffffffff, dot, 0) * scale;
-    if (lane == 0 && bias) {
-      const char *bias_value = reinterpret_cast<const char *>(bias) +
-                               batch * nb_bias3 + h_q * nb_bias2 +
-                               iq * nb_bias1 + ik * nb_bias0;
-      score += *reinterpret_cast<const float *>(bias_value);
+    if (bias) {
+      if (lane == 0) {
+        const char *bias_value = reinterpret_cast<const char *>(bias) +
+                                 batch * nb_bias3 + h_q * nb_bias2 +
+                                 iq * nb_bias1 + ik * nb_bias0;
+        score += *reinterpret_cast<const float *>(bias_value);
+      }
+      score = __shfl_sync(0xffffffff, score, 0);
     }
-    score = __shfl_sync(0xffffffff, score, 0);
     if (isinf(score) && score < 0.0f)
       continue;
 
@@ -614,19 +681,49 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
         return;
       }
     }
-    constexpr int warps_per_block = 8;
-    attention_decode_fused_kernel<QType, KType, VType, warps_per_block>
-        <<<groups, warps_per_block * 32, 0, stream>>>(
-            q->data, k->data, v->data,
-            bias ? static_cast<const float *>(bias->data) : nullptr,
-            dst->data, q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
-            valid_length ? static_cast<const int32_t *>(valid_length->data)
-                         : nullptr,
-            scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
-            k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
-            dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
-            bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
-            bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+    if (q->ne[0] <= 32) {
+      constexpr int warps_per_block = 16;
+      attention_decode_fused_kernel<QType, KType, VType, warps_per_block, 1>
+          <<<groups, warps_per_block * 32, 0, stream>>>(
+              q->data, k->data, v->data,
+              bias ? static_cast<const float *>(bias->data) : nullptr,
+              dst->data, q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
+              valid_length ? static_cast<const int32_t *>(valid_length->data)
+                           : nullptr,
+              scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
+              k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
+              dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
+              bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
+              bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+    } else if (q->ne[0] <= 64) {
+      constexpr int warps_per_block = 16;
+      attention_decode_fused_kernel<QType, KType, VType, warps_per_block, 2>
+          <<<groups, warps_per_block * 32, 0, stream>>>(
+              q->data, k->data, v->data,
+              bias ? static_cast<const float *>(bias->data) : nullptr,
+              dst->data, q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
+              valid_length ? static_cast<const int32_t *>(valid_length->data)
+                           : nullptr,
+              scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
+              k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
+              dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
+              bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
+              bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+    } else {
+      constexpr int warps_per_block = 8;
+      attention_decode_fused_kernel<QType, KType, VType, warps_per_block, 4>
+          <<<groups, warps_per_block * 32, 0, stream>>>(
+              q->data, k->data, v->data,
+              bias ? static_cast<const float *>(bias->data) : nullptr,
+              dst->data, q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
+              valid_length ? static_cast<const int32_t *>(valid_length->data)
+                           : nullptr,
+              scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
+              k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
+              dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
+              bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
+              bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+    }
     return;
   }
   if constexpr (quantized_cache || f16_cache) {

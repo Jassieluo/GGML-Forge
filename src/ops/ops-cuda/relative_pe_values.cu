@@ -12,13 +12,15 @@ __global__ void relative_pe_values_kernel(const TW *weights, const TR *relative,
                                           int window) {
   extern __shared__ float shared_weights[];
   const int token = blockIdx.y;
-  const int head = blockIdx.z;
+  const int bh = blockIdx.z;
+  const int batch_idx = bh / heads;
+  const int head = bh % heads;
   const int key_begin = max(0, token - window);
   const int key_end = min(tokens, token + window + 1);
   const int key_count = key_end - key_begin;
   for (int index = threadIdx.x; index < key_count; index += blockDim.x) {
     shared_weights[index] = static_cast<float>(
-        weights[(head * tokens + token) * tokens + key_begin + index]);
+        weights[(bh * tokens + token) * tokens + key_begin + index]);
   }
   __syncthreads();
 
@@ -34,15 +36,16 @@ __global__ void relative_pe_values_kernel(const TW *weights, const TR *relative,
                relative[(head * emb_head_stride + relative_index) * width +
                         channel]);
   }
-  output[(token * heads + head) * width + channel] = static_cast<TW>(sum);
+  output[((batch_idx * tokens + token) * heads + head) * width + channel] =
+      static_cast<TW>(sum);
 }
 
 template <typename TW, typename TR>
 bool launch(cudaStream_t stream, const TW *weights, const TR *relative,
-            TW *output, int width, int tokens, int heads, int emb_head_stride,
-            int window) {
+            TW *output, int width, int tokens, int heads, int batch,
+            int emb_head_stride, int window) {
   constexpr int threads = 256;
-  const dim3 grid((width + threads - 1) / threads, tokens, heads);
+  const dim3 grid((width + threads - 1) / threads, tokens, heads * batch);
   const size_t shared_bytes =
       static_cast<size_t>(std::min(tokens, 2 * window + 1)) * sizeof(float);
   relative_pe_values_kernel<<<grid, threads, shared_bytes, stream>>>(
@@ -53,14 +56,15 @@ bool launch(cudaStream_t stream, const TW *weights, const TR *relative,
 template <typename TW>
 bool dispatch_relative(cudaStream_t stream, const TW *weights,
                        const ggml_tensor *relative, TW *output, int width,
-                       int tokens, int heads, int emb_head_stride, int window) {
+                       int tokens, int heads, int batch, int emb_head_stride,
+                       int window) {
   if (relative->type == GGML_TYPE_F32) {
     return launch(stream, weights, static_cast<const float *>(relative->data),
-                  output, width, tokens, heads, emb_head_stride, window);
+                  output, width, tokens, heads, batch, emb_head_stride, window);
   }
   if (relative->type == GGML_TYPE_F16) {
     return launch(stream, weights, static_cast<const half *>(relative->data),
-                  output, width, tokens, heads, emb_head_stride, window);
+                  output, width, tokens, heads, batch, emb_head_stride, window);
   }
   return false;
 }
@@ -80,19 +84,20 @@ bool ggml_cuda_op_relative_pe_values_entry(ggml_backend_t backend,
   const int width = static_cast<int>(params.emb_rel_v->ne[0]);
   const int tokens = static_cast<int>(weights->ne[1]);
   const int heads = static_cast<int>(weights->ne[2]);
+  const int batch = static_cast<int>(weights->ne[3] > 0 ? weights->ne[3] : 1);
   const int relative_length = static_cast<int>(params.emb_rel_v->ne[1]);
   const int emb_head_stride =
       params.emb_rel_v->ne[2] == 1 ? 0 : relative_length;
   if (weights->type == GGML_TYPE_F32) {
     return dispatch_relative(stream, static_cast<const float *>(weights->data),
                              params.emb_rel_v, static_cast<float *>(node->data),
-                             width, tokens, heads, emb_head_stride,
+                             width, tokens, heads, batch, emb_head_stride,
                              params.window_size);
   }
   if (weights->type == GGML_TYPE_F16) {
     return dispatch_relative(stream, static_cast<const half *>(weights->data),
                              params.emb_rel_v, static_cast<half *>(node->data),
-                             width, tokens, heads, emb_head_stride,
+                             width, tokens, heads, batch, emb_head_stride,
                              params.window_size);
   }
   return false;

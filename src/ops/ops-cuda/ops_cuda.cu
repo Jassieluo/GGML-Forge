@@ -223,12 +223,7 @@ static ops_probe_result supports_fused_norm_act(const ops_request& request) {
 }
 
 static ops_probe_result supports_sample_dist(const ops_request& request) {
-    if (!ops_validate_request_contract(ops_support_profile::gpu, request)) {
-        return false;
-    }
-    // Single-block shared-memory bitonic sort; must match SAMPLE_DIST_MAX_VOCAB
-    // in sample_dist.cu. Larger vocabs are honestly rejected (CPU fallback).
-    return request.srcs[0]->ne[0] <= 4096;
+    return ops_validate_request_contract(ops_support_profile::gpu, request);
 }
 
 static ops_probe_result supports_spectral(const ops_request& request) {

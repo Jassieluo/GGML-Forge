@@ -13,19 +13,69 @@ namespace ggml_ops_ext {
 namespace sycl {
 
 class SampleDistSYCLKernel;
+class SampleDistInitLocalSortSYCLKernel;
+class SampleDistGlobalStepSYCLKernel;
+class SampleDistLocalMergeSYCLKernel;
+class SampleDistSelectSYCLKernel;
 
-// Deterministic fused top-k/top-p/temperature sampling. The whole op runs in a
-// single work-group: the (logit, index) pairs are bitonic-sorted in shared
-// local memory to the exact order the CPU reference uses (logit descending,
-// index ascending — indices are unique so the order is a strict total order),
-// then work-item 0 replays the host algorithm sequentially so the float
-// summation order matches the reference bit for bit. Padding slots sort last
-// (lowest float value, INT32_MAX index).
-//
-// SLM budget: ops_sycl_sample_dist_max_vocab (4096) padded pairs * 8 bytes =
-// 32 KiB, within the 64 KiB limit of the target iGPU. The supports_ probe in
-// ops_sycl.cpp rejects larger vocabularies.
+namespace {
 
+inline bool sample_comes_before_sycl(float value_a, int32_t index_a, float value_b,
+                                     int32_t index_b) {
+    return value_a > value_b || (value_a == value_b && index_a < index_b);
+}
+
+inline int32_t sample_select_sorted_sycl(float* vals, const int32_t* idxs, int64_t vocab,
+                                         float raw_u, int32_t top_k, float top_p,
+                                         float temperature) {
+    const float u = ::sycl::fmin(::sycl::fmax(raw_u, 0.0f), 0.999999f);
+    const int64_t keep = top_k > 0 ? (top_k < vocab ? top_k : vocab) : vocab;
+    const float max_logit = vals[0];
+    float total = 0.0f;
+    for (int64_t i = 0; i < keep; ++i) {
+        const float p = ::sycl::exp((vals[i] - max_logit) / temperature);
+        vals[i] = p;
+        total += p;
+    }
+    for (int64_t i = 0; i < keep; ++i) {
+        vals[i] /= total;
+    }
+
+    int64_t kept = keep;
+    if (top_p < 1.0f) {
+        float cumulative = 0.0f;
+        for (int64_t i = 0; i < keep; ++i) {
+            cumulative += vals[i];
+            if (cumulative >= top_p) {
+                kept = i + 1;
+                break;
+            }
+        }
+    }
+
+    float kept_total = 0.0f;
+    for (int64_t i = 0; i < kept; ++i) {
+        kept_total += vals[i];
+    }
+    const float threshold = u * kept_total;
+    float cumulative = 0.0f;
+    int32_t selected = idxs[kept - 1];
+    for (int64_t i = 0; i < kept; ++i) {
+        cumulative += vals[i];
+        if (cumulative > threshold) {
+            selected = idxs[i];
+            break;
+        }
+    }
+    return selected;
+}
+
+} // namespace
+
+// Deterministic fused top-k/top-p/temperature sampling (batched).
+// Small vocabs (<= ops_sycl_sample_dist_max_vocab) run in one work-group per
+// batch item using SLM. Larger vocabs use a tiled global-memory bitonic sort
+// backed by ops_sycl_pool_alloc with 2048-element SLM tiles.
 bool ggml_sycl_op_sample_dist_entry(ggml_backend_t backend, struct ggml_tensor* node) {
     try {
         if (!node || !node->src[0] || !node->src[1]) {
@@ -42,7 +92,8 @@ bool ggml_sycl_op_sample_dist_entry(ggml_backend_t backend, struct ggml_tensor* 
         std::memcpy(&params, node->op_params, sizeof(params));
 
         const int64_t vocab = logits->ne[0];
-        if (vocab <= 0 || vocab > ops_sycl_sample_dist_max_vocab) {
+        const int64_t batch = logits->ne[1];
+        if (vocab <= 0 || batch <= 0) {
             return false;
         }
 
@@ -52,8 +103,8 @@ bool ggml_sycl_op_sample_dist_entry(ggml_backend_t backend, struct ggml_tensor* 
             return false;
         }
 
-        size_t padded = 1;
-        while (padded < static_cast<size_t>(vocab)) {
+        int64_t padded = 2;
+        while (padded < vocab) {
             padded <<= 1;
         }
 
@@ -65,49 +116,122 @@ bool ggml_sycl_op_sample_dist_entry(ggml_backend_t backend, struct ggml_tensor* 
         const float top_p = params.top_p;
         const float temperature = params.temperature;
 
-        queue->submit([&](::sycl::handler& handler) {
-            ::sycl::local_accessor<float, 1> value_l(::sycl::range<1>(padded), handler);
-            ::sycl::local_accessor<int32_t, 1> index_l(::sycl::range<1>(padded), handler);
-            handler.parallel_for<SampleDistSYCLKernel>(
-                ::sycl::nd_range<1>(workgroup_size, workgroup_size),
-                [=](::sycl::nd_item<1> item) {
-                    const size_t tid = item.get_local_linear_id();
-                    const size_t n = padded;
+        if (vocab <= ops_sycl_sample_dist_max_vocab) {
+            const size_t n = static_cast<size_t>(padded);
+            const size_t global_size = static_cast<size_t>(batch) * workgroup_size;
+            queue->submit([&](::sycl::handler& handler) {
+                ::sycl::local_accessor<float, 1> value_l(::sycl::range<1>(n), handler);
+                ::sycl::local_accessor<int32_t, 1> index_l(::sycl::range<1>(n), handler);
+                handler.parallel_for<SampleDistSYCLKernel>(
+                    ::sycl::nd_range<1>(global_size, workgroup_size),
+                    [=](::sycl::nd_item<1> item) {
+                        const size_t tid = item.get_local_linear_id();
+                        const int64_t batch_idx = static_cast<int64_t>(item.get_group_linear_id());
+                        const float* row_logits = logits_data + batch_idx * vocab;
 
-                    for (size_t i = tid; i < n; i += workgroup_size) {
-                        if (i < static_cast<size_t>(vocab)) {
-                            value_l[i] = logits_data[i];
-                            index_l[i] = static_cast<int32_t>(i);
-                        } else {
-                            value_l[i] = std::numeric_limits<float>::lowest();
-                            index_l[i] = std::numeric_limits<int32_t>::max();
+                        for (size_t i = tid; i < n; i += workgroup_size) {
+                            if (i < static_cast<size_t>(vocab)) {
+                                value_l[i] = row_logits[i];
+                                index_l[i] = static_cast<int32_t>(i);
+                            } else {
+                                value_l[i] = -std::numeric_limits<float>::infinity();
+                                index_l[i] = std::numeric_limits<int32_t>::max();
+                            }
                         }
+                        item.barrier(::sycl::access::fence_space::local_space);
+
+                        for (size_t k = 2; k <= n; k <<= 1) {
+                            for (size_t j = k >> 1; j > 0; j >>= 1) {
+                                for (size_t i = tid; i < n; i += workgroup_size) {
+                                    const size_t partner = i ^ j;
+                                    if (partner > i) {
+                                        const float value_a = value_l[i];
+                                        const float value_b = value_l[partner];
+                                        const int32_t index_a = index_l[i];
+                                        const int32_t index_b = index_l[partner];
+                                        const bool out_of_order =
+                                            sample_comes_before_sycl(value_b, index_b, value_a,
+                                                                     index_a);
+                                        const bool ascending = (i & k) == 0;
+                                        if (out_of_order == ascending) {
+                                            value_l[i] = value_b;
+                                            value_l[partner] = value_a;
+                                            index_l[i] = index_b;
+                                            index_l[partner] = index_a;
+                                        }
+                                    }
+                                }
+                                item.barrier(::sycl::access::fence_space::local_space);
+                            }
+                        }
+
+                        if (tid == 0) {
+                            out_data[batch_idx] = sample_select_sorted_sycl(
+                                value_l.get_multi_ptr<::sycl::access::decorated::no>().get(),
+                                index_l.get_multi_ptr<::sycl::access::decorated::no>().get(),
+                                vocab, uniform_data[batch_idx], top_k, top_p, temperature);
+                        }
+                    });
+            });
+            return true;
+        }
+
+        constexpr int64_t tile_size = 2048;
+        const size_t total_padded = static_cast<size_t>(padded) * static_cast<size_t>(batch);
+        ops_sycl_pool_alloc<float> vals_alloc(backend);
+        ops_sycl_pool_alloc<int32_t> idxs_alloc(backend);
+        if (!vals_alloc.alloc(total_padded) || !idxs_alloc.alloc(total_padded)) {
+            return false;
+        }
+        float* g_vals = vals_alloc.get();
+        int32_t* g_idxs = idxs_alloc.get();
+        const int64_t num_tiles = padded / tile_size;
+        const ::sycl::range<2> tile_global(static_cast<size_t>(batch),
+                                           static_cast<size_t>(num_tiles) * workgroup_size);
+        const ::sycl::range<2> tile_local(1, workgroup_size);
+
+        queue->submit([&](::sycl::handler& handler) {
+            ::sycl::local_accessor<float, 1> s_vals(::sycl::range<1>(tile_size), handler);
+            ::sycl::local_accessor<int32_t, 1> s_idxs(::sycl::range<1>(tile_size), handler);
+            handler.parallel_for<SampleDistInitLocalSortSYCLKernel>(
+                ::sycl::nd_range<2>(tile_global, tile_local),
+                [=](::sycl::nd_item<2> item) {
+                    const int64_t batch_idx = static_cast<int64_t>(item.get_group(0));
+                    const int64_t tile_base = static_cast<int64_t>(item.get_group(1)) * tile_size;
+                    const size_t tid = item.get_local_id(1);
+                    const float* row_logits = logits_data + batch_idx * vocab;
+                    float* out_vals = g_vals + batch_idx * padded + tile_base;
+                    int32_t* out_idxs = g_idxs + batch_idx * padded + tile_base;
+
+                    for (size_t i = tid; i < static_cast<size_t>(tile_size); i += workgroup_size) {
+                        const int64_t global_i = tile_base + static_cast<int64_t>(i);
+                        s_vals[i] = global_i < vocab ? row_logits[global_i]
+                                                     : -std::numeric_limits<float>::infinity();
+                        s_idxs[i] = global_i < vocab ? static_cast<int32_t>(global_i)
+                                                     : std::numeric_limits<int32_t>::max();
                     }
                     item.barrier(::sycl::access::fence_space::local_space);
 
-                    // Bitonic sort to (logit desc, index asc). The k/j loop
-                    // bounds are uniform across the work-group, so every
-                    // work-item reaches every barrier.
-                    for (size_t k = 2; k <= n; k <<= 1) {
-                        for (size_t j = k >> 1; j > 0; j >>= 1) {
-                            for (size_t i = tid; i < n; i += workgroup_size) {
-                                const size_t partner = i ^ j;
-                                if (partner > i) {
-                                    const float value_a = value_l[i];
-                                    const float value_b = value_l[partner];
-                                    const int32_t index_a = index_l[i];
-                                    const int32_t index_b = index_l[partner];
-                                    // True when the partner element belongs
-                                    // before element i in the target order.
-                                    const bool out_of_order =
-                                        value_b > value_a ||
-                                        (value_b == value_a && index_b < index_a);
-                                    const bool target_order_block = (i & k) == 0;
-                                    if (out_of_order == target_order_block) {
-                                        value_l[i] = value_b;
-                                        value_l[partner] = value_a;
-                                        index_l[i] = index_b;
-                                        index_l[partner] = index_a;
+                    for (int64_t k = 2; k <= tile_size; k <<= 1) {
+                        for (int64_t j = k >> 1; j > 0; j >>= 1) {
+                            for (size_t i = tid; i < static_cast<size_t>(tile_size);
+                                 i += workgroup_size) {
+                                const size_t ixj = i ^ static_cast<size_t>(j);
+                                if (ixj > i) {
+                                    const int64_t global_i = tile_base + static_cast<int64_t>(i);
+                                    const bool ascending = (global_i & k) == 0;
+                                    const float vi = s_vals[i];
+                                    const int32_t ii = s_idxs[i];
+                                    const float vx = s_vals[ixj];
+                                    const int32_t ix = s_idxs[ixj];
+                                    const bool out_of_order = ascending
+                                        ? sample_comes_before_sycl(vx, ix, vi, ii)
+                                        : sample_comes_before_sycl(vi, ii, vx, ix);
+                                    if (out_of_order) {
+                                        s_vals[i] = vx;
+                                        s_idxs[i] = ix;
+                                        s_vals[ixj] = vi;
+                                        s_idxs[ixj] = ii;
                                     }
                                 }
                             }
@@ -115,62 +239,115 @@ bool ggml_sycl_op_sample_dist_entry(ggml_backend_t backend, struct ggml_tensor* 
                         }
                     }
 
-                    // Sequential tail on a single work-item: replays the host
-                    // reference exactly (same accumulation order). No
-                    // collectives follow, so the divergence is safe.
-                    if (tid == 0) {
-                        float u = uniform_data[0];
-                        u = ::sycl::fmin(::sycl::fmax(u, 0.0f), 0.999999f);
-                        const int32_t keep =
-                            top_k > 0
-                                ? (top_k < static_cast<int32_t>(vocab)
-                                       ? top_k
-                                       : static_cast<int32_t>(vocab))
-                                : static_cast<int32_t>(vocab);
+                    for (size_t i = tid; i < static_cast<size_t>(tile_size); i += workgroup_size) {
+                        out_vals[i] = s_vals[i];
+                        out_idxs[i] = s_idxs[i];
+                    }
+                });
+        });
 
-                        // Softmax over the kept candidates (max first). The
-                        // sorted logits are overwritten in place with probs;
-                        // max_logit is latched before the first overwrite.
-                        const float max_logit = value_l[0];
-                        float total = 0.0f;
-                        for (int32_t i = 0; i < keep; ++i) {
-                            const float p =
-                                ::sycl::exp((value_l[i] - max_logit) / temperature);
-                            value_l[i] = p;
-                            total += p;
-                        }
-                        for (int32_t i = 0; i < keep; ++i) {
-                            value_l[i] /= total;
-                        }
+        const int64_t half_padded = padded >> 1;
+        const size_t pair_global_x =
+            static_cast<size_t>((half_padded + static_cast<int64_t>(workgroup_size) - 1) /
+                                static_cast<int64_t>(workgroup_size)) *
+            workgroup_size;
+        const ::sycl::range<2> pair_global(static_cast<size_t>(batch), pair_global_x);
 
-                        int32_t kept = keep;
-                        if (top_p < 1.0f) {
-                            float cumulative = 0.0f;
-                            for (int32_t i = 0; i < keep; ++i) {
-                                cumulative += value_l[i];
-                                if (cumulative >= top_p) {
-                                    kept = i + 1;
-                                    break;
+        for (int64_t k = tile_size << 1; k <= padded; k <<= 1) {
+            for (int64_t j = k >> 1; j >= tile_size; j >>= 1) {
+                queue->submit([&](::sycl::handler& handler) {
+                    handler.parallel_for<SampleDistGlobalStepSYCLKernel>(
+                        ::sycl::nd_range<2>(pair_global, tile_local),
+                        [=](::sycl::nd_item<2> item) {
+                            const int64_t pair_idx = static_cast<int64_t>(item.get_global_id(1));
+                            if (pair_idx >= half_padded) {
+                                return;
+                            }
+                            const int64_t batch_idx = static_cast<int64_t>(item.get_group(0));
+                            float* vals = g_vals + batch_idx * padded;
+                            int32_t* idxs = g_idxs + batch_idx * padded;
+
+                            const int64_t i = (pair_idx / j) * (j << 1) + (pair_idx & (j - 1));
+                            const int64_t ixj = i + j;
+                            const bool ascending = (i & k) == 0;
+                            const float vi = vals[i];
+                            const int32_t ii = idxs[i];
+                            const float vx = vals[ixj];
+                            const int32_t ix = idxs[ixj];
+                            const bool out_of_order = ascending
+                                ? sample_comes_before_sycl(vx, ix, vi, ii)
+                                : sample_comes_before_sycl(vi, ii, vx, ix);
+                            if (out_of_order) {
+                                vals[i] = vx;
+                                idxs[i] = ix;
+                                vals[ixj] = vi;
+                                idxs[ixj] = ii;
+                            }
+                        });
+                });
+            }
+
+            queue->submit([&](::sycl::handler& handler) {
+                ::sycl::local_accessor<float, 1> s_vals(::sycl::range<1>(tile_size), handler);
+                ::sycl::local_accessor<int32_t, 1> s_idxs(::sycl::range<1>(tile_size), handler);
+                handler.parallel_for<SampleDistLocalMergeSYCLKernel>(
+                    ::sycl::nd_range<2>(tile_global, tile_local),
+                    [=](::sycl::nd_item<2> item) {
+                        const int64_t batch_idx = static_cast<int64_t>(item.get_group(0));
+                        const int64_t tile_base =
+                            static_cast<int64_t>(item.get_group(1)) * tile_size;
+                        const size_t tid = item.get_local_id(1);
+                        float* vals = g_vals + batch_idx * padded + tile_base;
+                        int32_t* idxs = g_idxs + batch_idx * padded + tile_base;
+                        const bool ascending = (tile_base & k) == 0;
+
+                        for (size_t i = tid; i < static_cast<size_t>(tile_size);
+                             i += workgroup_size) {
+                            s_vals[i] = vals[i];
+                            s_idxs[i] = idxs[i];
+                        }
+                        item.barrier(::sycl::access::fence_space::local_space);
+
+                        for (int64_t j = tile_size >> 1; j > 0; j >>= 1) {
+                            for (size_t i = tid; i < static_cast<size_t>(tile_size);
+                                 i += workgroup_size) {
+                                const size_t ixj = i ^ static_cast<size_t>(j);
+                                if (ixj > i) {
+                                    const float vi = s_vals[i];
+                                    const int32_t ii = s_idxs[i];
+                                    const float vx = s_vals[ixj];
+                                    const int32_t ix = s_idxs[ixj];
+                                    const bool out_of_order = ascending
+                                        ? sample_comes_before_sycl(vx, ix, vi, ii)
+                                        : sample_comes_before_sycl(vi, ii, vx, ix);
+                                    if (out_of_order) {
+                                        s_vals[i] = vx;
+                                        s_idxs[i] = ix;
+                                        s_vals[ixj] = vi;
+                                        s_idxs[ixj] = ii;
+                                    }
                                 }
                             }
+                            item.barrier(::sycl::access::fence_space::local_space);
                         }
 
-                        float kept_total = 0.0f;
-                        for (int32_t i = 0; i < kept; ++i) {
-                            kept_total += value_l[i];
+                        for (size_t i = tid; i < static_cast<size_t>(tile_size);
+                             i += workgroup_size) {
+                            vals[i] = s_vals[i];
+                            idxs[i] = s_idxs[i];
                         }
-                        const float threshold = u * kept_total;
-                        float cumulative = 0.0f;
-                        int32_t selected = index_l[kept - 1];
-                        for (int32_t i = 0; i < kept; ++i) {
-                            cumulative += value_l[i];
-                            if (cumulative > threshold) {
-                                selected = index_l[i];
-                                break;
-                            }
-                        }
-                        *out_data = selected;
-                    }
+                    });
+            });
+        }
+
+        queue->submit([&](::sycl::handler& handler) {
+            handler.parallel_for<SampleDistSelectSYCLKernel>(
+                ::sycl::range<1>(static_cast<size_t>(batch)),
+                [=](::sycl::id<1> id) {
+                    const int64_t batch_idx = static_cast<int64_t>(id[0]);
+                    out_data[batch_idx] = sample_select_sorted_sycl(
+                        g_vals + batch_idx * padded, g_idxs + batch_idx * padded, vocab,
+                        uniform_data[batch_idx], top_k, top_p, temperature);
                 });
         });
         return true;

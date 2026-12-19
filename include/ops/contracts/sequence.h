@@ -67,9 +67,9 @@ inline bool ops_validate_pos_encoding(const ops_request& request) {
 }
 
 // ---- Fused temperature softmax + top-k/top-p sampling -----------------------
-// srcs: [logits (F32 [vocab], contiguous, single row), uniform (F32, 1 element
+// srcs: [logits (F32 [vocab, batch], contiguous), uniform (F32, [batch]
 // in [0, 1) supplied by the host so sampling stays reproducible)].
-// Output: I32 [1] sampled index.
+// Output: I32 [batch] sampled indices.
 // op_params: { int32 top_k (<= 0 disables); float top_p (>= 1 disables);
 //              float temperature (> 0) }.
 
@@ -86,16 +86,19 @@ inline bool ops_validate_sample_dist(const ops_request& request) {
     const ggml_tensor* logits = request.srcs[0];
     const ggml_tensor* uniform = request.srcs[1];
     if (logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) ||
-        logits->ne[0] <= 0 || logits->ne[1] != 1 || logits->ne[2] != 1 || logits->ne[3] != 1) {
+        logits->ne[0] <= 0 || logits->ne[1] <= 0 || logits->ne[2] != 1 || logits->ne[3] != 1) {
         return false;
     }
-    if (uniform->type != GGML_TYPE_F32 || ggml_nelements(uniform) != 1) return false;
+    const int64_t batch = logits->ne[1];
+    if (uniform->type != GGML_TYPE_F32 || !ggml_is_contiguous(uniform) ||
+        ggml_nelements(uniform) != batch) return false;
     ops_sample_dist_params params;
     std::memcpy(&params, request.params, sizeof(params));
     return std::isfinite(params.top_p) && std::isfinite(params.temperature) &&
            params.temperature > 0.0f &&
            (!request.output || (request.output->type == GGML_TYPE_I32 &&
-                                ggml_nelements(request.output) == 1));
+                                request.output->ne[0] == batch &&
+                                ggml_nelements(request.output) == batch));
 }
 
 // ---- Length regulator (variable-count frame repetition) ---------------------

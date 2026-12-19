@@ -4,7 +4,7 @@ add_library(ggml_ops_ext_cuda
     ops_cuda.cu
     conv_1d.cu
     conv_transpose_1d.cu
-    conv_nd.cu
+    conv_nd/conv_nd.cu
     pool_nd.cu
     pad_nd.cu
     adaptive_pool_nd.cu

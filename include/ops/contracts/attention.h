@@ -84,10 +84,10 @@ inline bool ops_validate_relative_pe_keys(const ops_request& request) {
     const ggml_tensor* emb = request.srcs[1];
     // Kernels index the embedding per head; a shared table (ne[2] == 1) is
     // broadcast, anything else must match the query's head count exactly.
-    // Kernels also iterate only [width, tokens, heads] — no batch dim.
+    // Kernels also iterate over [width, tokens, heads, batch]; embedding has no batch dim.
     return ops_is_float_activation_type(q->type) && ops_is_float_activation_type(emb->type) &&
            window_size >= 0 && q->ne[0] == emb->ne[0] && emb->ne[1] >= 2LL * window_size + 1 &&
-           (emb->ne[2] == 1 || emb->ne[2] == q->ne[2]) && q->ne[3] == 1 &&
+           (emb->ne[2] == 1 || emb->ne[2] == q->ne[2]) && q->ne[3] >= 1 && emb->ne[3] == 1 &&
            ggml_is_contiguous(q) && ggml_is_contiguous(emb);
 }
 
@@ -98,11 +98,12 @@ inline bool ops_validate_relative_pe_values(const ops_request& request) {
     std::memcpy(&window_size, request.params, sizeof(window_size));
     const ggml_tensor* weights = request.srcs[0];
     const ggml_tensor* emb = request.srcs[1];
-    // Same head-broadcast and no-batch rules as relative_pe_keys.
+    // Same head-broadcast rule as relative_pe_keys, supports batch >= 1.
     return ops_is_float_activation_type(weights->type) && ops_is_float_activation_type(emb->type) &&
            window_size >= 0 && weights->ne[0] == weights->ne[1] &&
            emb->ne[1] >= 2LL * window_size + 1 &&
-           (emb->ne[2] == 1 || emb->ne[2] == weights->ne[2]) && weights->ne[3] == 1 &&
+           (emb->ne[2] == 1 || emb->ne[2] == weights->ne[2]) &&
+           weights->ne[3] >= 1 && emb->ne[3] == 1 &&
            ggml_is_contiguous(weights) && ggml_is_contiguous(emb);
 }
 

@@ -24,7 +24,7 @@ struct ggml_tensor* ggml_ops_sample_dist(
         return nullptr;
     }
 
-    const int64_t ne[4] = { 1, 1, 1, 1 };
+    const int64_t ne[4] = { logits->ne[1], 1, 1, 1 };
     struct ggml_tensor* result = ggml_ops_ext::ops_new_virtual_node(
         ctx, ggml_ops_ext::GGML_OP_OPS_VIRT_SAMPLE_DIST, GGML_TYPE_I32, 1, ne, 2, srcs);
     ggml_set_op_params(result, &params, sizeof(params));

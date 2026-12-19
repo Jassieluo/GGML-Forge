@@ -187,34 +187,52 @@ int32_t reference_sample(const std::vector<float>& values, float u, int32_t top_
     return candidates[kept - 1];
 }
 
-bool run_sample(ggml_backend_t backend, const std::string& name, int32_t top_k, float top_p,
-                float temperature, float u) {
-    constexpr int64_t vocab = 96;
-    std::vector<float> logits(static_cast<size_t>(vocab));
-    for (size_t i = 0; i < logits.size(); ++i) {
-        logits[i] = 3.0f * std::sin(float(i) * 0.37f) + 0.02f * float(i % 11);
+bool run_sample(ggml_backend_t backend, const std::string& name, int64_t vocab, int64_t batch,
+                int32_t top_k, float top_p, float temperature, float base_u) {
+    std::vector<float> logits(static_cast<size_t>(vocab * batch));
+    for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t i = 0; i < vocab; ++i) {
+            logits[static_cast<size_t>(b * vocab + i)] =
+                3.0f * std::sin(float(i + b * 17) * 0.37f) +
+                0.02f * float((i + b * 3) % 11) +
+                (i == ((b * 997 + 13) % vocab) ? 2.5f : 0.0f);
+        }
+    }
+    std::vector<float> uniforms(static_cast<size_t>(batch));
+    for (int64_t b = 0; b < batch; ++b) {
+        uniforms[static_cast<size_t>(b)] = std::fmod(base_u + 0.19f * float(b), 0.99f);
     }
 
     ggml_context* ctx = ggml_init({1024 * 1024, nullptr, true});
-    ggml_tensor* logits_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, vocab);
-    ggml_tensor* uniform_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_tensor* logits_t = batch > 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, vocab, batch)
+                                      : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, vocab);
+    ggml_tensor* uniform_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, batch);
     ggml_tensor* out =
         ggml_ops_sample_dist(ctx, logits_t, uniform_t, top_k, top_p, temperature, backend);
     if (!out) { ggml_free(ctx); return skip_unsupported(name, "SampleDist"); }
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     ggml_backend_tensor_set(logits_t, logits.data(), 0, logits.size() * sizeof(float));
-    ggml_backend_tensor_set(uniform_t, &u, 0, sizeof(u));
+    ggml_backend_tensor_set(uniform_t, uniforms.data(), 0, uniforms.size() * sizeof(float));
     ggml_cgraph* graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, out);
     bool passed =
         ggml_ops_ext::ops_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
 
-    int32_t actual = -1;
-    ggml_backend_tensor_get(out, &actual, 0, sizeof(actual));
-    const int32_t expected = reference_sample(logits, u, top_k, top_p, temperature);
-    const bool match = passed && actual == expected;
-    std::cout << name << " SampleDist k=" << top_k << " p=" << top_p << " T=" << temperature
-              << " u=" << u << " got=" << actual << " want=" << expected
+    std::vector<int32_t> actual(static_cast<size_t>(batch), -1);
+    ggml_backend_tensor_get(out, actual.data(), 0, actual.size() * sizeof(int32_t));
+    bool match = passed;
+    for (int64_t b = 0; b < batch; ++b) {
+        std::vector<float> row(logits.begin() + b * vocab, logits.begin() + (b + 1) * vocab);
+        const int32_t expected =
+            reference_sample(row, uniforms[static_cast<size_t>(b)], top_k, top_p, temperature);
+        if (actual[static_cast<size_t>(b)] != expected) {
+            match = false;
+            std::cout << "  batch=" << b << " got=" << actual[static_cast<size_t>(b)]
+                      << " want=" << expected << "\n";
+        }
+    }
+    std::cout << name << " SampleDist V=" << vocab << " B=" << batch << " k=" << top_k
+              << " p=" << top_p << " T=" << temperature << " u=" << base_u
               << (match ? " PASSED\n" : " FAILED\n");
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
@@ -239,11 +257,16 @@ int main() {
         passed &= run_fused_norm_act(backend, name, false, ggml_ops_gate_activation::relu);
         passed &= run_pos_encoding(backend, name, false);
         passed &= run_pos_encoding(backend, name, true);
-        passed &= run_sample(backend, name, 0, 1.0f, 1.0f, 0.5f);
-        passed &= run_sample(backend, name, 8, 1.0f, 0.8f, 0.31f);
-        passed &= run_sample(backend, name, 0, 0.9f, 1.0f, 0.77f);
-        passed &= run_sample(backend, name, 12, 0.85f, 0.7f, 0.999f);
-        passed &= run_sample(backend, name, 1, 1.0f, 1.0f, 0.42f);
+        passed &= run_sample(backend, name, 96, 1, 0, 1.0f, 1.0f, 0.5f);
+        passed &= run_sample(backend, name, 96, 1, 8, 1.0f, 0.8f, 0.31f);
+        passed &= run_sample(backend, name, 96, 1, 0, 0.9f, 1.0f, 0.77f);
+        passed &= run_sample(backend, name, 96, 1, 12, 0.85f, 0.7f, 0.999f);
+        passed &= run_sample(backend, name, 96, 1, 1, 1.0f, 1.0f, 0.42f);
+        // Large vocab (> 4096) and batched sampling
+        passed &= run_sample(backend, name, 8192, 1, 50, 0.9f, 1.0f, 0.37f);
+        passed &= run_sample(backend, name, 8192, 1, 0, 1.0f, 1.0f, 0.61f);
+        passed &= run_sample(backend, name, 256, 4, 16, 0.9f, 0.9f, 0.25f);
+        passed &= run_sample(backend, name, 6000, 4, 32, 0.85f, 0.8f, 0.41f);
         ggml_backend_free(backend);
     }
     return passed ? 0 : 1;

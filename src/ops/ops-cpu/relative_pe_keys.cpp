@@ -49,14 +49,16 @@ float dot_product(const TQ *query, const TR *relative, int64_t length) {
 template <typename TQ, typename TR>
 void compute_relative_keys(const TQ *query, const TR *relative, TQ *output,
                            int64_t width, int64_t tokens, int64_t heads,
-                           int64_t emb_head_stride, float scale, int32_t window,
-                           int threads) {
+                           int64_t batch, int64_t emb_head_stride, float scale,
+                           int32_t window, int threads) {
+  const int64_t total_heads = batch * heads;
 #pragma omp parallel for collapse(2) num_threads(threads) schedule(static)
-  for (int64_t head = 0; head < heads; ++head) {
+  for (int64_t bh = 0; bh < total_heads; ++bh) {
     for (int64_t token = 0; token < tokens; ++token) {
-      TQ *output_row = output + (head * tokens + token) * tokens;
+      const int64_t head = bh % heads;
+      TQ *output_row = output + (bh * tokens + token) * tokens;
       std::memset(output_row, 0, static_cast<size_t>(tokens) * sizeof(TQ));
-      const TQ *query_row = query + (head * tokens + token) * width;
+      const TQ *query_row = query + (bh * tokens + token) * width;
       const int64_t key_begin = std::max<int64_t>(0, token - window);
       const int64_t key_end = std::min<int64_t>(tokens, token + window + 1);
       for (int64_t key = key_begin; key < key_end; ++key) {
@@ -73,18 +75,19 @@ void compute_relative_keys(const TQ *query, const TR *relative, TQ *output,
 template <typename TQ>
 bool dispatch_relative_type(const TQ *query, const ggml_tensor *relative,
                             TQ *output, int64_t width, int64_t tokens,
-                            int64_t heads, int64_t emb_head_stride, float scale,
+                            int64_t heads, int64_t batch,
+                            int64_t emb_head_stride, float scale,
                             int32_t window, int threads) {
   if (relative->type == GGML_TYPE_F32) {
     compute_relative_keys(query, static_cast<const float *>(relative->data),
-                          output, width, tokens, heads, emb_head_stride, scale,
-                          window, threads);
+                          output, width, tokens, heads, batch, emb_head_stride,
+                          scale, window, threads);
     return true;
   }
   if (relative->type == GGML_TYPE_F16) {
     compute_relative_keys(
         query, static_cast<const ggml_fp16_t *>(relative->data), output, width,
-        tokens, heads, emb_head_stride, scale, window, threads);
+        tokens, heads, batch, emb_head_stride, scale, window, threads);
     return true;
   }
   return false;
@@ -100,19 +103,20 @@ bool ops_cpu_op_relative_pe_keys(ggml_backend_t backend, ggml_tensor *node) {
   const int64_t width = query->ne[0];
   const int64_t tokens = query->ne[1];
   const int64_t heads = query->ne[2];
+  const int64_t batch = query->ne[3] > 0 ? query->ne[3] : 1;
   const int64_t emb_head_stride =
       params.emb_rel_k->ne[2] == 1 ? 0 : params.emb_rel_k->ne[1];
   const int threads = backend_thread_count(backend);
   if (query->type == GGML_TYPE_F32) {
     return dispatch_relative_type(
         static_cast<const float *>(query->data), params.emb_rel_k,
-        static_cast<float *>(node->data), width, tokens, heads, emb_head_stride,
-        params.scale, params.window_size, threads);
+        static_cast<float *>(node->data), width, tokens, heads, batch,
+        emb_head_stride, params.scale, params.window_size, threads);
   }
   if (query->type == GGML_TYPE_F16) {
     return dispatch_relative_type(
         static_cast<const ggml_fp16_t *>(query->data), params.emb_rel_k,
-        static_cast<ggml_fp16_t *>(node->data), width, tokens, heads,
+        static_cast<ggml_fp16_t *>(node->data), width, tokens, heads, batch,
         emb_head_stride, params.scale, params.window_size, threads);
   }
   return false;

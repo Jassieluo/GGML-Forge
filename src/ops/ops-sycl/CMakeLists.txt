@@ -4,7 +4,7 @@ add_library(ggml_ops_ext_sycl
     ops_sycl.cpp
     conv_1d.cpp
     conv_transpose_1d.cpp
-    conv_nd.cpp
+    conv_nd/conv_nd.cpp
     pool_nd.cpp
     pad_nd.cpp
     adaptive_pool_nd.cpp
@@ -71,7 +71,7 @@ set_source_files_properties(
     ops_sycl.cpp
     conv_1d.cpp
     conv_transpose_1d.cpp
-    conv_nd.cpp
+    conv_nd/conv_nd.cpp
     pool_nd.cpp
     pad_nd.cpp
     adaptive_pool_nd.cpp

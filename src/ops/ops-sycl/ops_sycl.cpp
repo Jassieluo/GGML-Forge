@@ -228,12 +228,7 @@ static ops_probe_result supports_selection(const ops_request& request) {
 static ops_probe_result supports_grid_sample(const ops_request& request){if(!ops_validate_grid_sample_2d(request))return false;auto i=request.srcs[0]->type,g=request.srcs[1]->type;return(i==GGML_TYPE_F32||i==GGML_TYPE_F16)&&(g==GGML_TYPE_F32||g==GGML_TYPE_F16);}
 
 static ops_probe_result supports_sample_dist(const ops_request& request) {
-    if (!ops_validate_sample_dist(request)) {
-        return false;
-    }
-    // The kernel bitonic-sorts the whole vocabulary in shared local memory in
-    // one work-group; honestly reject sizes beyond the SLM budget.
-    return request.srcs[0]->ne[0] <= ops_sycl_sample_dist_max_vocab;
+    return ops_validate_sample_dist(request);
 }
 
 static ops_probe_result supports_length_regulate(const ops_request& request) {
