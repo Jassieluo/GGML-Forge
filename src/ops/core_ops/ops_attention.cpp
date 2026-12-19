@@ -112,8 +112,12 @@ struct ggml_tensor *ggml_ops_attention(
       backend_name && std::strstr(backend_name, "SYCL") != nullptr;
   const bool is_cuda =
       backend_name && std::strstr(backend_name, "CUDA") != nullptr;
+  // CUDA F16 cache decode uses the CUDA attention split-KV kernel (same as the
+  // quantized decode path); the cast-to-F32 route is kept for CUDA prefill and
+  // for SYCL, where the F16 decode kernel measured slower than the cast path.
   const bool gpu_f16_cache =
-      (is_cuda || is_sycl) && compressed_cache && !quantized_cache;
+      (is_cuda || is_sycl) && compressed_cache && !quantized_cache &&
+      (q->ne[1] > 8 || is_sycl);
   const bool gpu_quantized_prefill =
       (is_cuda || is_sycl) && quantized_cache && q->ne[1] > 8;
   if (backend && !attn_w && !valid_length && !dependency && q->type == GGML_TYPE_F32 &&

@@ -370,7 +370,8 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
   constexpr bool quantized_cache =
       KType == GGML_TYPE_Q4_0 || KType == GGML_TYPE_Q8_0 ||
       VType == GGML_TYPE_Q4_0 || VType == GGML_TYPE_Q8_0;
-  if constexpr (quantized_cache) {
+  constexpr bool f16_cache = KType == GGML_TYPE_F16 && VType == GGML_TYPE_F16;
+  if constexpr (quantized_cache || f16_cache) {
     if (!valid_length && q->ne[0] <= 128) {
       if (q->ne[1] <= 8) {
         const int64_t n_splits =
