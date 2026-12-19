@@ -93,13 +93,21 @@ double measure(ggml_backend_t backend, GraphCase& graph_case, int iterations) {
         ggml_ops_ext::ops_backend_graph_compute(backend, graph_case.graph);
     }
     ggml_backend_synchronize(backend);
-    const auto start = std::chrono::steady_clock::now();
-    for (int i = 0; i < iterations; ++i) {
-        ggml_ops_ext::ops_backend_graph_compute(backend, graph_case.graph);
-        ggml_backend_synchronize(backend);
+    constexpr int samples = 5;
+    std::vector<double> sample_us;
+    sample_us.reserve(samples);
+    for (int sample = 0; sample < samples; ++sample) {
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        for (int i = 0; i < iterations; ++i) {
+            ggml_ops_ext::ops_backend_graph_compute(backend, graph_case.graph);
+            ggml_backend_synchronize(backend);
+        }
+        const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+        sample_us.push_back(
+            std::chrono::duration<double, std::micro>(end - start).count() / iterations);
     }
-    const auto end = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::micro>(end - start).count() / iterations;
+    std::sort(sample_us.begin(), sample_us.end());
+    return sample_us[samples / 2];
 }
 
 void benchmark(
@@ -141,13 +149,15 @@ void benchmark(
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string device_filter = argc > 1 ? argv[1] : "";
     testing::init_ops_backends();
     testing::OpsHookGuard hook_guard;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t device = ggml_backend_dev_get(i);
         const std::string name = ggml_backend_dev_name(device) ? ggml_backend_dev_name(device) : "unknown";
         if (name.find("BLAS") != std::string::npos) continue;
+        if (!device_filter.empty() && name.rfind(device_filter, 0) != 0) continue;
         ggml_backend_t backend = ggml_backend_dev_init(device, nullptr);
         if (!backend) continue;
         benchmark(backend, name.c_str(), "decode", GGML_TYPE_F32, 32, 1, 512, 16, 100);

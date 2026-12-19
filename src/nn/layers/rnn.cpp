@@ -1,6 +1,7 @@
 #include "nn/layers/rnn.h"
 
 #include "ops/builders.h"
+#include "ops/contracts/recurrent.h"
 
 #include <stdexcept>
 #include <string>
@@ -18,6 +19,14 @@ ggml_tensor* ensure_contiguous_f32(ggml_context* ctx, ggml_tensor* t) {
         t = ggml_cont(ctx, t);
     }
     return t;
+}
+
+ggml_tensor* ensure_recurrent_weight(ggml_context* ctx, ggml_tensor* t) {
+    if (!t) return nullptr;
+    if (ggml_ops_ext::ops_recurrent_weight_type_supported(t->type) && ggml_is_contiguous(t)) {
+        return t;
+    }
+    return ensure_contiguous_f32(ctx, t);
 }
 
 std::string tensor_desc(const ggml_tensor* t) {
@@ -72,8 +81,8 @@ tensor::Tensor LSTM::forward(
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
     ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());
-    ggml_tensor* wih = ensure_contiguous_f32(ctx, w_ih.tensor());
-    ggml_tensor* whh = ensure_contiguous_f32(ctx, w_hh.tensor());
+    ggml_tensor* wih = ensure_recurrent_weight(ctx, w_ih.tensor());
+    ggml_tensor* whh = ensure_recurrent_weight(ctx, w_hh.tensor());
     ggml_tensor* bih = ensure_contiguous_f32(ctx, b_ih.local_tensor());
     ggml_tensor* bhh = ensure_contiguous_f32(ctx, b_hh.local_tensor());
     ggml_tensor* h0_raw = ensure_contiguous_f32(ctx, h0.defined() ? h0.as_ggml_nd() : nullptr);
@@ -99,12 +108,12 @@ tensor::Tensor BiLSTM::forward(const tensor::Tensor& input) {
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
     ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());
-    ggml_tensor* wih_f = ensure_contiguous_f32(ctx, w_ih_f.tensor());
-    ggml_tensor* whh_f = ensure_contiguous_f32(ctx, w_hh_f.tensor());
+    ggml_tensor* wih_f = ensure_recurrent_weight(ctx, w_ih_f.tensor());
+    ggml_tensor* whh_f = ensure_recurrent_weight(ctx, w_hh_f.tensor());
     ggml_tensor* bih_f = ensure_contiguous_f32(ctx, b_ih_f.local_tensor());
     ggml_tensor* bhh_f = ensure_contiguous_f32(ctx, b_hh_f.local_tensor());
-    ggml_tensor* wih_r = ensure_contiguous_f32(ctx, w_ih_r.tensor());
-    ggml_tensor* whh_r = ensure_contiguous_f32(ctx, w_hh_r.tensor());
+    ggml_tensor* wih_r = ensure_recurrent_weight(ctx, w_ih_r.tensor());
+    ggml_tensor* whh_r = ensure_recurrent_weight(ctx, w_hh_r.tensor());
     ggml_tensor* bih_r = ensure_contiguous_f32(ctx, b_ih_r.local_tensor());
     ggml_tensor* bhh_r = ensure_contiguous_f32(ctx, b_hh_r.local_tensor());
 
@@ -132,8 +141,8 @@ tensor::Tensor GRU::forward(
     ggml_context* ctx = context.native_handle();
     ggml_backend_t b = resolve_backend(context);
     ggml_tensor* xf = ensure_contiguous_f32(ctx, input.as_ggml_nd());
-    ggml_tensor* wih = ensure_contiguous_f32(ctx, w_ih.tensor());
-    ggml_tensor* whh = ensure_contiguous_f32(ctx, w_hh.tensor());
+    ggml_tensor* wih = ensure_recurrent_weight(ctx, w_ih.tensor());
+    ggml_tensor* whh = ensure_recurrent_weight(ctx, w_hh.tensor());
     ggml_tensor* bih = ensure_contiguous_f32(ctx, b_ih.local_tensor());
     ggml_tensor* bhh = ensure_contiguous_f32(ctx, b_hh.local_tensor());
     ggml_tensor* h0_raw = ensure_contiguous_f32(ctx, h0.defined() ? h0.as_ggml_nd() : nullptr);

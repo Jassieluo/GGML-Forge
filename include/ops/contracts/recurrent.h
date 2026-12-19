@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/contracts/quantization.h"
 #include "ops/types.h"
 #include <cstdint>
 #include <cstring>
@@ -21,7 +22,8 @@ namespace ggml_ops_ext {
 //   i, f, o = sigmoid(...), g = tanh(...)
 //   c' = f * c + i * g;  h' = o * tanh(c')
 //
-// srcs (all F32, contiguous):
+// srcs (x, optional biases/states, output are F32 contiguous; weight_ih /
+// weight_hh accept F32, F16, BF16, or any ops_is_supported_quant_weight type):
 //   [0] x         [input_dim, steps, batch] (batch = ne[2] >= 1)
 //   [1] weight_ih [input_dim, G * hidden]   row g*hidden+j maps input -> gate g
 //   [2] weight_hh [hidden, G * hidden]
@@ -48,6 +50,11 @@ inline bool ops_validate_recurrent_state_shape(const ggml_tensor* state, int64_t
     return state->ne[1] == 1 || state->ne[1] == batch;
 }
 
+inline bool ops_recurrent_weight_type_supported(ggml_type type) noexcept {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 ||
+           ops_is_supported_quant_weight(type);
+}
+
 inline bool ops_validate_recurrent(const ops_request& request, bool lstm) {
     const int gates = lstm ? 4 : 3;
     if (!request.srcs || request.n_srcs < 3 || !request.params ||
@@ -64,7 +71,10 @@ inline bool ops_validate_recurrent(const ops_request& request, bool lstm) {
     const ggml_tensor* x = request.srcs[0];
     const ggml_tensor* w_ih = request.srcs[1];
     const ggml_tensor* w_hh = request.srcs[2];
-    for (int i = 0; i < n_srcs; ++i) {
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) return false;
+    if (!ops_recurrent_weight_type_supported(w_ih->type) || !ggml_is_contiguous(w_ih)) return false;
+    if (!ops_recurrent_weight_type_supported(w_hh->type) || !ggml_is_contiguous(w_hh)) return false;
+    for (int i = 3; i < n_srcs; ++i) {
         const ggml_tensor* t = request.srcs[i];
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
     }
@@ -75,6 +85,8 @@ inline bool ops_validate_recurrent(const ops_request& request, bool lstm) {
     const int64_t hidden = w_hh->ne[0];
     if (hidden < 1 || w_hh->ne[1] != gates * hidden) return false;
     if (w_ih->ne[0] != input_dim || w_ih->ne[1] != gates * hidden) return false;
+    if (ggml_is_quantized(w_ih->type) && input_dim % ggml_blck_size(w_ih->type) != 0) return false;
+    if (ggml_is_quantized(w_hh->type) && hidden % ggml_blck_size(w_hh->type) != 0) return false;
     if (n_srcs > 3 &&
         (n_srcs < 5 || ggml_nelements(request.srcs[3]) != gates * hidden)) return false;
     if (n_srcs > 4 && ggml_nelements(request.srcs[4]) != gates * hidden) return false;

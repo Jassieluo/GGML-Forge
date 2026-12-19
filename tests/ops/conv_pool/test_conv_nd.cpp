@@ -289,13 +289,21 @@ static bool run_benchmark(
         if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) return false;
     }
     ggml_backend_synchronize(backend);
-    const auto start = std::chrono::steady_clock::now();
-    for (int i = 0; i < iterations; ++i) {
-        if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) return false;
+    constexpr int samples = 5;
+    std::vector<double> sample_ms;
+    sample_ms.reserve(samples);
+    for (int sample = 0; sample < samples; ++sample) {
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        for (int i = 0; i < iterations; ++i) {
+            if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) return false;
+        }
+        ggml_backend_synchronize(backend);
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count() / iterations;
+        sample_ms.push_back(ms);
     }
-    ggml_backend_synchronize(backend);
-    const double milliseconds = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start).count() / iterations;
+    std::sort(sample_ms.begin(), sample_ms.end());
+    const double milliseconds = sample_ms[samples / 2];
     // A transposed convolution performs one kernel contribution per input
     // position; do not count stride-created output holes as dense MACs.
     const double operations = 2.0 * input_volume * channels * channels * kernel_volume;
@@ -305,7 +313,9 @@ static bool run_benchmark(
     if (dims == 3) std::cout << "x" << depth;
     std::cout << "x" << channels << " k=" << kernel
               << (transposed ? " transpose " : " forward ")
-              << milliseconds << " ms " << operations / (milliseconds * 1.0e6) << " GFLOP/s\n";
+              << milliseconds << " ms (min=" << sample_ms.front()
+              << " max=" << sample_ms.back() << ") "
+              << operations / (milliseconds * 1.0e6) << " GFLOP/s\n";
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     return true;

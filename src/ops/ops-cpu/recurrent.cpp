@@ -1,8 +1,11 @@
 #include "ops/cpu.h"
 #include "ops/ops.h"
+#include "f16_convert.h"
+#include "matmul_f32.h"
 #include "ops_cpu_common.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -13,20 +16,60 @@ inline float sigmoidf(float value) {
     return 1.0f / (1.0f + std::exp(-value));
 }
 
+const float* decode_weight_matrix_f32(
+    const ggml_tensor* w,
+    int64_t cols,
+    int64_t rows,
+    std::vector<float>& scratch,
+    int threads
+) {
+    if (w->type == GGML_TYPE_F32) {
+        return static_cast<const float*>(w->data);
+    }
+    scratch.resize(static_cast<size_t>(rows * cols));
+    if (w->type == GGML_TYPE_F16) {
+        const ggml_fp16_t* src = static_cast<const ggml_fp16_t*>(w->data);
+#pragma omp parallel for num_threads(threads) schedule(static) if (rows >= 8)
+        for (int64_t r = 0; r < rows; ++r) {
+            ops_cpu_f16_to_f32_row(src + r * cols, scratch.data() + r * cols, cols);
+        }
+        return scratch.data();
+    }
+    if (w->type == GGML_TYPE_BF16) {
+        const ggml_bf16_t* src = static_cast<const ggml_bf16_t*>(w->data);
+#pragma omp parallel for num_threads(threads) schedule(static) if (rows >= 8)
+        for (int64_t r = 0; r < rows; ++r) {
+            ops_cpu_bf16_to_f32_row(src + r * cols, scratch.data() + r * cols, cols);
+        }
+        return scratch.data();
+    }
+    const ggml_type_traits* traits = ggml_get_type_traits(w->type);
+    if (!traits || !traits->to_float) {
+        return nullptr;
+    }
+    const uint8_t* base = static_cast<const uint8_t*>(w->data);
+    const size_t row_bytes = ggml_row_size(w->type, cols);
+#pragma omp parallel for num_threads(threads) schedule(static) if (rows >= 8)
+    for (int64_t r = 0; r < rows; ++r) {
+        traits->to_float(base + static_cast<size_t>(r) * row_bytes, scratch.data() + r * cols, cols);
+    }
+    return scratch.data();
+}
+
 // gates_x[t * G*H + row] = bias_ih[row] + sum_i w_ih[row * in + i] * x[t * in + i]
 // The whole-sequence input projection is embarrassingly parallel; only the
 // recurrence below is sequential.
 void project_inputs(const float* x, const float* w_ih, const float* b_ih,
                     float* gates_x, int64_t input_dim, int64_t steps, int64_t gate_rows,
                     int threads) {
+    const int n_in = static_cast<int>(input_dim);
 #pragma omp parallel for collapse(2) num_threads(threads) schedule(static)
     for (int64_t t = 0; t < steps; ++t) {
         for (int64_t row = 0; row < gate_rows; ++row) {
             const float* x_t = x + t * input_dim;
             const float* w_row = w_ih + row * input_dim;
-            float sum = b_ih ? b_ih[row] : 0.0f;
-            for (int64_t i = 0; i < input_dim; ++i) sum += w_row[i] * x_t[i];
-            gates_x[t * gate_rows + row] = sum;
+            const float bias = b_ih ? b_ih[row] : 0.0f;
+            gates_x[t * gate_rows + row] = bias + ops_vec_dot_f32(n_in, w_row, x_t);
         }
     }
 }
@@ -34,20 +77,19 @@ void project_inputs(const float* x, const float* w_ih, const float* b_ih,
 // rh[row] = bias_hh[row] + sum_j w_hh[row * hidden + j] * h[j]
 void project_hidden(const float* h, const float* w_hh, const float* b_hh, float* rh,
                     int64_t hidden, int64_t gate_rows, int threads) {
+    const int n_hidden = static_cast<int>(hidden);
     if (threads > 1) {
 #pragma omp parallel for num_threads(threads) schedule(static)
         for (int64_t row = 0; row < gate_rows; ++row) {
             const float* w_row = w_hh + row * hidden;
-            float sum = b_hh ? b_hh[row] : 0.0f;
-            for (int64_t j = 0; j < hidden; ++j) sum += w_row[j] * h[j];
-            rh[row] = sum;
+            const float bias = b_hh ? b_hh[row] : 0.0f;
+            rh[row] = bias + ops_vec_dot_f32(n_hidden, w_row, h);
         }
     } else {
         for (int64_t row = 0; row < gate_rows; ++row) {
             const float* w_row = w_hh + row * hidden;
-            float sum = b_hh ? b_hh[row] : 0.0f;
-            for (int64_t j = 0; j < hidden; ++j) sum += w_row[j] * h[j];
-            rh[row] = sum;
+            const float bias = b_hh ? b_hh[row] : 0.0f;
+            rh[row] = bias + ops_vec_dot_f32(n_hidden, w_row, h);
         }
     }
 }
@@ -73,12 +115,18 @@ bool ops_cpu_op_gru(ggml_backend_t backend, ggml_tensor* node) {
     const bool h0_batched = h0 && h0->ne[1] > 1;
     const int threads = backend_thread_count(backend);
     float* out = static_cast<float*>(node->data);
-    const float* w_hh_d = static_cast<const float*>(w_hh->data);
+    std::vector<float> w_ih_scratch;
+    std::vector<float> w_hh_scratch;
+    const float* w_ih_d = decode_weight_matrix_f32(w_ih, input_dim, gate_rows, w_ih_scratch, threads);
+    const float* w_hh_d = decode_weight_matrix_f32(w_hh, hidden, gate_rows, w_hh_scratch, threads);
+    if (!w_ih_d || !w_hh_d) {
+        return false;
+    }
     const float* b_hh_d = b_hh ? static_cast<const float*>(b_hh->data) : nullptr;
     const float* h0_d = h0 ? static_cast<const float*>(h0->data) : nullptr;
 
     std::vector<float> gates_x(static_cast<size_t>(total_steps * gate_rows));
-    project_inputs(static_cast<const float*>(x->data), static_cast<const float*>(w_ih->data),
+    project_inputs(static_cast<const float*>(x->data), w_ih_d,
                    b_ih ? static_cast<const float*>(b_ih->data) : nullptr,
                    gates_x.data(), input_dim, total_steps, gate_rows, threads);
 
@@ -132,13 +180,19 @@ bool ops_cpu_op_lstm(ggml_backend_t backend, ggml_tensor* node) {
     const bool c0_batched = c0 && c0->ne[1] > 1;
     const int threads = backend_thread_count(backend);
     float* out = static_cast<float*>(node->data);
-    const float* w_hh_d = static_cast<const float*>(w_hh->data);
+    std::vector<float> w_ih_scratch;
+    std::vector<float> w_hh_scratch;
+    const float* w_ih_d = decode_weight_matrix_f32(w_ih, input_dim, gate_rows, w_ih_scratch, threads);
+    const float* w_hh_d = decode_weight_matrix_f32(w_hh, hidden, gate_rows, w_hh_scratch, threads);
+    if (!w_ih_d || !w_hh_d) {
+        return false;
+    }
     const float* b_hh_d = b_hh ? static_cast<const float*>(b_hh->data) : nullptr;
     const float* h0_d = h0 ? static_cast<const float*>(h0->data) : nullptr;
     const float* c0_d = c0 ? static_cast<const float*>(c0->data) : nullptr;
 
     std::vector<float> gates_x(static_cast<size_t>(total_steps * gate_rows));
-    project_inputs(static_cast<const float*>(x->data), static_cast<const float*>(w_ih->data),
+    project_inputs(static_cast<const float*>(x->data), w_ih_d,
                    b_ih ? static_cast<const float*>(b_ih->data) : nullptr,
                    gates_x.data(), input_dim, total_steps, gate_rows, threads);
 

@@ -108,6 +108,7 @@ bool ggml_sycl_op_stft_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_sycl_op_istft_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_sycl_op_gru_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_sycl_op_lstm_entry(ggml_backend_t backend, struct ggml_tensor* node);
+bool ggml_sycl_op_complex_abs_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_sycl_op_reduce_nd_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_sycl_op_arg_reduce_nd_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_sycl_op_selection_entry(ggml_backend_t backend, struct ggml_tensor* node);
@@ -258,13 +259,7 @@ static ops_probe_result supports_spectral(const ops_request& request) {
 }
 
 static ops_probe_result supports_recurrent(const ops_request& request) {
-    if (!ops_validate_request_contract(ops_support_profile::gpu, request)) {
-        return false;
-    }
-    // Single-work-group recurrence keeps h (+ c for LSTM) and the per-step
-    // gate scratch in shared local memory; honestly reject hidden sizes
-    // beyond the SLM budget (CPU fallback).
-    return request.srcs[2]->ne[0] <= ops_sycl_recurrent_max_hidden;
+    return ops_validate_request_contract(ops_support_profile::gpu, request);
 }
 
 static const ops_kernel_entry SYCL_KERNELS[] = {
@@ -363,6 +358,8 @@ static const ops_kernel_entry SYCL_KERNELS[] = {
                                             supports_recurrent, 100),
     make_ops_kernel<ggml_sycl_op_lstm_entry>(GGML_OP_OPS_VIRT_LSTM, "sycl.lstm",
                                              supports_recurrent, 100),
+    make_ops_kernel<ggml_sycl_op_complex_abs_entry>(GGML_OP_OPS_VIRT_COMPLEX_ABS,
+                                                    "sycl.complex_abs", supports_standard, 100),
 };
 
 void register_backend() {

@@ -63,8 +63,7 @@ std::vector<float> decode_rows(ggml_type type,
     return decoded;
 }
 
-bool run_case(ggml_backend_dev_t device, ggml_type weight_type) {
-    constexpr int64_t width = 64;
+bool run_case(ggml_backend_dev_t device, ggml_type weight_type, int64_t width = 64) {
     constexpr int64_t rows = 19;
     constexpr int64_t batches = 2;
     constexpr int64_t tokens = 7;
@@ -196,6 +195,8 @@ int main() {
         passed &= run_case(device, GGML_TYPE_F16);
         passed &= run_case(device, GGML_TYPE_Q4_0);
         passed &= run_case(device, GGML_TYPE_Q8_0);
+        passed &= run_case(device, GGML_TYPE_Q4_K, 256);
+        passed &= run_case(device, GGML_TYPE_Q6_K, 256);
     }
 
     passed &= require(tested_devices > 0, "no CPU, CUDA, or SYCL backend was tested");

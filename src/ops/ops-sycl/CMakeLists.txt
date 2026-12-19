@@ -26,6 +26,7 @@ add_library(ggml_ops_ext_sycl
     pos_encoding.cpp
     sample_dist.cpp
     stft.cpp
+    complex_abs.cpp
     length_regulate.cpp
     recurrent.cpp
     reduce_nd.cpp
@@ -92,6 +93,7 @@ set_source_files_properties(
     pos_encoding.cpp
     sample_dist.cpp
     stft.cpp
+    complex_abs.cpp
     length_regulate.cpp
     recurrent.cpp
     reduce_nd.cpp

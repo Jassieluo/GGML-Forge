@@ -89,6 +89,7 @@ bool ggml_cuda_op_istft_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_cuda_op_length_regulate_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_cuda_op_gru_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_cuda_op_lstm_entry(ggml_backend_t backend, struct ggml_tensor* node);
+bool ggml_cuda_op_complex_abs_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_cuda_op_reduce_nd_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_cuda_op_arg_reduce_nd_entry(ggml_backend_t backend, struct ggml_tensor* node);
 bool ggml_cuda_op_selection_entry(ggml_backend_t backend, struct ggml_tensor* node);
@@ -255,15 +256,7 @@ static ops_probe_result supports_length_regulate(const ops_request& request) {
 }
 
 static ops_probe_result supports_recurrent(const ops_request& request) {
-    if (!ops_validate_request_contract(ops_support_profile::gpu, request)) {
-        return false;
-    }
-    // The recurrence runs in a single resident block keeping h (+ c for LSTM)
-    // and the per-step gate scratch in shared memory: LSTM worst case
-    // (1 + 1 + 4) * hidden floats = 24 KiB at hidden = 1024, within the
-    // 48 KiB default limit. Larger hidden sizes are honestly rejected
-    // (CPU fallback). Must match the shared layout in recurrent.cu.
-    return request.srcs[2]->ne[0] <= 1024;
+    return ops_validate_request_contract(ops_support_profile::gpu, request);
 }
 
 static const ops_kernel_entry CUDA_KERNELS[] = {
@@ -361,6 +354,8 @@ static const ops_kernel_entry CUDA_KERNELS[] = {
                                             supports_recurrent, 100),
     make_ops_kernel<ggml_cuda_op_lstm_entry>(GGML_OP_OPS_VIRT_LSTM, "cuda.lstm",
                                              supports_recurrent, 100),
+    make_ops_kernel<ggml_cuda_op_complex_abs_entry>(GGML_OP_OPS_VIRT_COMPLEX_ABS,
+                                                    "cuda.complex_abs", supports_standard, 100),
 };
 
 void register_backend() {

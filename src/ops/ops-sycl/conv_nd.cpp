@@ -28,17 +28,14 @@ class ConvNDIm2colBiasKernel;
 template <int QuantType, typename WeightT, typename ValueT>
 class ConvNDPackWeightFloatKernel;
 
-template <int QuantType, typename WeightT, typename ValueT>
-class ConvTransposeNDPackWeightFloatKernel;
+template <int QuantType, typename WeightT, typename ValueT, typename PackedT>
+class ConvTransposeNDPackWeightKernel;
 
 template <int QuantType, typename WeightT, typename ValueT>
 class ConvTransposeNDCol2ImFloatKernel;
 
 template <int QuantType, typename WeightT, typename ValueT>
 class ConvNDOutFromFloatKernel;
-
-template <int QuantType, typename WeightT, typename ValueT>
-class ConvTransposeNDInputCastKernel;
 
 template <int QuantType, typename WeightT>
 inline float conv_nd_weight_sycl(
@@ -334,20 +331,20 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
     if (!ggml_is_contiguous(values.input) || !ggml_is_contiguous(output)) return false;
     const int64_t input_volume = desc.input_size[0] * desc.input_size[1] * desc.input_size[2];
     const int64_t output_volume = desc.output_size[0] * desc.output_size[1] * desc.output_size[2];
-    if constexpr (std::is_same_v<ValueT, ::sycl::half>) {
-        if (input_volume > 256) return false;  // measured: this path loses to the old phase kernel on larger f16 maps
-    }
     const int64_t K = desc.input_channels_per_group;
     const int64_t N = desc.output_channels_per_group * desc.kernel_volume;
     if (input_volume <= 0 || output_volume <= 0 || K <= 0 || N <= 0) return false;
 
     const int64_t total_weight = desc.groups * N * K;
     const int64_t total_col = desc.batch * desc.groups * input_volume * N;
-    ops_sycl_pool_alloc<float> packed_weight_alloc(backend);
+    // F16 activation -> pack the weights as half too and use oneMKL's mixed
+    // half/half/float gemm (no activation cast, F32 accumulation/output).
+    using PackedT = std::conditional_t<std::is_same_v<ValueT, ::sycl::half>, ::sycl::half, float>;
+    ops_sycl_pool_alloc<PackedT> packed_weight_alloc(backend);
     ops_sycl_pool_alloc<float> col_alloc(backend);
     if (!packed_weight_alloc.alloc(static_cast<size_t>(total_weight))) return false;
     if (!col_alloc.alloc(static_cast<size_t>(total_col))) return false;
-    float* packed_weight = packed_weight_alloc.get();
+    PackedT* packed_weight = packed_weight_alloc.get();
     float* col = col_alloc.get();
 
     const int64_t row_elements = desc.weight_layout == ops_weight_layout::flattened_rows
@@ -356,7 +353,7 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
                  weight_nb2 = values.weight->nb[2];
     const void* weight = values.weight->data;
     queue->submit([&](::sycl::handler& handler) {
-        handler.parallel_for<ConvTransposeNDPackWeightFloatKernel<QuantType, WeightT, ValueT>>(
+        handler.parallel_for<ConvTransposeNDPackWeightKernel<QuantType, WeightT, ValueT, PackedT>>(
             ::sycl::range<1>(static_cast<size_t>(total_weight)), [=](::sycl::id<1> id) {
                 const int64_t idx = static_cast<int64_t>(id[0]);
                 const int64_t ic = idx % K;
@@ -366,37 +363,22 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
                 const int64_t local_oc = n / desc.kernel_volume;
                 const int64_t kernel = n % desc.kernel_volume;
                 const int64_t global_ic = group * K + ic;
-                packed_weight[idx] = conv_nd_weight_sycl<QuantType, WeightT>(
+                packed_weight[idx] = static_cast<PackedT>(conv_nd_weight_sycl<QuantType, WeightT>(
                     weight, kernel, global_ic, local_oc, row_elements, desc.kernel_volume,
-                    desc.weight_layout, weight_nb0, weight_nb1, weight_nb2);
+                    desc.weight_layout, weight_nb0, weight_nb1, weight_nb2));
             });
     });
 
-    const float* input = nullptr;
-    ops_sycl_pool_alloc<float> input_f32_alloc(backend);
-    if constexpr (std::is_same_v<ValueT, float>) {
-        input = static_cast<const float*>(values.input->data);
-    } else {
-        if (!input_f32_alloc.alloc(static_cast<size_t>(ggml_nelements(values.input)))) return false;
-        const ValueT* input_src = static_cast<const ValueT*>(values.input->data);
-        float* input_dst = input_f32_alloc.get();
-        const int64_t input_total = ggml_nelements(values.input);
-        queue->submit([&](::sycl::handler& handler) {
-            handler.parallel_for<ConvTransposeNDInputCastKernel<QuantType, WeightT, ValueT>>(
-                ::sycl::range<1>(static_cast<size_t>(input_total)), [=](::sycl::id<1> id) {
-                    const int64_t idx = static_cast<int64_t>(id[0]);
-                    input_dst[idx] = static_cast<float>(input_src[idx]);
-                });
-        });
-        input = input_dst;
-    }
+    const ValueT* input = static_cast<const ValueT*>(values.input->data);
     std::vector<::sycl::event> events;
     events.reserve(static_cast<size_t>(desc.batch * desc.groups));
     for (int64_t batch = 0; batch < desc.batch; ++batch) {
         for (int64_t group = 0; group < desc.groups; ++group) {
-            const float* in_g = input + (batch * desc.input_channels + group * K) * input_volume;
-            const float* w_g = packed_weight + group * N * K;
+            const ValueT* in_g = input + (batch * desc.input_channels + group * K) * input_volume;
+            const PackedT* w_g = packed_weight + group * N * K;
             float* col_g = col + (batch * desc.groups + group) * input_volume * N;
+            // For F16 this resolves to oneMKL's mixed half/half/float gemm
+            // overload; for F32 it is the ordinary sgemm.
             events.push_back(oneapi::mkl::blas::column_major::gemm(
                 *queue,
                 oneapi::mkl::transpose::nontrans,
@@ -412,8 +394,6 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
 
     const auto enc = values.encoded;
     const int64_t total_out = desc.batch * desc.groups * output_volume * desc.output_channels_per_group;
-    const size_t output_nb0 = output->nb[0], output_nb1 = output->nb[1];
-    const size_t output_nb2 = output->nb[2], output_nb3 = output->nb[3];
     const void* bias = values.bias ? values.bias->data : nullptr;
     const int bias_type = !values.bias || values.bias->type == GGML_TYPE_F32 ? 0 : 1;
     char* output_base = static_cast<char*>(output->data);
@@ -422,44 +402,91 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
         handler.parallel_for<ConvTransposeNDCol2ImFloatKernel<QuantType, WeightT, ValueT>>(
             ::sycl::range<1>(static_cast<size_t>(total_out)), [=](::sycl::id<1> id) {
                 const int64_t idx = static_cast<int64_t>(id[0]);
-                const int64_t local_oc = idx % desc.output_channels_per_group;
-                const int64_t t = idx / desc.output_channels_per_group;
-                const int64_t spatial = t % output_volume;
-                const int64_t t2 = t / output_volume;
+                // spatial-fastest order: consecutive work items read neighbouring
+                // col entries and write neighbouring output elements (the old
+                // channel-fastest mapping was strided on both sides).
+                const int64_t spatial = idx % output_volume;
+                const int64_t t = idx / output_volume;
+                const int64_t local_oc = t % desc.output_channels_per_group;
+                const int64_t t2 = t / desc.output_channels_per_group;
                 const int64_t group = t2 % desc.groups;
                 const int64_t batch = t2 / desc.groups;
                 const int64_t oc = group * desc.output_channels_per_group + local_oc;
+
                 const int64_t ox = spatial % desc.output_size[0];
                 const int64_t orem = spatial / desc.output_size[0];
                 const int64_t oy = orem % desc.output_size[1];
                 const int64_t oz = orem / desc.output_size[1];
+
                 float sum = 0.0f;
                 if (bias) {
                     sum = bias_type == 0 ? static_cast<const float*>(bias)[oc]
                                          : static_cast<float>(static_cast<const ::sycl::half*>(bias)[oc]);
                 }
                 const float* col_g = col + (batch * desc.groups + group) * input_volume * N;
-                for (int64_t kernel = 0; kernel < desc.kernel_volume; ++kernel) {
-                    const int64_t kx = kernel % desc.kernel_size[0];
-                    const int64_t krem = kernel / desc.kernel_size[0];
-                    const int64_t ky = krem % desc.kernel_size[1];
-                    const int64_t kz = krem / desc.kernel_size[1];
-                    const int64_t sx = ox + enc.padding_before[0] - kx * enc.dilation[0];
-                    const int64_t sy = oy + enc.padding_before[1] - ky * enc.dilation[1];
-                    const int64_t sz = oz + enc.padding_before[2] - kz * enc.dilation[2];
-                    if (sx < 0 || sy < 0 || sz < 0) continue;
-                    if (sx % enc.stride[0] || sy % enc.stride[1] || sz % enc.stride[2]) continue;
-                    const int64_t ix = sx / enc.stride[0];
-                    const int64_t iy = sy / enc.stride[1];
-                    const int64_t iz = sz / enc.stride[2];
-                    if (ix >= desc.input_size[0] || iy >= desc.input_size[1] || iz >= desc.input_size[2]) continue;
-                    const int64_t i = ix + desc.input_size[0] * (iy + desc.input_size[1] * iz);
-                    sum += col_g[(local_oc * desc.kernel_volume + kernel) * input_volume + i];
+                const float* col_oc = col_g + local_oc * desc.kernel_volume * input_volume;
+                const int64_t kx_size = desc.kernel_size[0];
+                const int64_t ky_size = desc.kernel_size[1];
+                const int64_t kz_size = desc.kernel_size[2];
+                const int64_t in_x = desc.input_size[0];
+                const int64_t in_y = desc.input_size[1];
+                const int64_t in_z = desc.input_size[2];
+                const int64_t stride_x = enc.stride[0];
+                const int64_t stride_y = enc.stride[1];
+                const int64_t stride_z = enc.stride[2];
+
+                if (enc.dilation[0] == 1 && enc.dilation[1] == 1 && enc.dilation[2] == 1) {
+                    // Valid kernel taps for one axis are k = (coord + pad) % stride,
+                    // then += stride; the corresponding input index starts at
+                    // (coord + pad) / stride and decreases by one per tap.  This
+                    // avoids the per-tap div/mod and skips stride holes entirely.
+                    const int64_t sx0 = ox + enc.padding_before[0];
+                    const int64_t sy0 = oy + enc.padding_before[1];
+                    const int64_t sz0 = oz + enc.padding_before[2];
+                    for (int64_t kz = sz0 % stride_z, iz = sz0 / stride_z; kz < kz_size && iz >= 0;
+                         kz += stride_z, --iz) {
+                        if (iz >= in_z) continue;
+                        for (int64_t ky = sy0 % stride_y, iy = sy0 / stride_y; ky < ky_size && iy >= 0;
+                             ky += stride_y, --iy) {
+                            if (iy >= in_y) continue;
+                            for (int64_t kx = sx0 % stride_x, ix = sx0 / stride_x; kx < kx_size && ix >= 0;
+                                 kx += stride_x, --ix) {
+                                if (ix >= in_x) continue;
+                                const int64_t kernel = kx + kx_size * (ky + ky_size * kz);
+                                const int64_t i = ix + in_x * (iy + in_y * iz);
+                                sum += col_oc[kernel * input_volume + i];
+                            }
+                        }
+                    }
+                } else {
+                    for (int64_t kz = 0; kz < kz_size; ++kz) {
+                        const int64_t sz = oz + enc.padding_before[2] - kz * enc.dilation[2];
+                        if (sz < 0 || sz % stride_z) continue;
+                        const int64_t iz = sz / stride_z;
+                        if (iz >= in_z) continue;
+                        for (int64_t ky = 0; ky < ky_size; ++ky) {
+                            const int64_t sy = oy + enc.padding_before[1] - ky * enc.dilation[1];
+                            if (sy < 0 || sy % stride_y) continue;
+                            const int64_t iy = sy / stride_y;
+                            if (iy >= in_y) continue;
+                            for (int64_t kx = 0; kx < kx_size; ++kx) {
+                                const int64_t sx = ox + enc.padding_before[0] - kx * enc.dilation[0];
+                                if (sx < 0 || sx % stride_x) continue;
+                                const int64_t ix = sx / stride_x;
+                                if (ix >= in_x) continue;
+                                const int64_t kernel = kx + kx_size * (ky + ky_size * kz);
+                                const int64_t i = ix + in_x * (iy + in_y * iz);
+                                sum += col_oc[kernel * input_volume + i];
+                            }
+                        }
+                    }
                 }
-                char* out_addr = desc.spatial_dims == 2
-                    ? output_base + batch * output_nb3 + oc * output_nb2 + oy * output_nb1 + ox * output_nb0
-                    : output_base + batch * output_nb2 + oc * output_nb1 + spatial * output_nb0;
-                *reinterpret_cast<ValueT*>(out_addr) = static_cast<ValueT>(sum);
+                // output is contiguous (checked above); use the linear layout to
+                // keep the write coalesced with the spatial-fastest work order.
+                // Use the captured host pointer (never dereference `output` in device code).
+                ValueT* destination = reinterpret_cast<ValueT*>(output_base);
+                destination[(batch * desc.output_channels + oc) * output_volume + spatial] =
+                    static_cast<ValueT>(sum);
             });
     });
     return true;

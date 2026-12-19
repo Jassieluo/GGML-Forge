@@ -190,7 +190,8 @@ int main() {
         require(linear_weight && linear_weight->supports_direct_storage(GGML_TYPE_Q4_K),
                 "linear schema omitted direct Q4_K storage");
         require(embedding_weight && embedding_weight->supports_direct_storage(GGML_TYPE_Q4_0) &&
-                    !embedding_weight->supports_direct_storage(GGML_TYPE_Q4_K),
+                    embedding_weight->supports_direct_storage(GGML_TYPE_Q4_K) &&
+                    !embedding_weight->supports_direct_storage(GGML_TYPE_MXFP4),
                 "embedding schema does not reflect portable direct storage support");
         require(conv_weight && conv_weight->quantized_layout ==
                     ggml_ops_ext::ops_weight_layout::channel_rows,

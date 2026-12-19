@@ -68,7 +68,8 @@ bool test_quantization_contracts() {
     const ops_storage_capability lut = ops_direct_storage_capability(ops_parameter_usage::lookup_table);
     TEST_CHECK(lin.supports(GGML_TYPE_Q6_K) && lin.supports(GGML_TYPE_MXFP4) && lin.supports(GGML_TYPE_BF16));
     TEST_CHECK(c1d.supports(GGML_TYPE_Q5_K) && c1d.supports(GGML_TYPE_IQ4_NL) && c1d.supports(GGML_TYPE_BF16));
-    TEST_CHECK(emb.supports(GGML_TYPE_Q4_0) && emb.supports(GGML_TYPE_Q8_0) && !emb.supports(GGML_TYPE_Q4_K));
+    TEST_CHECK(emb.supports(GGML_TYPE_Q4_0) && emb.supports(GGML_TYPE_Q8_0) &&
+               emb.supports(GGML_TYPE_Q4_K) && !emb.supports(GGML_TYPE_MXFP4));
     TEST_CHECK(lut.supports(GGML_TYPE_F32) && !lut.supports(GGML_TYPE_F16));
 
     SyntheticModule mod;

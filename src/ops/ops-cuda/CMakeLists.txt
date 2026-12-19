@@ -26,6 +26,7 @@ add_library(ggml_ops_ext_cuda
     pos_encoding.cu
     sample_dist.cu
     stft.cu
+    complex_abs.cu
     length_regulate.cu
     recurrent.cu
     reduce_nd.cu

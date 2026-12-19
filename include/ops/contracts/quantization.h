@@ -131,10 +131,13 @@ constexpr ops_storage_capability ops_direct_storage_capability(
         case U::opaque_storage:
             return {detail::kAllDirectStorageTypes, 16, ops_weight_layout::native};
         case U::embedding_weight:
-            // CUDA GET_ROWS does not directly implement K-quants, IQ4, or MXFP4.
-            return {{{GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-                      GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}},
-                    8, ops_weight_layout::native};
+            // IQ4_NL and MXFP4 remain excluded because CUDA GET_ROWS requires
+            // ne[0] % QK_K == 0 for those 32-value block types.
+            return {{{GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+                      GGML_TYPE_Q6_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0,
+                      GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS,
+                      GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}},
+                    14, ops_weight_layout::native};
         case U::conv1d_weight:
         case U::conv_transpose1d_weight:
             return {detail::kAllDirectStorageTypes, 16, ops_weight_layout::channel_rows};

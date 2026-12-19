@@ -22,8 +22,8 @@ public:
 
 class LSTM : public Module {
 public:
-    Parameter w_ih = Parameter::required(std::nullopt, Parameter::Usage::generic, Parameter::Sensitivity::high);
-    Parameter w_hh = Parameter::required(std::nullopt, Parameter::Usage::generic, Parameter::Sensitivity::high);
+    Parameter w_ih = Parameter::required(std::nullopt, Parameter::Usage::linear_weight, Parameter::Sensitivity::high);
+    Parameter w_hh = Parameter::required(std::nullopt, Parameter::Usage::linear_weight, Parameter::Sensitivity::high);
     Parameter b_ih = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     Parameter b_hh = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     bool reverse = false;
@@ -38,12 +38,12 @@ public:
 
 class BiLSTM : public Module {
 public:
-    Parameter w_ih_f = Parameter::required(std::nullopt, Parameter::Usage::generic, Parameter::Sensitivity::high);
-    Parameter w_hh_f = Parameter::required(std::nullopt, Parameter::Usage::generic, Parameter::Sensitivity::high);
+    Parameter w_ih_f = Parameter::required(std::nullopt, Parameter::Usage::linear_weight, Parameter::Sensitivity::high);
+    Parameter w_hh_f = Parameter::required(std::nullopt, Parameter::Usage::linear_weight, Parameter::Sensitivity::high);
     Parameter b_ih_f = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     Parameter b_hh_f = Parameter::optional(std::nullopt, Parameter::Usage::bias);
-    Parameter w_ih_r = Parameter::required(std::nullopt, Parameter::Usage::generic, Parameter::Sensitivity::high);
-    Parameter w_hh_r = Parameter::required(std::nullopt, Parameter::Usage::generic, Parameter::Sensitivity::high);
+    Parameter w_ih_r = Parameter::required(std::nullopt, Parameter::Usage::linear_weight, Parameter::Sensitivity::high);
+    Parameter w_hh_r = Parameter::required(std::nullopt, Parameter::Usage::linear_weight, Parameter::Sensitivity::high);
     Parameter b_ih_r = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     Parameter b_hh_r = Parameter::optional(std::nullopt, Parameter::Usage::bias);
 
@@ -54,8 +54,8 @@ public:
 
 class GRU : public Module {
 public:
-    Parameter w_ih = Parameter::required(std::nullopt, Parameter::Usage::generic, Parameter::Sensitivity::high);
-    Parameter w_hh = Parameter::required(std::nullopt, Parameter::Usage::generic, Parameter::Sensitivity::high);
+    Parameter w_ih = Parameter::required(std::nullopt, Parameter::Usage::linear_weight, Parameter::Sensitivity::high);
+    Parameter w_hh = Parameter::required(std::nullopt, Parameter::Usage::linear_weight, Parameter::Sensitivity::high);
     Parameter b_ih = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     Parameter b_hh = Parameter::optional(std::nullopt, Parameter::Usage::bias);
     bool reverse = false;

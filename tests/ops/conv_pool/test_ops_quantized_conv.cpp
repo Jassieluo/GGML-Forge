@@ -2,6 +2,7 @@
 #include "ops/ops.h"
 #include "ops/cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdint>
@@ -244,16 +245,42 @@ static bool run_small_group_convt_case(
               << (passed ? " PASSED" : " FAILED") << std::endl;
 
     if (benchmark && passed) {
-        constexpr int iterations = 30;
-        const auto start = std::chrono::steady_clock::now();
-        for (int i = 0; i < iterations; ++i) {
-            if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) break;
+        bool bench_ok = true;
+        for (int warmup = 0; warmup < 3; ++warmup) {
+            if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+                bench_ok = false;
+                break;
+            }
         }
-        const auto end = std::chrono::steady_clock::now();
-        const double milliseconds =
-            std::chrono::duration<double, std::milli>(end - start).count() / iterations;
-        std::cout << "BENCH " << backend_name << " " << ggml_type_name(qtype)
-                  << " SmallGrouped ConvT " << milliseconds << " ms" << std::endl;
+        if (bench_ok) {
+            ggml_backend_synchronize(backend);
+            constexpr int iterations = 30;
+            constexpr int samples = 5;
+            std::vector<double> sample_ms;
+            sample_ms.reserve(samples);
+            for (int sample = 0; sample < samples && bench_ok; ++sample) {
+                const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+                for (int i = 0; i < iterations; ++i) {
+                    if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+                        bench_ok = false;
+                        break;
+                    }
+                }
+                ggml_backend_synchronize(backend);
+                if (bench_ok) {
+                    const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+                    sample_ms.push_back(
+                        std::chrono::duration<double, std::milli>(end - start).count() / iterations);
+                }
+            }
+            if (bench_ok && sample_ms.size() == static_cast<size_t>(samples)) {
+                std::sort(sample_ms.begin(), sample_ms.end());
+                const double milliseconds = sample_ms[samples / 2];
+                std::cout << "BENCH " << backend_name << " " << ggml_type_name(qtype)
+                          << " SmallGrouped ConvT " << milliseconds << " ms (min="
+                          << sample_ms.front() << " max=" << sample_ms.back() << ")" << std::endl;
+            }
+        }
     }
 
     ggml_backend_buffer_free(buffer);
@@ -333,18 +360,29 @@ static bool run_benchmark_case(
             return false;
         }
     }
+    ggml_backend_synchronize(backend);
     constexpr int iterations = 30;
-    const auto start = std::chrono::steady_clock::now();
-    for (int i = 0; i < iterations; ++i) {
-        if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) return false;
+    constexpr int samples = 5;
+    std::vector<double> sample_ms;
+    sample_ms.reserve(samples);
+    for (int sample = 0; sample < samples; ++sample) {
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        for (int i = 0; i < iterations; ++i) {
+            if (ggml_ops_ext::ops_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) return false;
+        }
+        ggml_backend_synchronize(backend);
+        const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+        sample_ms.push_back(
+            std::chrono::duration<double, std::milli>(end - start).count() / iterations);
     }
-    const auto end = std::chrono::steady_clock::now();
-    const double milliseconds = std::chrono::duration<double, std::milli>(end - start).count() / iterations;
+    std::sort(sample_ms.begin(), sample_ms.end());
+    const double milliseconds = sample_ms[samples / 2];
     std::cout << "BENCH " << backend_name << " " << ggml_type_name(weight_type)
               << "/" << ggml_type_name(activation_type) << " "
               << (transpose ? "ConvT" : "Conv")
               << " (" << channels << "x" << input_length << " k" << kernel << ") "
-              << milliseconds << " ms" << std::endl;
+              << milliseconds << " ms (min=" << sample_ms.front()
+              << " max=" << sample_ms.back() << ")" << std::endl;
 
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
