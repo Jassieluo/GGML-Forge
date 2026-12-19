@@ -793,6 +793,58 @@ void launch_pointwise_conv_nd_cublas(
     }
 }
 
+template <int QuantType>
+__global__ void conv_nd_dequantize_pointwise_weight_kernel(
+    const void* weight, float* out, int64_t outer_count, int64_t inner_count,
+    int64_t row_elements, int64_t kernel_volume, ops_weight_layout layout,
+    size_t nb0, size_t nb1, size_t nb2
+) {
+    const int64_t total = outer_count * inner_count;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t outer = idx / inner_count;
+    const int64_t inner = idx % inner_count;
+    out[idx] = conv_nd_weight<QuantType, void>(
+        weight, 0, outer, inner, row_elements, kernel_volume, layout, nb0, nb1, nb2);
+}
+
+// Pointwise (kernel_volume == 1) quantized ConvND: dequantize the weight to a
+// dense F32 [outer][inner] buffer and hand it to the same cuBLAS pointwise
+// path used by the non-quantized F32 kernel.  The old path runs the generic
+// WMMA/quantized NN kernel, which is ~3.6x slower than the F32 cuBLAS path
+// for k=1.
+template <int QuantType>
+bool launch_pointwise_conv_nd_quant_cublas(
+    cublasHandle_t cublas, cudaStream_t stream, bool transposed,
+    const ops_conv_nd_node_params& params, const ops_conv_nd_desc& desc,
+    ggml_tensor* output, int bias_type
+) {
+    const int64_t outer_count = transposed ? desc.input_channels : desc.output_channels;
+    const int64_t inner_count = transposed ? desc.output_channels_per_group : desc.input_channels_per_group;
+    const int64_t total = outer_count * inner_count;
+    if (total <= 0) return false;
+    ops_cuda_alloc<float> weight_f32(stream);
+    if (!weight_f32.alloc(static_cast<size_t>(total))) return false;
+    const int64_t row_elements = desc.weight_layout == ops_weight_layout::flattened_rows
+        ? desc.output_channels_per_group * desc.kernel_volume : desc.output_channels_per_group;
+    const int block = 256;
+    const int grid = static_cast<int>((total + block - 1) / block);
+    conv_nd_dequantize_pointwise_weight_kernel<QuantType><<<grid, block, 0, stream>>>(
+        params.weight->data, weight_f32.get(), outer_count, inner_count, row_elements,
+        desc.kernel_volume, desc.weight_layout,
+        params.weight->nb[0], params.weight->nb[1], params.weight->nb[2]);
+    ggml_tensor wcopy = *params.weight;
+    wcopy.data = weight_f32.get();
+    wcopy.type = GGML_TYPE_F32;
+    wcopy.nb[0] = sizeof(float);
+    wcopy.nb[1] = static_cast<size_t>(inner_count) * sizeof(float);
+    wcopy.nb[2] = static_cast<size_t>(inner_count) * sizeof(float);
+    ops_conv_nd_node_params p2 = params;
+    p2.weight = &wcopy;
+    launch_pointwise_conv_nd_cublas<float, float>(cublas, stream, transposed, p2, desc, output, bias_type);
+    return true;
+}
+
 template <int QuantType, typename WeightT, typename ValueT>
 void launch_conv_nd(
     cublasHandle_t cublas, cudaStream_t stream, bool transposed, const ops_conv_nd_node_params& params,
@@ -818,6 +870,11 @@ void launch_conv_nd(
             launch_pointwise_conv_nd_cublas<WeightT, ValueT>(
                 cublas, stream, transposed, params, desc, output, bias_type);
             return;
+        }
+    } else if constexpr (QuantType >= 0 && std::is_same_v<ValueT, float>) {
+        if (pointwise && cublas) {
+            if (launch_pointwise_conv_nd_quant_cublas<QuantType>(
+                    cublas, stream, transposed, params, desc, output, bias_type)) return;
         }
     }
     [[maybe_unused]] const int64_t wmma_channel_tiles = (desc.output_channels_per_group + 15) / 16;

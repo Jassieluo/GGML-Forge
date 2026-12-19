@@ -151,9 +151,40 @@ half GEMM is fast but its accumulation gives max diff 0.0044-0.0062 on the
 K-quant cases, above the F32-input tolerance (2e-3); a custom
 float-accumulating half-input GEMM is accurate but far slower (0.83 vs
 0.43 ms at 256x64 k3, 15.5 vs 3.1 ms at 512x256 k7). Reverted: SYCL
-quantized conv stays on the F32 dequant path. CUDA conv_nd uses its own
-implicit-GEMM kernels (dequant in registers, no F32 staging buffer) so it
-had nothing to change.
+quantized conv stays on the F32 dequant path. CUDA conv_nd's own
+implicit-GEMM kernels got a pointwise fast path in the next section.
+
+## CUDA conv_nd pointwise quantized fast path
+
+Quantized conv_nd with kernel_volume == 1 (pointwise, stride 1, no padding)
+fell into the generic WMMA quantized kernel. It now dequantizes the weight
+to a dense F32 [outer][inner] buffer and feeds the same cuBLAS pointwise
+path used by the non-quantized F32 kernel (`launch_pointwise_conv_nd_cublas`)
+via a shallow tensor copy with float strides.
+
+CUDA0, 32x32x256 k1: q4_0 forward 0.146 -> 0.037 ms, transpose 0.121 -> 0.066 ms
+(F32 baseline ~0.028 ms). The generic WMMA quantized kernel is still used for
+k>1, where it is already faster than F32.
+
+## SYCL conv_nd im2col + oneMKL
+
+SYCL conv_nd used the 16x16 tiled implicit-GEMM / phase-GEMM SYCL kernels for
+almost everything (2.4 ms for 2D 32x32x64 k3 vs 0.24 ms CUDA). Both the
+forward and transposed paths now build an im2col / input×weight column matrix
+and run oneMKL float GEMM per (batch, group), with a small gather or cast
+kernel for the epilogue. Weights are packed to float (also for quantized
+weights); F16 activations read to float through the im2col kernel, write to
+a float scratch and convert back. The transposed path computes
+col[i][oc*kv+k] = sum_ic input[i][ic]*w[ic][oc*kv+k] and gathers the taps
+into the output; for F16 it is only used when input_volume <= 256 because
+the old phase kernel was faster on the larger F16 maps (e.g. 3D 8x8x8x64).
+
+SYCL0 before -> after (ms): 2D 32x32x64 k3 f32 forward 2.39 -> 0.86,
+q4_0 forward 2.69 -> 0.84, f32 transpose 3.47 -> 1.41;
+2D 16x16x256 k3 f32 forward 8.88 -> 1.50, q4_0 transpose 13.68 -> 1.99;
+3D 8x8x8x64 k3 f32 forward 3.72 -> 1.46; k1 q4_0 forward 3.64 -> 0.61,
+transpose 4.18 -> 0.89; f16 32x32x64 k3 forward 2.44 -> 1.42;
+f16 16x16x256 k3 forward 9.1 -> 2.19, transpose 7.47 -> 2.95.
 
 ## Known remaining gaps
 
