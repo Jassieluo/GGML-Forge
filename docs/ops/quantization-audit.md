@@ -158,13 +158,16 @@ implicit-GEMM kernels got a pointwise fast path in the next section.
 
 Quantized conv_nd with kernel_volume == 1 (pointwise, stride 1, no padding)
 fell into the generic WMMA quantized kernel. It now dequantizes the weight
-to a dense F32 [outer][inner] buffer and feeds the same cuBLAS pointwise
-path used by the non-quantized F32 kernel (`launch_pointwise_conv_nd_cublas`)
-via a shallow tensor copy with float strides.
+to half, casts the F32 activation to half and feeds the cuBLAS pointwise
+path (`launch_pointwise_conv_nd_cublas<half, half, float>`) via shallow
+tensor copies. The function gained a separate OutputT template argument so
+A/B are FP16 (FP16 tensor cores, F32 accumulation) while the destination
+stays F32. This mirrors the conv1d/convT tensor-core path.
 
-CUDA0, 32x32x256 k1: q4_0 forward 0.146 -> 0.037 ms, transpose 0.121 -> 0.066 ms
-(F32 baseline ~0.028 ms). The generic WMMA quantized kernel is still used for
-k>1, where it is already faster than F32.
+CUDA0, 32x32x256 k1: q4_0 forward 0.146 -> ~0.03-0.04 ms, transpose
+0.121 -> ~0.03-0.05 ms (noisy, median ~0.033/0.035; F32 baseline ~0.03 ms).
+The generic WMMA quantized kernel is still used for k>1, where it is already
+faster than F32.
 
 ## SYCL conv_nd im2col + oneMKL
 

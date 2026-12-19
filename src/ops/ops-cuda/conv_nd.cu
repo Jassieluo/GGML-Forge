@@ -724,7 +724,7 @@ __global__ void conv_nd_add_bias_kernel(
     output[index] = conv_nd_from_float<ValueT>(conv_nd_to_float(output[index]) + bias_value);
 }
 
-template <typename WeightT, typename ValueT>
+template <typename WeightT, typename ValueT, typename OutputT = ValueT>
 void launch_pointwise_conv_nd_cublas(
     cublasHandle_t cublas, cudaStream_t stream, bool transposed,
     const ops_conv_nd_node_params& params, const ops_conv_nd_desc& desc,
@@ -739,6 +739,7 @@ void launch_pointwise_conv_nd_cublas(
     const float beta = 0.0f;
     const cudaDataType_t weight_type = conv_nd_cuda_data_type<WeightT>();
     const cudaDataType_t value_type = conv_nd_cuda_data_type<ValueT>();
+    const cudaDataType_t output_type = conv_nd_cuda_data_type<OutputT>();
     const cublasOperation_t weight_operation = transposed ? CUBLAS_OP_T : CUBLAS_OP_N;
     const int weight_leading_dimension = transposed ? n : k;
 
@@ -776,7 +777,7 @@ void launch_pointwise_conv_nd_cublas(
                 weight_leading_dimension,
                 &beta,
                 destination,
-                value_type,
+                output_type,
                 m,
                 CUBLAS_COMPUTE_32F,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -786,16 +787,16 @@ void launch_pointwise_conv_nd_cublas(
     if (params.bias) {
         const int64_t total = ggml_nelements(output);
         constexpr int block_size = 256;
-        conv_nd_add_bias_kernel<<<
+        conv_nd_add_bias_kernel<OutputT><<<
             static_cast<unsigned>((total + block_size - 1) / block_size), block_size, 0, stream>>>(
-                static_cast<ValueT*>(output->data), total, m, desc.output_channels,
+                static_cast<OutputT*>(output->data), total, m, desc.output_channels,
                 params.bias->data, bias_type);
     }
 }
 
-template <int QuantType>
+template <int QuantType, typename DstT>
 __global__ void conv_nd_dequantize_pointwise_weight_kernel(
-    const void* weight, float* out, int64_t outer_count, int64_t inner_count,
+    const void* weight, DstT* out, int64_t outer_count, int64_t inner_count,
     int64_t row_elements, int64_t kernel_volume, ops_weight_layout layout,
     size_t nb0, size_t nb1, size_t nb2
 ) {
@@ -804,15 +805,19 @@ __global__ void conv_nd_dequantize_pointwise_weight_kernel(
     if (idx >= total) return;
     const int64_t outer = idx / inner_count;
     const int64_t inner = idx % inner_count;
-    out[idx] = conv_nd_weight<QuantType, void>(
-        weight, 0, outer, inner, row_elements, kernel_volume, layout, nb0, nb1, nb2);
+    out[idx] = conv_nd_from_float<DstT>(conv_nd_weight<QuantType, void>(
+        weight, 0, outer, inner, row_elements, kernel_volume, layout, nb0, nb1, nb2));
 }
 
-// Pointwise (kernel_volume == 1) quantized ConvND: dequantize the weight to a
-// dense F32 [outer][inner] buffer and hand it to the same cuBLAS pointwise
-// path used by the non-quantized F32 kernel.  The old path runs the generic
-// WMMA/quantized NN kernel, which is ~3.6x slower than the F32 cuBLAS path
-// for k=1.
+__global__ void conv_nd_cast_f32_to_f16_kernel(const float* src, half* dst, int64_t n) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] = __float2half(src[idx]);
+}
+
+// Pointwise (kernel_volume == 1) quantized ConvND: dequantize the weight to
+// half, cast the F32 activation to half and run the cuBLAS pointwise GEMM with
+// FP16 tensor cores and F32 accumulation (same idea as the conv1d/convT
+// tensor-core path).  Output stays F32 via the mixed OutputT template argument.
 template <int QuantType>
 bool launch_pointwise_conv_nd_quant_cublas(
     cublasHandle_t cublas, cudaStream_t stream, bool transposed,
@@ -823,25 +828,41 @@ bool launch_pointwise_conv_nd_quant_cublas(
     const int64_t inner_count = transposed ? desc.output_channels_per_group : desc.input_channels_per_group;
     const int64_t total = outer_count * inner_count;
     if (total <= 0) return false;
-    ops_cuda_alloc<float> weight_f32(stream);
-    if (!weight_f32.alloc(static_cast<size_t>(total))) return false;
+    ops_cuda_alloc<half> weight_f16(stream);
+    if (!weight_f16.alloc(static_cast<size_t>(total))) return false;
     const int64_t row_elements = desc.weight_layout == ops_weight_layout::flattened_rows
         ? desc.output_channels_per_group * desc.kernel_volume : desc.output_channels_per_group;
     const int block = 256;
     const int grid = static_cast<int>((total + block - 1) / block);
-    conv_nd_dequantize_pointwise_weight_kernel<QuantType><<<grid, block, 0, stream>>>(
-        params.weight->data, weight_f32.get(), outer_count, inner_count, row_elements,
+    conv_nd_dequantize_pointwise_weight_kernel<QuantType, half><<<grid, block, 0, stream>>>(
+        params.weight->data, weight_f16.get(), outer_count, inner_count, row_elements,
         desc.kernel_volume, desc.weight_layout,
         params.weight->nb[0], params.weight->nb[1], params.weight->nb[2]);
     ggml_tensor wcopy = *params.weight;
-    wcopy.data = weight_f32.get();
-    wcopy.type = GGML_TYPE_F32;
-    wcopy.nb[0] = sizeof(float);
-    wcopy.nb[1] = static_cast<size_t>(inner_count) * sizeof(float);
-    wcopy.nb[2] = static_cast<size_t>(inner_count) * sizeof(float);
+    wcopy.data = weight_f16.get();
+    wcopy.type = GGML_TYPE_F16;
+    wcopy.nb[0] = sizeof(half);
+    wcopy.nb[1] = static_cast<size_t>(inner_count) * sizeof(half);
+    wcopy.nb[2] = static_cast<size_t>(inner_count) * sizeof(half);
+
+    // F32 activation -> half (the pointwise fast path is only entered for F32 input).
+    const int64_t x_len = ggml_nelements(params.input);
+    ops_cuda_alloc<half> x_f16(stream);
+    if (!x_f16.alloc(static_cast<size_t>(x_len))) return false;
+    conv_nd_cast_f32_to_f16_kernel<<<static_cast<unsigned>((x_len + block - 1) / block), block, 0, stream>>>(
+        static_cast<const float*>(params.input->data), x_f16.get(), x_len);
+    ggml_tensor xcopy = *params.input;
+    xcopy.data = x_f16.get();
+    xcopy.type = GGML_TYPE_F16;
+    xcopy.nb[0] = sizeof(half);
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        xcopy.nb[i] = xcopy.nb[i - 1] * static_cast<size_t>(params.input->ne[i - 1]);
+    }
+
     ops_conv_nd_node_params p2 = params;
     p2.weight = &wcopy;
-    launch_pointwise_conv_nd_cublas<float, float>(cublas, stream, transposed, p2, desc, output, bias_type);
+    p2.input = &xcopy;
+    launch_pointwise_conv_nd_cublas<half, half, float>(cublas, stream, transposed, p2, desc, output, bias_type);
     return true;
 }
 
