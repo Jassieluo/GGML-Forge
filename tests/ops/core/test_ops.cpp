@@ -663,6 +663,7 @@ void run_grouped_conv_transpose_1d_test(ggml_backend_t backend, const std::strin
         int64_t input_channels;
         int64_t groups;
         int64_t output_channels_per_group;
+        int64_t batch;
     };
 
     constexpr int64_t kernel = 5;
@@ -674,38 +675,46 @@ void run_grouped_conv_transpose_1d_test(ggml_backend_t backend, const std::strin
         (input_length - 1) * stride - 2 * padding + dilation * (kernel - 1) + 1;
 
     for (const test_case& tc : {
-            test_case{"Depthwise", 12, 12, 1},
-            test_case{"Grouped", 8, 4, 3},
+            test_case{"Depthwise", 12, 12, 1, 1},
+            test_case{"Grouped", 8, 4, 3, 1},
+            // Large depthwise transposed conv (groups=512, k=5, B=2, bias):
+            // must use the single-kernel depthwise path, not 512 per-group submits.
+            test_case{"Depthwise groups512 k5 B2 bias", 512, 512, 1, 2},
+            // Depthwise multiplier (K == m * C): two output channels per group.
+            test_case{"Depthwise multiplier x2 B2 bias", 16, 16, 2, 2},
         }) {
         const int64_t input_channels_per_group = tc.input_channels / tc.groups;
         const int64_t output_channels = tc.output_channels_per_group * tc.groups;
         std::vector<float> weights(kernel * tc.output_channels_per_group * tc.input_channels);
-        std::vector<float> input(input_length * tc.input_channels);
+        std::vector<float> input(input_length * tc.input_channels * tc.batch);
         std::vector<float> bias(output_channels);
         fill_random(weights.data(), weights.size());
         fill_random(input.data(), input.size());
         fill_random(bias.data(), bias.size());
 
-        std::vector<float> reference(output_length * output_channels, 0.0f);
-        for (int64_t group = 0; group < tc.groups; ++group) {
-            for (int64_t local_oc = 0; local_oc < tc.output_channels_per_group; ++local_oc) {
-                const int64_t oc = group * tc.output_channels_per_group + local_oc;
-                for (int64_t ow = 0; ow < output_length; ++ow) {
-                    float sum = bias[oc];
-                    for (int64_t local_ic = 0; local_ic < input_channels_per_group; ++local_ic) {
-                        const int64_t ic = group * input_channels_per_group + local_ic;
-                        for (int64_t kw = 0; kw < kernel; ++kw) {
-                            const int64_t iw_stride = ow + padding - kw * dilation;
-                            if (iw_stride >= 0 && iw_stride % stride == 0) {
-                                const int64_t iw = iw_stride / stride;
-                                if (iw < input_length) {
-                                    const size_t weight_index = kw + kernel * (local_oc + tc.output_channels_per_group * ic);
-                                    sum += input[iw + input_length * ic] * weights[weight_index];
+        std::vector<float> reference(output_length * output_channels * tc.batch, 0.0f);
+        for (int64_t b = 0; b < tc.batch; ++b) {
+            for (int64_t group = 0; group < tc.groups; ++group) {
+                for (int64_t local_oc = 0; local_oc < tc.output_channels_per_group; ++local_oc) {
+                    const int64_t oc = group * tc.output_channels_per_group + local_oc;
+                    for (int64_t ow = 0; ow < output_length; ++ow) {
+                        float sum = bias[oc];
+                        for (int64_t local_ic = 0; local_ic < input_channels_per_group; ++local_ic) {
+                            const int64_t ic = group * input_channels_per_group + local_ic;
+                            for (int64_t kw = 0; kw < kernel; ++kw) {
+                                const int64_t iw_stride = ow + padding - kw * dilation;
+                                if (iw_stride >= 0 && iw_stride % stride == 0) {
+                                    const int64_t iw = iw_stride / stride;
+                                    if (iw < input_length) {
+                                        const size_t weight_index = kw + kernel * (local_oc + tc.output_channels_per_group * ic);
+                                        const size_t input_index = iw + input_length * (ic + tc.input_channels * b);
+                                        sum += input[input_index] * weights[weight_index];
+                                    }
                                 }
                             }
                         }
+                        reference[ow + output_length * (oc + output_channels * b)] = sum;
                     }
-                    reference[ow + output_length * oc] = sum;
                 }
             }
         }
@@ -714,7 +723,7 @@ void run_grouped_conv_transpose_1d_test(ggml_backend_t backend, const std::strin
         ggml_tensor* w = ggml_new_tensor_3d(
             ctx, GGML_TYPE_F32, kernel, tc.output_channels_per_group, tc.input_channels);
         ggml_tensor* x = ggml_new_tensor_3d(
-            ctx, GGML_TYPE_F32, input_length, tc.input_channels, 1);
+            ctx, GGML_TYPE_F32, input_length, tc.input_channels, tc.batch);
         ggml_tensor* b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_channels);
         ggml_ops_ext::acquire_ops_hook();
         ggml_tensor* dst = ggml_ops_conv_transpose_1d(

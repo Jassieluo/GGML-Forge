@@ -227,27 +227,15 @@ static ops_probe_result supports_sample_dist(const ops_request& request) {
 }
 
 static ops_probe_result supports_spectral(const ops_request& request) {
-    if (!ops_validate_request_contract(ops_support_profile::gpu, request)) {
-        return false;
-    }
-    // The radix-2 kernels keep two float[n_fft] arrays in shared memory per
-    // block; must match OPS_SPECTRAL_MAX_N_FFT in stft.cu (2 * 4096 * 4 B =
-    // 32 KiB, within the 48 KiB default static limit). Larger transforms are
-    // honestly rejected (CPU fallback).
-    if (request.op_id == GGML_OP_OPS_VIRT_FFT) {
-        return request.srcs[0]->ne[0] <= 4096;
-    }
-    ops_stft_params params;
-    std::memcpy(&params, request.params, sizeof(params));
-    return params.n_fft <= 4096;
+    // n_fft <= OPS_SPECTRAL_MAX_N_FFT runs from shared memory; larger powers of
+    // two use the pool-allocated global-memory radix-2 fallback in stft.cu.
+    return ops_validate_request_contract(ops_support_profile::gpu, request);
 }
 
 static ops_probe_result supports_length_regulate(const ops_request& request) {
-    if (!ops_validate_request_contract(ops_support_profile::gpu, request)) {
-        return false;
-    }
-    // Single-block prefix sum in shared memory ((frames + 1) int32).
-    return request.srcs[0]->ne[1] <= 4096;
+    // frames <= OPS_LENGTH_REGULATE_SLM_MAX_FRAMES keeps the prefix in shared
+    // memory; larger inputs use the pool-allocated global prefix fallback.
+    return ops_validate_request_contract(ops_support_profile::gpu, request);
 }
 
 static ops_probe_result supports_recurrent(const ops_request& request) {

@@ -66,13 +66,16 @@ namespace sycl {
 // (sample_dist.cpp) and the supports_ probe (ops_sycl.cpp).
 inline constexpr int64_t ops_sycl_sample_dist_max_vocab = 4096;
 
-// FFT / STFT / ISTFT keep two float[n_fft] arrays in shared local memory per
-// work-group for the radix-2 transform: 2 * 4096 * 4 B = 32 KiB at this cap,
-// within the 64 KiB SLM of the target iGPU. Shared between the kernels
-// (stft.cpp) and the supports_ probe (ops_sycl.cpp).
+// FFT / STFT / ISTFT up to this n_fft keep two float[n_fft] arrays in shared
+// local memory per work-group for the radix-2 transform: 2 * 4096 * 4 B =
+// 32 KiB at this threshold, within the 64 KiB SLM of the target iGPU. Larger
+// powers of two use the pool-allocated global-memory radix-2 fallback in
+// stft.cpp.
 inline constexpr int64_t ops_sycl_spectral_max_n_fft = 4096;
 
-// Prefix-sum array must fit the workgroup local memory (frames + 1 int32).
+// Up to this many frames the prefix sum ((frames + 1) int32) fits the
+// work-group local memory; larger inputs use the pool-allocated global prefix
+// fallback in length_regulate.cpp.
 inline constexpr int64_t ops_sycl_length_regulate_max_frames = 4096;
 
 // GRU / LSTM recurrence runs in a single work-group keeping h (+ c for LSTM)

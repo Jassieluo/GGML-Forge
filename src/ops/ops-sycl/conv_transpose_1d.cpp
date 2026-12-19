@@ -15,6 +15,9 @@ namespace sycl {
 template <typename T_w, typename T_x, typename T_dst>
 class DirectConvTranspose1DSYCLKernel;
 
+template <typename T_w, typename T_x, typename T_dst>
+class DepthwiseConvTranspose1DSYCLKernel;
+
 template <typename SrcT, typename DstT>
 class ConvTransposeCastKernel;
 
@@ -183,6 +186,68 @@ static void direct_conv_transpose_1d_sycl_template(
     });
 }
 
+// Non-quantized depthwise transposed conv: one work-item per output element,
+// all groups in a single submission. Each group owns one input channel
+// (g = oc / C_out_per_group) and C_out_per_group output channels, so both the
+// multiplier-1 shape (K == C) and a depthwise multiplier (K == m * C) are
+// covered. Bias is fused into the kernel.
+template <typename T_w, typename T_x, typename T_dst>
+static void depthwise_conv_transpose_1d_sycl_template(
+    ::sycl::queue* q,
+    const void* w,
+    const void* x,
+    const void* bias,
+    int bias_type,
+    void* dst,
+    int64_t C_in, int64_t C_out_per_group, int64_t L_in, int64_t L_out, int64_t kW,
+    int64_t batch, int stride, int padding, int dilation,
+    size_t nb_w0, size_t nb_w1, size_t nb_w2,
+    size_t nb_x0, size_t nb_x1, size_t nb_x2,
+    size_t nb_dst0, size_t nb_dst1, size_t nb_dst2
+) {
+    const int64_t C_out = C_in * C_out_per_group;
+    const int64_t total = batch * C_out * L_out;
+    constexpr int64_t local_size = 256;
+    const int64_t global_size = ((total + local_size - 1) / local_size) * local_size;
+    q->submit([&](::sycl::handler& cgh) {
+        cgh.parallel_for<DepthwiseConvTranspose1DSYCLKernel<T_w, T_x, T_dst>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t idx = item.get_global_id(0);
+                if (idx >= total) return;
+
+                const int64_t ow = idx % L_out;
+                int64_t tmp = idx / L_out;
+                const int64_t oc = tmp % C_out;
+                const int64_t n = tmp / C_out;
+                const int64_t g = oc / C_out_per_group;
+                const int64_t local_oc = oc % C_out_per_group;
+
+                float sum = 0.0f;
+                for (int64_t ik = 0; ik < kW; ++ik) {
+                    const int64_t iw_stride = ow + padding - ik * dilation;
+                    if (iw_stride >= 0 && iw_stride % stride == 0) {
+                        const int64_t iw = iw_stride / stride;
+                        if (iw < L_in) {
+                            T_w val_w_typed = *(const T_w*)((const char*)w + ik * nb_w0 +
+                                                             local_oc * nb_w1 + g * nb_w2);
+                            T_x val_x_typed = *(const T_x*)((const char*)x + iw * nb_x0 +
+                                                             g * nb_x1 + n * nb_x2);
+                            sum += (float)val_w_typed * (float)val_x_typed;
+                        }
+                    }
+                }
+                if (bias) {
+                    sum += bias_type == 0
+                        ? static_cast<const float*>(bias)[oc]
+                        : static_cast<float>(static_cast<const ::sycl::half*>(bias)[oc]);
+                }
+                T_dst* pdst = (T_dst*)((char*)dst + ow * nb_dst0 + oc * nb_dst1 + n * nb_dst2);
+                *pdst = (T_dst)sum;
+            });
+    });
+}
+
 bool ggml_sycl_op_conv_transpose_1d(
     ggml_backend_t backend,
     struct ggml_tensor* w,
@@ -278,6 +343,52 @@ bool ggml_sycl_op_conv_transpose_1d(
         prepared_nb0 = sizeof(float);
         prepared_nb1 = static_cast<size_t>(kW) * sizeof(float);
         prepared_nb2 = static_cast<size_t>(kW * C_out) * sizeof(float);
+    }
+
+    // Non-quantized depthwise transposed conv (input_channels_per_group == 1
+    // and groups == input channels), covering K == C and a depthwise
+    // multiplier K == m * C. One kernel handles every group and the bias,
+    // replacing the per-group direct / GEMM submissions.
+    const bool is_depthwise = !quantized_weight && C_in_group == 1 && groups == C_in;
+    if (is_depthwise) {
+        if (w_storage_type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+            dst->type == GGML_TYPE_F32) {
+            depthwise_conv_transpose_1d_sycl_template<float, float, float>(
+                q, prepared_w, x->data, bias_data, bias_type, dst->data,
+                C_in, C_out_group, L_in, L_out, kW, batch, stride, padding, dilation,
+                prepared_nb0, prepared_nb1, prepared_nb2,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]);
+        } else if (w_storage_type == GGML_TYPE_F16 && x->type == GGML_TYPE_F32 &&
+                   dst->type == GGML_TYPE_F32) {
+            depthwise_conv_transpose_1d_sycl_template<::sycl::half, float, float>(
+                q, prepared_w, x->data, bias_data, bias_type, dst->data,
+                C_in, C_out_group, L_in, L_out, kW, batch, stride, padding, dilation,
+                prepared_nb0, prepared_nb1, prepared_nb2,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]);
+        } else if (w_storage_type == GGML_TYPE_F16 && x->type == GGML_TYPE_F16 &&
+                   dst->type == GGML_TYPE_F16) {
+            depthwise_conv_transpose_1d_sycl_template<::sycl::half, ::sycl::half, ::sycl::half>(
+                q, prepared_w, x->data, bias_data, bias_type, dst->data,
+                C_in, C_out_group, L_in, L_out, kW, batch, stride, padding, dilation,
+                prepared_nb0, prepared_nb1, prepared_nb2,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]);
+        } else if (w_storage_type == GGML_TYPE_F32 && x->type == GGML_TYPE_F16 &&
+                   dst->type == GGML_TYPE_F16) {
+            depthwise_conv_transpose_1d_sycl_template<float, ::sycl::half, ::sycl::half>(
+                q, prepared_w, x->data, bias_data, bias_type, dst->data,
+                C_in, C_out_group, L_in, L_out, kW, batch, stride, padding, dilation,
+                prepared_nb0, prepared_nb1, prepared_nb2,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]);
+        } else {
+            std::cerr << "[ops-sycl] Depthwise Conv Transpose 1D error: unsupported type combination"
+                      << std::endl;
+            return false;
+        }
+        return true;
     }
 
     const size_t w_element_size = quantized_weight ? 0 : ggml_type_size(w_storage_type);

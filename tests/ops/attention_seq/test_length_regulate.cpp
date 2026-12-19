@@ -139,6 +139,15 @@ int main() {
         passed &= run_batched_case(backend, name,
                                    {{2, 1, 3, 0, 2}, {2, 1, 3, 0, 2}},
                                    8, true, "batched-broadcast");
+        // frames=5000 > 4096: exercises the pool-allocated global-memory
+        // prefix fallback (multi-batch gather, no CPU fallback).
+        {
+            std::vector<int32_t> dur_a(5000, 1);
+            std::vector<int32_t> dur_b(5000, 0);
+            for (int i = 0; i < 5000; i += 2) dur_b[static_cast<size_t>(i)] = 2;
+            passed &= run_batched_case(backend, name, {dur_a, dur_b}, 5000, false,
+                                       "batched-5000");
+        }
         ggml_backend_free(backend);
     }
     return passed ? 0 : 1;

@@ -232,25 +232,15 @@ static ops_probe_result supports_sample_dist(const ops_request& request) {
 }
 
 static ops_probe_result supports_length_regulate(const ops_request& request) {
-    if (!ops_validate_request_contract(ops_support_profile::gpu, request)) {
-        return false;
-    }
-    return request.srcs[0]->ne[1] <= ops_sycl_length_regulate_max_frames;
+    // frames <= ops_sycl_length_regulate_max_frames keeps the prefix in local
+    // memory; larger inputs use the pool-allocated global prefix fallback.
+    return ops_validate_request_contract(ops_support_profile::gpu, request);
 }
 
 static ops_probe_result supports_spectral(const ops_request& request) {
-    if (!ops_validate_request_contract(ops_support_profile::gpu, request)) {
-        return false;
-    }
-    // The radix-2 kernels keep two float[n_fft] arrays in shared local memory
-    // per work-group; honestly reject transforms beyond the SLM budget
-    // (CPU fallback).
-    if (request.op_id == GGML_OP_OPS_VIRT_FFT) {
-        return request.srcs[0]->ne[0] <= ops_sycl_spectral_max_n_fft;
-    }
-    ops_stft_params params;
-    std::memcpy(&params, request.params, sizeof(params));
-    return params.n_fft <= ops_sycl_spectral_max_n_fft;
+    // n_fft <= ops_sycl_spectral_max_n_fft runs from local memory; larger
+    // powers of two use the pool-allocated global-memory radix-2 fallback.
+    return ops_validate_request_contract(ops_support_profile::gpu, request);
 }
 
 static ops_probe_result supports_recurrent(const ops_request& request) {

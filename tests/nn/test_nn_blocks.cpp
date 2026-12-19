@@ -102,6 +102,70 @@ void test_group_norm(ggml_backend_t backend) {
     expect(max_diff < 1e-4f, "GroupNorm forward matches numerical reference");
 }
 
+// group_size = L * (C / groups) >= 1024 exercises the large-group paths of the
+// backend GroupNorm kernels (e.g. the SYCL >1024-element work-group reduction).
+void test_group_norm_large(ggml_backend_t backend) {
+    const int64_t L = 256, C = 8, N = 2;
+    const int groups = 2; // group_size = 256 * (8 / 2) = 1024
+    std::vector<float> x_data(static_cast<size_t>(L * C * N));
+    fill_deterministic(x_data, 1.0f, 0.2f);
+    std::vector<float> w_data(static_cast<size_t>(C));
+    std::vector<float> b_data(static_cast<size_t>(C));
+    for (int64_t c = 0; c < C; ++c) {
+        w_data[static_cast<size_t>(c)] = 0.5f + 0.1f * static_cast<float>(c);
+        b_data[static_cast<size_t>(c)] = -0.1f + 0.05f * static_cast<float>(c);
+    }
+
+    std::vector<float> ref(x_data.size(), 0.0f);
+    const int cpg = static_cast<int>(C) / groups;
+    for (int64_t b = 0; b < N; ++b) {
+        for (int g = 0; g < groups; ++g) {
+            double mean = 0.0;
+            for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
+                for (int64_t l = 0; l < L; ++l) {
+                    mean += x_data[static_cast<size_t>((b * C + c) * L + l)];
+                }
+            }
+            mean /= static_cast<double>(cpg * L);
+            double var = 0.0;
+            for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
+                for (int64_t l = 0; l < L; ++l) {
+                    const double d = x_data[static_cast<size_t>((b * C + c) * L + l)] - mean;
+                    var += d * d;
+                }
+            }
+            var /= static_cast<double>(cpg * L);
+            const double inv_std = 1.0 / std::sqrt(var + 1e-5);
+            for (int c = g * cpg; c < (g + 1) * cpg; ++c) {
+                for (int64_t l = 0; l < L; ++l) {
+                    const size_t idx = static_cast<size_t>((b * C + c) * L + l);
+                    ref[idx] = static_cast<float>((x_data[idx] - mean) * inv_std *
+                                                      w_data[static_cast<size_t>(c)] +
+                                                  b_data[static_cast<size_t>(c)]);
+                }
+            }
+        }
+    }
+
+    tensor::Context ctx(backend);
+    nn::GroupNorm gn(groups, 1e-5f);
+    gn.weight.bind(ctx.constant<float>("gnl.w", {C}, w_data));
+    gn.bias.bind(ctx.constant<float>("gnl.b", {C}, b_data));
+    tensor::Tensor x = ctx.constant<float>("gnl.x", {N, C, L}, x_data);
+    tensor::Tensor y = gn(x);
+
+    runtime::Executor ex(backend);
+    runtime::Graph graph = ex.build(ctx, y);
+    graph.run();
+
+    const std::vector<float> got = graph.read_output<float>(y);
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs(ref[i] - got[i]));
+    }
+    expect(max_diff < 1e-4f, "GroupNorm group_size=1024 matches numerical reference");
+}
+
 void test_bilstm_f16_and_conv_transpose_op(ggml_backend_t backend) {
     tensor::Context ctx(backend);
     const int64_t in_dim = 8, hidden = 6, T = 5;
@@ -326,7 +390,14 @@ void test_long_cfg_flash_attention(ggml_backend_t backend) {
 
     tensor::Context gc(backend);
     tensor::Tensor x_in = gc.input<float>("x", {B, T, D});
-    tensor::Tensor mask_in = gc.input<ggml_fp16_t>("mask", {B, 1, T, T});
+    const std::string backend_name = ggml_backend_name(backend);
+    const bool sycl_backend = backend_name.find("SYCL") != std::string::npos;
+    // SYCL's composed attention path adds the mask to F32 scores through
+    // ggml-sycl bin_bcast, which does not support mixed F32/F16 operands; use
+    // an F32 mask there. CUDA keeps the F16 mask for the flash-attention path.
+    tensor::Tensor mask_in = sycl_backend
+        ? gc.input<float>("mask", {B, 1, T, T})
+        : gc.input<ggml_fp16_t>("mask", {B, 1, T, T});
 
     nn::MultiHeadAttention mha;
     mha.n_heads = static_cast<int>(n_heads);
@@ -351,20 +422,32 @@ void test_long_cfg_flash_attention(ggml_backend_t backend) {
 
     std::vector<float> xv(static_cast<size_t>(D * T * B));
     fill_deterministic(xv, 0.25f);
-    std::vector<ggml_fp16_t> mv(static_cast<size_t>(T * T * B));
-    const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
-    const ggml_fp16_t neginf_h = ggml_fp32_to_fp16(-INFINITY);
-    for (int64_t b = 0; b < B; ++b) {
-        const int64_t valid = (b == 0) ? T : (T - 128);
-        for (int64_t q = 0; q < T; ++q) {
-            for (int64_t k = 0; k < T; ++k) {
-                mv[static_cast<size_t>((b * T + q) * T + k)] = (k < valid) ? zero_h : neginf_h;
+    graph.set_input(x_in, xv);
+    if (sycl_backend) {
+        std::vector<float> mv(static_cast<size_t>(T * T * B));
+        for (int64_t b = 0; b < B; ++b) {
+            const int64_t valid = (b == 0) ? T : (T - 128);
+            for (int64_t q = 0; q < T; ++q) {
+                for (int64_t k = 0; k < T; ++k) {
+                    mv[static_cast<size_t>((b * T + q) * T + k)] = (k < valid) ? 0.0f : -INFINITY;
+                }
             }
         }
+        graph.set_input(mask_in, mv);
+    } else {
+        std::vector<ggml_fp16_t> mv(static_cast<size_t>(T * T * B));
+        const ggml_fp16_t zero_h = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t neginf_h = ggml_fp32_to_fp16(-INFINITY);
+        for (int64_t b = 0; b < B; ++b) {
+            const int64_t valid = (b == 0) ? T : (T - 128);
+            for (int64_t q = 0; q < T; ++q) {
+                for (int64_t k = 0; k < T; ++k) {
+                    mv[static_cast<size_t>((b * T + q) * T + k)] = (k < valid) ? zero_h : neginf_h;
+                }
+            }
+        }
+        graph.set_input(mask_in, mv);
     }
-
-    graph.set_input(x_in, xv);
-    graph.set_input(mask_in, mv);
     graph.run();
 
     const std::vector<float> yv = graph.read_output<float>(out);
@@ -404,6 +487,7 @@ int main() {
         expect(cpu != nullptr, "create cpu backend");
         if (cpu) {
             test_group_norm(cpu);
+            test_group_norm_large(cpu);
             test_bilstm_f16_and_conv_transpose_op(cpu);
             test_batched_bilstm_and_adain1d(cpu);
             test_dit_mha_cross_gqa_and_persistent_multi_output(cpu);
@@ -414,11 +498,23 @@ int main() {
         ggml_backend_t cuda = runtime::create_backend("CUDA0", 1);
         if (cuda) {
             test_group_norm(cuda);
+            test_group_norm_large(cuda);
             test_bilstm_f16_and_conv_transpose_op(cuda);
             test_batched_bilstm_and_adain1d(cuda);
             test_dit_mha_cross_gqa_and_persistent_multi_output(cuda);
             test_long_cfg_flash_attention(cuda);
             ggml_backend_free(cuda);
+        }
+
+        ggml_backend_t sycl = runtime::create_backend("SYCL0", 1);
+        if (sycl) {
+            test_group_norm(sycl);
+            test_group_norm_large(sycl);
+            test_bilstm_f16_and_conv_transpose_op(sycl);
+            test_batched_bilstm_and_adain1d(sycl);
+            test_dit_mha_cross_gqa_and_persistent_multi_output(sycl);
+            test_long_cfg_flash_attention(sycl);
+            ggml_backend_free(sycl);
         }
 
         test_diffusion_helpers();

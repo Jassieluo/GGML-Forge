@@ -138,21 +138,25 @@ bool cast_tensor_cuda(const void* src, void* dst, ggml_type src_type, ggml_type 
 
 template <typename T>
 __global__ void depthwise_conv_transpose_1d_kernel(
-    const T* x, const T* w, T* dst,
-    int64_t C, int64_t W, int64_t OW, int64_t kW,
+    const T* x, const T* w, const void* bias, int bias_type, T* dst,
+    int64_t C_out_per_group, int64_t C_out, int64_t W, int64_t OW, int64_t kW,
     int stride, int padding, int dilation,
     int64_t N,
     size_t nb_x0, size_t nb_x1, size_t nb_x2,
-    size_t nb_w0, size_t nb_w1,
+    size_t nb_w0, size_t nb_w1, size_t nb_w2,
     size_t nb_dst0, size_t nb_dst1, size_t nb_dst2
 ) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total = N * C * OW;
+    int64_t total = N * C_out * OW;
     if (idx < total) {
         int64_t ow = idx % OW;
         int64_t tmp = idx / OW;
-        int64_t c = tmp % C;
-        int64_t n = tmp / C;
+        int64_t oc = tmp % C_out;
+        int64_t n = tmp / C_out;
+        // Depthwise transposed conv: each group has one input channel and
+        // C_out_per_group output channels (the depthwise multiplier).
+        const int64_t g = oc / C_out_per_group;
+        const int64_t local_oc = oc % C_out_per_group;
 
         float sum = 0.0f;
         for (int64_t ik = 0; ik < kW; ++ik) {
@@ -160,13 +164,16 @@ __global__ void depthwise_conv_transpose_1d_kernel(
             if (val >= 0 && val % stride == 0) {
                 int64_t iw = val / stride;
                 if (iw >= 0 && iw < W) {
-                    const T* px = (const T*)((const char*)x + n * nb_x2 + c * nb_x1 + iw * nb_x0);
-                    const T* pw = (const T*)((const char*)w + c * nb_w1 + ik * nb_w0);
+                    const T* px = (const T*)((const char*)x + n * nb_x2 + g * nb_x1 + iw * nb_x0);
+                    const T* pw = (const T*)((const char*)w + g * nb_w2 + local_oc * nb_w1 + ik * nb_w0);
                     sum += to_float(*px) * to_float(*pw);
                 }
             }
         }
-        T* pdst = (T*)((char*)dst + n * nb_dst2 + c * nb_dst1 + ow * nb_dst0);
+        if (bias != nullptr) {
+            sum += load_val(bias, oc, bias_type);
+        }
+        T* pdst = (T*)((char*)dst + n * nb_dst2 + oc * nb_dst1 + ow * nb_dst0);
         *pdst = (T)sum;
     }
 }
@@ -201,7 +208,7 @@ bool ggml_cuda_op_conv_transpose_1d(
     const bool quantized_weight = ggml_is_quantized(w->type);
     const int64_t K_in_group = K / groups;
     const int64_t w_len = ggml_nelements(w);
-    const bool is_depthwise_shape = (groups > 1 && C == 1 && K == groups);
+    const bool is_depthwise_shape = (K_in_group == 1 && groups == K);
     const bool use_quant_gemm =
         quantized_weight && !is_depthwise_shape &&
         K_in_group >= 16 && C >= 16 &&
@@ -394,39 +401,46 @@ bool ggml_cuda_op_conv_transpose_1d(
         }
     }
 
-    bool is_depthwise = (groups > 1 && C == 1 && K == groups);
+    // Non-quantized depthwise transposed conv (input_channels_per_group == 1,
+    // groups == input channels), supporting both multiplier 1 (K == C) and a
+    // depthwise multiplier m (K == m * C). One kernel covers all groups and
+    // adds the bias, replacing the per-group cuBLAS loop.
+    const bool is_depthwise = (K_in_group == 1 && groups == K);
     if (is_depthwise) {
-        int64_t total_elements = N * groups * OW;
+        const int64_t C_total = C * groups;
+        int64_t total_elements = N * C_total * OW;
         int block_size = 256;
         int grid_size = (total_elements + block_size - 1) / block_size;
         size_t w_actual_elem_size = (w_type_actual == CUDA_R_16F) ? sizeof(half) : sizeof(float);
         size_t w_stride0 = w_actual_elem_size;
-        size_t w_stride2 = kW * w_actual_elem_size;
+        size_t w_stride1 = kW * w_actual_elem_size;
+        size_t w_stride2 = C * w_stride1;
+        int bias_type = (bias != nullptr && bias->type != GGML_TYPE_F32) ? 1 : 0;
+        const void* bias_d = bias != nullptr ? bias->data : nullptr;
 
         if (x->type == GGML_TYPE_F16) {
             depthwise_conv_transpose_1d_kernel<<<grid_size, block_size, 0, stream>>>(
-                (const half*)x_d, (const half*)w_d_actual, (half*)dst_d,
-                groups, W, OW, kW,
+                (const half*)x_d, (const half*)w_d_actual, bias_d, bias_type, (half*)dst_d,
+                C, C_total, W, OW, kW,
                 stride, padding, dilation,
                 N,
                 x->nb[0], x->nb[1], x->nb[2],
-                w_stride0, w_stride2,
+                w_stride0, w_stride1, w_stride2,
                 dst->nb[0], dst->nb[1], dst->nb[2]
             );
         } else {
             depthwise_conv_transpose_1d_kernel<<<grid_size, block_size, 0, stream>>>(
-                (const float*)x_d, (const float*)w_d_actual, (float*)dst_d,
-                groups, W, OW, kW,
+                (const float*)x_d, (const float*)w_d_actual, bias_d, bias_type, (float*)dst_d,
+                C, C_total, W, OW, kW,
                 stride, padding, dilation,
                 N,
                 x->nb[0], x->nb[1], x->nb[2],
-                w_stride0, w_stride2,
+                w_stride0, w_stride1, w_stride2,
                 dst->nb[0], dst->nb[1], dst->nb[2]
             );
         }
-        // Fall through to the shared bias pass below — an early return here
-        // would silently drop the bias.
-        if (cudaGetLastError() != cudaSuccess) return false;
+        // Bias is fused into the depthwise kernel; no separate bias pass.
+        return cudaGetLastError() == cudaSuccess;
     } else {
         // Get cuBLAS handle from backend context and set stream
         cublasHandle_t cublas = (cublasHandle_t)ggml_ops_ext_bridge_cuda_get_cublas(backend);
