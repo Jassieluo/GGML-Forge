@@ -254,6 +254,136 @@ __global__ void sample_dist_select_kernel(float* g_vals, const int32_t* g_idxs,
                                           top_k, top_p, temperature);
 }
 
+// Stage 1 of exact deterministic top-k reduction for vocab > 4096 && 0 < top_k <= 256.
+__global__ void sample_dist_topk_stage1_kernel(const float* logits, float* cand_vals,
+                                               int32_t* cand_idxs, int64_t vocab,
+                                               int64_t chunk_elems, int64_t total_cand,
+                                               int32_t top_k) {
+    __shared__ float s_vals[512];
+    __shared__ int32_t s_idxs[512];
+    const int tid = threadIdx.x;
+    const int64_t chunk_idx = static_cast<int64_t>(blockIdx.x);
+    const int64_t batch_idx = static_cast<int64_t>(blockIdx.y);
+    const int64_t chunk_start = chunk_idx * chunk_elems;
+    const int64_t chunk_end = chunk_start + chunk_elems < vocab ? chunk_start + chunk_elems : vocab;
+    const float* row_logits = logits + batch_idx * vocab;
+
+    s_vals[tid] = -INFINITY;
+    s_idxs[tid] = INT32_MAX;
+    __syncthreads();
+
+    for (int64_t base = chunk_start; base < chunk_end; base += 256) {
+        const int64_t g = base + tid;
+        s_vals[256 + tid] = g < chunk_end ? row_logits[g] : -INFINITY;
+        s_idxs[256 + tid] = g < chunk_end ? static_cast<int32_t>(g) : INT32_MAX;
+        __syncthreads();
+
+        // Bitonic sort s[256..511] ascending (worst-first).
+        for (int k = 2; k <= 256; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int ixj = tid ^ j;
+                if (ixj > tid) {
+                    const bool best_first = (tid & k) != 0;
+                    const float vi = s_vals[256 + tid];
+                    const int32_t ii = s_idxs[256 + tid];
+                    const float vx = s_vals[256 + ixj];
+                    const int32_t ix = s_idxs[256 + ixj];
+                    const bool out_of_order = best_first
+                                                  ? sample_comes_before(vx, ix, vi, ii)
+                                                  : sample_comes_before(vi, ii, vx, ix);
+                    if (out_of_order) {
+                        s_vals[256 + tid] = vx;
+                        s_idxs[256 + tid] = ix;
+                        s_vals[256 + ixj] = vi;
+                        s_idxs[256 + ixj] = ii;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        // Bitonic merge [desc(0..255), asc(256..511)] keeping top 256.
+        if (sample_comes_before(s_vals[256 + tid], s_idxs[256 + tid], s_vals[tid], s_idxs[tid])) {
+            s_vals[tid] = s_vals[256 + tid];
+            s_idxs[tid] = s_idxs[256 + tid];
+        }
+        __syncthreads();
+
+        for (int j = 128; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const float vi = s_vals[tid];
+                const int32_t ii = s_idxs[tid];
+                const float vx = s_vals[ixj];
+                const int32_t ix = s_idxs[ixj];
+                if (sample_comes_before(vx, ix, vi, ii)) {
+                    s_vals[tid] = vx;
+                    s_idxs[tid] = ix;
+                    s_vals[ixj] = vi;
+                    s_idxs[ixj] = ii;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < top_k) {
+        const int64_t out_off = batch_idx * total_cand + chunk_idx * top_k + tid;
+        cand_vals[out_off] = s_vals[tid];
+        cand_idxs[out_off] = s_idxs[tid];
+    }
+}
+
+template <int block_size>
+__global__ void sample_dist_topk_stage2_kernel(const float* cand_vals, const int32_t* cand_idxs,
+                                               const float* uniform, int32_t* out,
+                                               int64_t total_cand, int cand_pad, int32_t top_k,
+                                               float top_p, float temperature) {
+    extern __shared__ char smem[];
+    float* vals = reinterpret_cast<float*>(smem);
+    int32_t* idxs = reinterpret_cast<int32_t*>(vals + cand_pad);
+    const int tid = threadIdx.x;
+    const int64_t batch_idx = static_cast<int64_t>(blockIdx.x);
+    const float* row_vals = cand_vals + batch_idx * total_cand;
+    const int32_t* row_idxs = cand_idxs + batch_idx * total_cand;
+
+    for (int i = tid; i < cand_pad; i += block_size) {
+        vals[i] = i < total_cand ? row_vals[i] : -INFINITY;
+        idxs[i] = i < total_cand ? row_idxs[i] : INT32_MAX;
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= cand_pad; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < cand_pad; i += block_size) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool best_first = (i & k) == 0;
+                    const float vi = vals[i];
+                    const int32_t ii = idxs[i];
+                    const float vx = vals[ixj];
+                    const int32_t ix = idxs[ixj];
+                    const bool out_of_order = best_first
+                                                  ? sample_comes_before(vx, ix, vi, ii)
+                                                  : sample_comes_before(vi, ii, vx, ix);
+                    if (out_of_order) {
+                        vals[i] = vx;
+                        idxs[i] = ix;
+                        vals[ixj] = vi;
+                        idxs[ixj] = ii;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        out[batch_idx] = sample_select_sorted(vals, idxs, total_cand, uniform[batch_idx], top_k,
+                                              top_p, temperature);
+    }
+}
+
 bool ggml_cuda_op_sample_dist(ggml_backend_t backend, struct ggml_tensor* logits,
                               struct ggml_tensor* uniform, struct ggml_tensor* dst, int32_t top_k,
                               float top_p, float temperature) {
@@ -282,6 +412,38 @@ bool ggml_cuda_op_sample_dist(ggml_backend_t backend, struct ggml_tensor* logits
             static_cast<const float*>(logits->data), static_cast<const float*>(uniform->data),
             static_cast<int32_t*>(dst->data), static_cast<int>(vocab), static_cast<int>(padded),
             top_k, top_p, temperature);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    if (top_k > 0 && top_k <= 256) {
+        const int64_t max_chunks_by_cand = 2048 / static_cast<int64_t>(top_k);
+        const int64_t max_chunks_by_vocab = (vocab + block_size - 1) / block_size;
+        int64_t num_chunks = max_chunks_by_cand < max_chunks_by_vocab ? max_chunks_by_cand
+                                                                      : max_chunks_by_vocab;
+        if (num_chunks > 64) num_chunks = 64;
+        if (num_chunks < 1) num_chunks = 1;
+        const int64_t chunk_elems = (vocab + num_chunks - 1) / num_chunks;
+        const int64_t total_cand = num_chunks * static_cast<int64_t>(top_k);
+        int64_t cand_pad = 2;
+        while (cand_pad < total_cand) {
+            cand_pad <<= 1;
+        }
+        ops_cuda_alloc<float> cand_vals(stream);
+        ops_cuda_alloc<int32_t> cand_idxs(stream);
+        if (!cand_vals.alloc(static_cast<size_t>(batch * total_cand)) ||
+            !cand_idxs.alloc(static_cast<size_t>(batch * total_cand))) {
+            return false;
+        }
+        const dim3 stage1_grid(static_cast<unsigned>(num_chunks), static_cast<unsigned>(batch));
+        sample_dist_topk_stage1_kernel<<<stage1_grid, block_size, 0, stream>>>(
+            static_cast<const float*>(logits->data), cand_vals.get(), cand_idxs.get(), vocab,
+            chunk_elems, total_cand, top_k);
+        const size_t stage2_smem = static_cast<size_t>(cand_pad) * (sizeof(float) + sizeof(int32_t));
+        sample_dist_topk_stage2_kernel<block_size>
+            <<<static_cast<unsigned>(batch), block_size, stage2_smem, stream>>>(
+                cand_vals.get(), cand_idxs.get(), static_cast<const float*>(uniform->data),
+                static_cast<int32_t*>(dst->data), total_cand, static_cast<int>(cand_pad), top_k,
+                top_p, temperature);
         return cudaGetLastError() == cudaSuccess;
     }
 

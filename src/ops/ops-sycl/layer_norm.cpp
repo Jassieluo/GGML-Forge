@@ -10,18 +10,18 @@
 namespace ggml_ops_ext {
 namespace sycl {
 
-template <typename T> class LayerNormSubgroupSYCLKernel;
+template <typename T, bool CacheInReg> class LayerNormSubgroupSYCLKernel;
 
-template <typename T>
-void launch_layer_norm_sycl(::sycl::queue* queue, const T* input, const T* gamma, const T* beta, T* output,
-                            int64_t width, int64_t rows, float eps) {
+template <typename T, bool CacheInReg>
+void launch_layer_norm_sycl_impl(::sycl::queue* queue, const T* input, const T* gamma, const T* beta, T* output,
+                                 int64_t width, int64_t rows, float eps) {
     constexpr size_t subgroup_size = 32;
     constexpr size_t workgroup_size = 256;
     constexpr size_t rows_per_workgroup = workgroup_size / subgroup_size;
     const size_t workgroups = (static_cast<size_t>(rows) + rows_per_workgroup - 1) / rows_per_workgroup;
 
     queue->submit([&](::sycl::handler& handler) {
-        handler.parallel_for<LayerNormSubgroupSYCLKernel<T>>(
+        handler.parallel_for<LayerNormSubgroupSYCLKernel<T, CacheInReg>>(
             ::sycl::nd_range<1>(workgroups * workgroup_size, workgroup_size),
             [=](::sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(subgroup_size)]] {
                 const auto subgroup = item.get_sub_group();
@@ -32,26 +32,58 @@ void launch_layer_norm_sycl(::sycl::queue* queue, const T* input, const T* gamma
                 }
                 const int64_t lane = subgroup.get_local_linear_id();
                 const T* input_row = input + row * width;
+                T* output_row = output + row * width;
                 float local_sum = 0.0f;
                 float local_squared_sum = 0.0f;
-                for (int64_t column = lane; column < width; column += subgroup_size) {
-                    const float value = static_cast<float>(input_row[column]);
-                    local_sum += value;
-                    local_squared_sum += value * value;
-                }
-                const float sum = ::sycl::reduce_over_group(subgroup, local_sum, ::sycl::plus<float>());
-                const float squared_sum = ::sycl::reduce_over_group(subgroup, local_squared_sum, ::sycl::plus<float>());
-                const float mean = sum / static_cast<float>(width);
-                const float variance = ::sycl::fmax(squared_sum / static_cast<float>(width) - mean * mean, 0.0f);
-                const float inverse_std = ::sycl::rsqrt(variance + eps);
-                T* output_row = output + row * width;
-                for (int64_t column = lane; column < width; column += subgroup_size) {
-                    const float normalized = (static_cast<float>(input_row[column]) - mean) * inverse_std;
-                    output_row[column] = static_cast<T>(normalized * static_cast<float>(gamma[column]) +
-                                                        static_cast<float>(beta[column]));
+                if constexpr (CacheInReg) {
+                    float cached[8];
+                    int count = 0;
+                    for (int64_t column = lane; column < width; column += subgroup_size) {
+                        const float value = static_cast<float>(input_row[column]);
+                        cached[count++] = value;
+                        local_sum += value;
+                        local_squared_sum += value * value;
+                    }
+                    const float sum = ::sycl::reduce_over_group(subgroup, local_sum, ::sycl::plus<float>());
+                    const float squared_sum = ::sycl::reduce_over_group(subgroup, local_squared_sum, ::sycl::plus<float>());
+                    const float mean = sum / static_cast<float>(width);
+                    const float variance = ::sycl::fmax(squared_sum / static_cast<float>(width) - mean * mean, 0.0f);
+                    const float inverse_std = ::sycl::rsqrt(variance + eps);
+                    count = 0;
+                    for (int64_t column = lane; column < width; column += subgroup_size) {
+                        const float normalized = (cached[count++] - mean) * inverse_std;
+                        output_row[column] = static_cast<T>(normalized * static_cast<float>(gamma[column]) +
+                                                            static_cast<float>(beta[column]));
+                    }
+                } else {
+                    for (int64_t column = lane; column < width; column += subgroup_size) {
+                        const float value = static_cast<float>(input_row[column]);
+                        local_sum += value;
+                        local_squared_sum += value * value;
+                    }
+                    const float sum = ::sycl::reduce_over_group(subgroup, local_sum, ::sycl::plus<float>());
+                    const float squared_sum = ::sycl::reduce_over_group(subgroup, local_squared_sum, ::sycl::plus<float>());
+                    const float mean = sum / static_cast<float>(width);
+                    const float variance = ::sycl::fmax(squared_sum / static_cast<float>(width) - mean * mean, 0.0f);
+                    const float inverse_std = ::sycl::rsqrt(variance + eps);
+                    for (int64_t column = lane; column < width; column += subgroup_size) {
+                        const float normalized = (static_cast<float>(input_row[column]) - mean) * inverse_std;
+                        output_row[column] = static_cast<T>(normalized * static_cast<float>(gamma[column]) +
+                                                            static_cast<float>(beta[column]));
+                    }
                 }
             });
     });
+}
+
+template <typename T>
+void launch_layer_norm_sycl(::sycl::queue* queue, const T* input, const T* gamma, const T* beta, T* output,
+                            int64_t width, int64_t rows, float eps) {
+    if (width <= 256) {
+        launch_layer_norm_sycl_impl<T, true>(queue, input, gamma, beta, output, width, rows, eps);
+    } else {
+        launch_layer_norm_sycl_impl<T, false>(queue, input, gamma, beta, output, width, rows, eps);
+    }
 }
 
 bool ggml_sycl_op_layer_norm(ggml_backend_t backend, struct ggml_tensor* x, struct ggml_tensor* gamma,
@@ -98,8 +130,8 @@ bool ggml_sycl_op_layer_norm_entry(ggml_backend_t backend, struct ggml_tensor* n
 
 // ==================== Fused AdaLN SYCL Operator ====================
 
-class AdaLNSYCLKernelF32;
-class AdaLNSYCLKernelF16;
+template <bool CacheInReg> class AdaLNSYCLKernelF32;
+template <bool CacheInReg> class AdaLNSYCLKernelF16;
 
 static inline size_t get_sycl_tensor_offset(int64_t i0, int64_t i1, int64_t i2, int64_t i3, int64_t ne1, int64_t ne2,
                                             int64_t ne3, size_t nb0, size_t nb1, size_t nb2, size_t nb3,
@@ -126,13 +158,13 @@ static inline size_t get_sycl_tensor_offset(int64_t i0, int64_t i1, int64_t i2, 
     return s3 * nb3 + s2 * nb2 + s1 * nb1 + s0 * nb0;
 }
 
-template <typename T, typename KernelName>
-void launch_ada_ln_sycl(::sycl::queue* q, const T* x_d, const T* scale_d, const T* shift_d, T* dst_d, int64_t ne0,
-                        int64_t ne1, int64_t ne2, int64_t ne3, float eps, size_t nb_x0, size_t nb_x1, size_t nb_x2,
-                        size_t nb_x3, int64_t scale_ne1, int64_t scale_ne2, int64_t scale_ne3, size_t nb_scale0,
-                        size_t nb_scale1, size_t nb_scale2, size_t nb_scale3, int64_t shift_ne1, int64_t shift_ne2,
-                        int64_t shift_ne3, size_t nb_shift0, size_t nb_shift1, size_t nb_shift2, size_t nb_shift3,
-                        size_t nb_dst0, size_t nb_dst1, size_t nb_dst2, size_t nb_dst3) {
+template <typename T, typename KernelName, bool CacheInReg>
+void launch_ada_ln_sycl_impl(::sycl::queue* q, const T* x_d, const T* scale_d, const T* shift_d, T* dst_d, int64_t ne0,
+                             int64_t ne1, int64_t ne2, int64_t ne3, float eps, size_t nb_x0, size_t nb_x1, size_t nb_x2,
+                             size_t nb_x3, int64_t scale_ne1, int64_t scale_ne2, int64_t scale_ne3, size_t nb_scale0,
+                             size_t nb_scale1, size_t nb_scale2, size_t nb_scale3, int64_t shift_ne1, int64_t shift_ne2,
+                             int64_t shift_ne3, size_t nb_shift0, size_t nb_shift1, size_t nb_shift2, size_t nb_shift3,
+                             size_t nb_dst0, size_t nb_dst1, size_t nb_dst2, size_t nb_dst3) {
     constexpr size_t subgroup_size = 32;
     constexpr size_t workgroup_size = 256;
     constexpr size_t rows_per_workgroup = workgroup_size / subgroup_size;
@@ -167,31 +199,81 @@ void launch_ada_ln_sycl(::sycl::queue* q, const T* x_d, const T* scale_d, const 
                                                                   nb_shift3, ne2);
                 float local_sum = 0.0f;
                 float local_squared_sum = 0.0f;
-                for (int64_t column = lane; column < ne0; column += subgroup_size) {
-                    const float value = static_cast<float>(*reinterpret_cast<const T*>(
-                        reinterpret_cast<const char*>(input_row) + column * nb_x0));
-                    local_sum += value;
-                    local_squared_sum += value * value;
-                }
-                const float sum = ::sycl::reduce_over_group(subgroup, local_sum, ::sycl::plus<float>());
-                const float squared_sum =
-                    ::sycl::reduce_over_group(subgroup, local_squared_sum, ::sycl::plus<float>());
-                const float mean = sum / static_cast<float>(ne0);
-                const float variance =
-                    ::sycl::fmax(squared_sum / static_cast<float>(ne0) - mean * mean, 0.0f);
-                const float inverse_std = ::sycl::rsqrt(variance + eps);
-                for (int64_t column = lane; column < ne0; column += subgroup_size) {
-                    const float value = static_cast<float>(*reinterpret_cast<const T*>(
-                        reinterpret_cast<const char*>(input_row) + column * nb_x0));
-                    const float scale_value = static_cast<float>(*reinterpret_cast<const T*>(
-                        reinterpret_cast<const char*>(scale_d) + scale_base + column * nb_scale0));
-                    const float shift_value = static_cast<float>(*reinterpret_cast<const T*>(
-                        reinterpret_cast<const char*>(shift_d) + shift_base + column * nb_shift0));
-                    *reinterpret_cast<T*>(reinterpret_cast<char*>(output_row) + column * nb_dst0) =
-                        static_cast<T>((value - mean) * inverse_std * (1.0f + scale_value) + shift_value);
+                if constexpr (CacheInReg) {
+                    float cached[8];
+                    int count = 0;
+                    for (int64_t column = lane; column < ne0; column += subgroup_size) {
+                        const float value = static_cast<float>(*reinterpret_cast<const T*>(
+                            reinterpret_cast<const char*>(input_row) + column * nb_x0));
+                        cached[count++] = value;
+                        local_sum += value;
+                        local_squared_sum += value * value;
+                    }
+                    const float sum = ::sycl::reduce_over_group(subgroup, local_sum, ::sycl::plus<float>());
+                    const float squared_sum =
+                        ::sycl::reduce_over_group(subgroup, local_squared_sum, ::sycl::plus<float>());
+                    const float mean = sum / static_cast<float>(ne0);
+                    const float variance =
+                        ::sycl::fmax(squared_sum / static_cast<float>(ne0) - mean * mean, 0.0f);
+                    const float inverse_std = ::sycl::rsqrt(variance + eps);
+                    count = 0;
+                    for (int64_t column = lane; column < ne0; column += subgroup_size) {
+                        const float scale_value = static_cast<float>(*reinterpret_cast<const T*>(
+                            reinterpret_cast<const char*>(scale_d) + scale_base + column * nb_scale0));
+                        const float shift_value = static_cast<float>(*reinterpret_cast<const T*>(
+                            reinterpret_cast<const char*>(shift_d) + shift_base + column * nb_shift0));
+                        *reinterpret_cast<T*>(reinterpret_cast<char*>(output_row) + column * nb_dst0) =
+                            static_cast<T>((cached[count++] - mean) * inverse_std * (1.0f + scale_value) + shift_value);
+                    }
+                } else {
+                    for (int64_t column = lane; column < ne0; column += subgroup_size) {
+                        const float value = static_cast<float>(*reinterpret_cast<const T*>(
+                            reinterpret_cast<const char*>(input_row) + column * nb_x0));
+                        local_sum += value;
+                        local_squared_sum += value * value;
+                    }
+                    const float sum = ::sycl::reduce_over_group(subgroup, local_sum, ::sycl::plus<float>());
+                    const float squared_sum =
+                        ::sycl::reduce_over_group(subgroup, local_squared_sum, ::sycl::plus<float>());
+                    const float mean = sum / static_cast<float>(ne0);
+                    const float variance =
+                        ::sycl::fmax(squared_sum / static_cast<float>(ne0) - mean * mean, 0.0f);
+                    const float inverse_std = ::sycl::rsqrt(variance + eps);
+                    for (int64_t column = lane; column < ne0; column += subgroup_size) {
+                        const float value = static_cast<float>(*reinterpret_cast<const T*>(
+                            reinterpret_cast<const char*>(input_row) + column * nb_x0));
+                        const float scale_value = static_cast<float>(*reinterpret_cast<const T*>(
+                            reinterpret_cast<const char*>(scale_d) + scale_base + column * nb_scale0));
+                        const float shift_value = static_cast<float>(*reinterpret_cast<const T*>(
+                            reinterpret_cast<const char*>(shift_d) + shift_base + column * nb_shift0));
+                        *reinterpret_cast<T*>(reinterpret_cast<char*>(output_row) + column * nb_dst0) =
+                            static_cast<T>((value - mean) * inverse_std * (1.0f + scale_value) + shift_value);
+                    }
                 }
             });
     });
+}
+
+template <typename T, template <bool> class KernelName>
+void launch_ada_ln_sycl(::sycl::queue* q, const T* x_d, const T* scale_d, const T* shift_d, T* dst_d, int64_t ne0,
+                        int64_t ne1, int64_t ne2, int64_t ne3, float eps, size_t nb_x0, size_t nb_x1, size_t nb_x2,
+                        size_t nb_x3, int64_t scale_ne1, int64_t scale_ne2, int64_t scale_ne3, size_t nb_scale0,
+                        size_t nb_scale1, size_t nb_scale2, size_t nb_scale3, int64_t shift_ne1, int64_t shift_ne2,
+                        int64_t shift_ne3, size_t nb_shift0, size_t nb_shift1, size_t nb_shift2, size_t nb_shift3,
+                        size_t nb_dst0, size_t nb_dst1, size_t nb_dst2, size_t nb_dst3) {
+    if (ne0 <= 256) {
+        launch_ada_ln_sycl_impl<T, KernelName<true>, true>(
+            q, x_d, scale_d, shift_d, dst_d, ne0, ne1, ne2, ne3, eps, nb_x0, nb_x1, nb_x2, nb_x3,
+            scale_ne1, scale_ne2, scale_ne3, nb_scale0, nb_scale1, nb_scale2, nb_scale3,
+            shift_ne1, shift_ne2, shift_ne3, nb_shift0, nb_shift1, nb_shift2, nb_shift3,
+            nb_dst0, nb_dst1, nb_dst2, nb_dst3);
+    } else {
+        launch_ada_ln_sycl_impl<T, KernelName<false>, false>(
+            q, x_d, scale_d, shift_d, dst_d, ne0, ne1, ne2, ne3, eps, nb_x0, nb_x1, nb_x2, nb_x3,
+            scale_ne1, scale_ne2, scale_ne3, nb_scale0, nb_scale1, nb_scale2, nb_scale3,
+            shift_ne1, shift_ne2, shift_ne3, nb_shift0, nb_shift1, nb_shift2, nb_shift3,
+            nb_dst0, nb_dst1, nb_dst2, nb_dst3);
+    }
 }
 
 bool ggml_sycl_op_ada_ln(ggml_backend_t backend, struct ggml_tensor* x, struct ggml_tensor* scale,
