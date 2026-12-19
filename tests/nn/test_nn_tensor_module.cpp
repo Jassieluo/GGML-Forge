@@ -685,6 +685,21 @@ bool test_multi_backend_pinning(ggml_backend_t cpu, ggml_backend_t gpu) {
     return true;
 }
 
+bool test_binary_and_scalar_preserve_layout(ggml_backend_t cpu) {
+    tensor::Context ctx(cpu);
+    tensor::Tensor a = ctx.input<float>("a", {1, 16, 80});
+    tensor::Tensor b = ctx.input<float>("b", {1, 16, 80});
+    tensor::Tensor sum = a + b;
+    tensor::Tensor scaled = a * 0.5f;
+    tensor::Tensor shifted = a + 1.0f;
+    tensor::Tensor neg = -a;
+    TEST_CHECK(sum.raw()->ne[0] == 80 && sum.raw()->ne[1] == 16 && sum.raw()->ne[2] == 1 && sum.raw()->ne[3] == 1);
+    TEST_CHECK(scaled.raw()->ne[0] == 80 && scaled.raw()->ne[1] == 16 && scaled.raw()->ne[2] == 1 && scaled.raw()->ne[3] == 1);
+    TEST_CHECK(shifted.raw()->ne[0] == 80 && shifted.raw()->ne[1] == 16 && shifted.raw()->ne[2] == 1 && shifted.raw()->ne[3] == 1);
+    TEST_CHECK(neg.raw()->ne[0] == 80 && neg.raw()->ne[1] == 16 && neg.raw()->ne[2] == 1 && neg.raw()->ne[3] == 1);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -702,6 +717,7 @@ int main() {
         ok = ok && test_conv3d_5d_and_groupnorm_345d(cpu);
         ok = ok && test_unified_module_sequential_buffers_and_strict_loading(cpu);
         ok = ok && test_pytorch_style_tensor_ops(cpu);
+        ok = ok && test_binary_and_scalar_preserve_layout(cpu);
         ok = ok && test_multi_backend_pinning(cpu, gpu);
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";

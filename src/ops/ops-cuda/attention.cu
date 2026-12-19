@@ -42,7 +42,8 @@ template <ggml_type QType, ggml_type KType, ggml_type VType>
 __global__ void attention_streaming_kernel(
     const void *q, const void *k, const void *v, const float *bias, void *dst,
     int64_t head_dim, int64_t seq_len_q, int64_t seq_len_kv, int64_t n_heads_q,
-    int64_t n_heads_kv, const int32_t *valid_length, float scale, size_t nb_q0,
+    int64_t n_heads_kv, const int32_t *valid_length, bool valid_length_batched,
+    float scale, size_t nb_q0,
     size_t nb_q1, size_t nb_q2, size_t nb_q3, size_t nb_k0, size_t nb_k1,
     size_t nb_k2, size_t nb_k3, size_t nb_v0, size_t nb_v1, size_t nb_v2,
     size_t nb_v3, size_t nb_dst0, size_t nb_dst1, size_t nb_dst2,
@@ -66,8 +67,10 @@ __global__ void attention_streaming_kernel(
   float running_sum = 0.0f;
 
   const int64_t active_kv =
-      valid_length ? min(seq_len_kv, static_cast<int64_t>(*valid_length))
-                   : seq_len_kv;
+      valid_length
+          ? min(seq_len_kv,
+                static_cast<int64_t>(valid_length[valid_length_batched ? batch : 0]))
+          : seq_len_kv;
   for (int64_t ik = 0; ik < active_kv; ++ik) {
     const char *k_row = reinterpret_cast<const char *>(k) + batch * nb_k3 +
                         h_kv * nb_k2 + ik * nb_k1;
@@ -254,7 +257,8 @@ template <ggml_type QType, ggml_type KType, ggml_type VType, int WarpsPerBlock,
 __global__ void attention_decode_fused_kernel(
     const void *q, const void *k, const void *v, const float *bias, void *dst,
     int64_t head_dim, int64_t seq_len_q, int64_t seq_len_kv, int64_t n_heads_q,
-    int64_t n_heads_kv, const int32_t *valid_length, float scale, size_t nb_q0,
+    int64_t n_heads_kv, const int32_t *valid_length, bool valid_length_batched,
+    float scale, size_t nb_q0,
     size_t nb_q1, size_t nb_q2, size_t nb_q3, size_t nb_k0, size_t nb_k1,
     size_t nb_k2, size_t nb_k3, size_t nb_v0, size_t nb_v1, size_t nb_v2,
     size_t nb_v3, size_t nb_dst0, size_t nb_dst1, size_t nb_dst2,
@@ -270,8 +274,10 @@ __global__ void attention_decode_fused_kernel(
   const int64_t h_kv = h_q / (n_heads_q / n_heads_kv);
 
   const int64_t active_kv =
-      valid_length ? min(seq_len_kv, static_cast<int64_t>(*valid_length))
-                   : seq_len_kv;
+      valid_length
+          ? min(seq_len_kv,
+                static_cast<int64_t>(valid_length[valid_length_batched ? batch : 0]))
+          : seq_len_kv;
   const int64_t chunk = (active_kv + WarpsPerBlock - 1) / WarpsPerBlock;
   const int64_t ik_begin = warp * chunk;
   const int64_t ik_end =
@@ -655,6 +661,12 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
       KType == GGML_TYPE_Q4_0 || KType == GGML_TYPE_Q8_0 ||
       VType == GGML_TYPE_Q4_0 || VType == GGML_TYPE_Q8_0;
   constexpr bool f16_cache = KType == GGML_TYPE_F16 && VType == GGML_TYPE_F16;
+  const size_t nb_bias0 = bias ? bias->nb[0] : 0;
+  const size_t nb_bias1 = bias ? bias->nb[1] : 0;
+  const size_t nb_bias2 = (bias && bias->ne[2] > 1) ? bias->nb[2] : 0;
+  const size_t nb_bias3 = (bias && bias->ne[3] > 1) ? bias->nb[3] : 0;
+  const bool valid_length_batched =
+      valid_length && ggml_nelements(valid_length) > 1;
   const int64_t groups = q->ne[3] * q->ne[2] * q->ne[1];
   if (q->ne[1] <= 8 && q->ne[0] <= 128 && k->ne[1] >= 64) {
     if (!valid_length && groups < 6 && k->ne[1] > 2048 &&
@@ -671,9 +683,8 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
                 partials_alloc.get(), q->ne[0], q->ne[1], k->ne[1], q->ne[2],
                 k->ne[2], n_splits, scale, q->nb[0], q->nb[1], q->nb[2],
                 q->nb[3], k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0],
-                v->nb[1], v->nb[2], v->nb[3], bias ? bias->nb[0] : 0,
-                bias ? bias->nb[1] : 0, bias ? bias->nb[2] : 0,
-                bias ? bias->nb[3] : 0);
+                v->nb[1], v->nb[2], v->nb[3], nb_bias0, nb_bias1, nb_bias2,
+                nb_bias3);
         attention_quantized_decode_reduce_kernel<QType>
             <<<groups, 32, 0, stream>>>(
                 partials_alloc.get(), dst->data, q->ne[0], q->ne[1], q->ne[2],
@@ -690,11 +701,10 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
               dst->data, q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
               valid_length ? static_cast<const int32_t *>(valid_length->data)
                            : nullptr,
-              scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
-              k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
-              dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
-              bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
-              bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+              valid_length_batched, scale, q->nb[0], q->nb[1], q->nb[2],
+              q->nb[3], k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0],
+              v->nb[1], v->nb[2], v->nb[3], dst->nb[0], dst->nb[1], dst->nb[2],
+              dst->nb[3], nb_bias0, nb_bias1, nb_bias2, nb_bias3);
     } else if (q->ne[0] <= 64) {
       constexpr int warps_per_block = 16;
       attention_decode_fused_kernel<QType, KType, VType, warps_per_block, 2>
@@ -704,11 +714,10 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
               dst->data, q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
               valid_length ? static_cast<const int32_t *>(valid_length->data)
                            : nullptr,
-              scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
-              k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
-              dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
-              bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
-              bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+              valid_length_batched, scale, q->nb[0], q->nb[1], q->nb[2],
+              q->nb[3], k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0],
+              v->nb[1], v->nb[2], v->nb[3], dst->nb[0], dst->nb[1], dst->nb[2],
+              dst->nb[3], nb_bias0, nb_bias1, nb_bias2, nb_bias3);
     } else {
       constexpr int warps_per_block = 8;
       attention_decode_fused_kernel<QType, KType, VType, warps_per_block, 4>
@@ -718,11 +727,10 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
               dst->data, q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
               valid_length ? static_cast<const int32_t *>(valid_length->data)
                            : nullptr,
-              scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
-              k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
-              dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
-              bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
-              bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+              valid_length_batched, scale, q->nb[0], q->nb[1], q->nb[2],
+              q->nb[3], k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0],
+              v->nb[1], v->nb[2], v->nb[3], dst->nb[0], dst->nb[1], dst->nb[2],
+              dst->nb[3], nb_bias0, nb_bias1, nb_bias2, nb_bias3);
     }
     return;
   }
@@ -740,9 +748,8 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
               dst->data, q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
               scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
               k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
-              dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
-              bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
-              bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+              dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], nb_bias0, nb_bias1,
+              nb_bias2, nb_bias3);
       return;
     }
   }
@@ -753,11 +760,10 @@ launch_attention_streaming(cudaStream_t stream, const ggml_tensor *q,
           q->ne[0], q->ne[1], k->ne[1], q->ne[2], k->ne[2],
           valid_length ? static_cast<const int32_t *>(valid_length->data)
                        : nullptr,
-          scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1],
-          k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2], v->nb[3],
-          dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
-          bias ? bias->nb[0] : 0, bias ? bias->nb[1] : 0,
-          bias ? bias->nb[2] : 0, bias ? bias->nb[3] : 0);
+          valid_length_batched, scale, q->nb[0], q->nb[1], q->nb[2], q->nb[3],
+          k->nb[0], k->nb[1], k->nb[2], k->nb[3], v->nb[0], v->nb[1], v->nb[2],
+          v->nb[3], dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], nb_bias0,
+          nb_bias1, nb_bias2, nb_bias3);
 }
 
 template <ggml_type QType, ggml_type KType>
@@ -955,8 +961,8 @@ bool ggml_cuda_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
 
   const size_t nb_bias0 = bias ? bias->nb[0] : 0;
   const size_t nb_bias1 = bias ? bias->nb[1] : 0;
-  const size_t nb_bias2 = bias ? bias->nb[2] : 0;
-  const size_t nb_bias3 = bias ? bias->nb[3] : 0;
+  const size_t nb_bias2 = (bias && bias->ne[2] > 1) ? bias->nb[2] : 0;
+  const size_t nb_bias3 = (bias && bias->ne[3] > 1) ? bias->nb[3] : 0;
 
   const size_t nb_w0 = attn_w ? attn_w->nb[0] : 0;
   const size_t nb_w1 = attn_w ? attn_w->nb[1] : 0;

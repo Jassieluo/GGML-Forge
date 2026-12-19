@@ -21,8 +21,9 @@ template <typename T> class PosEncodingSYCLKernel;
 // inside the kernel.
 template <typename T>
 static void launch_pos_encoding(::sycl::queue* queue, const T* x, T* dst,
-                                const int32_t* position, int64_t width, int64_t tokens,
-                                int64_t nelements, int32_t offset, float log_base) {
+                                const int32_t* position, int pos_mode, int64_t width,
+                                int64_t tokens, int64_t ne2, int64_t nelements,
+                                int32_t offset, float log_base) {
     constexpr size_t local_size = 256;
     const size_t global_size =
         (static_cast<size_t>(nelements) + local_size - 1) / local_size * local_size;
@@ -36,9 +37,11 @@ static void launch_pos_encoding(::sycl::queue* queue, const T* x, T* dst,
                 }
                 const int64_t i = index % width;
                 const int64_t t = (index / width) % tokens;
+                const int64_t o = index / (width * tokens);
+                const int64_t pos_idx = pos_mode == 0 ? 0 : (pos_mode == 1 ? (o / ne2) : o);
                 const int64_t start =
                     static_cast<int64_t>(offset) +
-                    (position ? static_cast<int64_t>(*position) : int64_t(0));
+                    (position ? static_cast<int64_t>(position[pos_idx]) : int64_t(0));
                 const float pos = static_cast<float>(start + t);
                 const int64_t pair = i - (i % 2);
                 const float angle =
@@ -57,7 +60,7 @@ bool ggml_sycl_op_pos_encoding_entry(ggml_backend_t backend, struct ggml_tensor*
             return false;
         }
         ggml_tensor* x = node->src[0];
-        ggml_tensor* position = node->src[1]; // optional I32 scalar, may be null
+        ggml_tensor* position = node->src[1]; // optional I32 scalar or batched positions, may be null
 
         ops_pos_encoding_params params;
         std::memcpy(&params, node->op_params, sizeof(params));
@@ -70,21 +73,27 @@ bool ggml_sycl_op_pos_encoding_entry(ggml_backend_t backend, struct ggml_tensor*
 
         const int64_t width = x->ne[0];
         const int64_t tokens = x->ne[1];
+        const int64_t ne2 = x->ne[2];
         const int64_t nelements = ggml_nelements(x);
         const float log_base = std::log(params.base);
         const int32_t* position_data =
             position ? static_cast<const int32_t*>(position->data) : nullptr;
+        const int64_t pos_count = position ? ggml_nelements(position) : 0;
+        const int pos_mode = (!position || pos_count == 1)
+            ? 0
+            : ((x->ne[3] > 1 && pos_count == x->ne[3]) ? 1 : 2);
 
         if (x->type == GGML_TYPE_F32) {
             launch_pos_encoding(queue, static_cast<const float*>(x->data),
-                                static_cast<float*>(node->data), position_data, width, tokens,
-                                nelements, params.offset, log_base);
+                                static_cast<float*>(node->data), position_data, pos_mode,
+                                width, tokens, ne2, nelements, params.offset, log_base);
             return true;
         }
         if (x->type == GGML_TYPE_F16) {
             launch_pos_encoding(queue, static_cast<const ::sycl::half*>(x->data),
-                                static_cast<::sycl::half*>(node->data), position_data, width,
-                                tokens, nelements, params.offset, log_base);
+                                static_cast<::sycl::half*>(node->data), position_data,
+                                pos_mode, width, tokens, ne2, nelements, params.offset,
+                                log_base);
             return true;
         }
         return false;

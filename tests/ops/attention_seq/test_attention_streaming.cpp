@@ -467,6 +467,98 @@ void run_external_prefill_update(ggml_backend_dev_t device, ggml_type cache_type
     ggml_backend_free(backend);
 }
 
+void run_multibatch_broadcast_and_valid_length(ggml_backend_dev_t device,
+                                               ggml_type kv_type) {
+    const char* device_name = ggml_backend_dev_name(device);
+    ggml_backend_t backend = ggml_backend_dev_init(device, nullptr);
+    require(backend != nullptr, "failed to initialize multi-batch attention backend");
+    constexpr int head_dim = 32;
+    constexpr int q_len = 2;
+    constexpr int kv_len = 16;
+    constexpr int q_heads = 4;
+    constexpr int kv_heads = 2;
+    constexpr int batch = 3;
+    const std::vector<int32_t> valid_lengths = {4, 7, 11};
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    std::vector<float> q_data(static_cast<size_t>(head_dim * q_len * q_heads * batch));
+    std::vector<float> k_data(static_cast<size_t>(head_dim * kv_len * kv_heads * batch));
+    std::vector<float> v_data(static_cast<size_t>(head_dim * kv_len * kv_heads * batch));
+    for (size_t i = 0; i < q_data.size(); ++i) q_data[i] = 0.7f * std::sin(static_cast<float>(i) * 0.031f);
+    for (size_t i = 0; i < k_data.size(); ++i) k_data[i] = 0.7f * std::cos(static_cast<float>(i) * 0.029f);
+    for (size_t i = 0; i < v_data.size(); ++i) v_data[i] = 0.7f * std::sin(static_cast<float>(i) * 0.019f + 0.2f);
+
+    const std::vector<float> ref_k = cache_reference(kv_type, k_data, kv_len * kv_heads * batch, head_dim);
+    const std::vector<float> ref_v = cache_reference(kv_type, v_data, kv_len * kv_heads * batch, head_dim);
+
+    // 1) Shared bias [kv_len, q_len, 1, 1] + per-batch valid_length [batch]
+    // 2) Per-head shared-batch bias [kv_len, q_len, q_heads, 1] + per-batch valid_length [batch]
+    for (int bias_mode = 0; bias_mode < 2; ++bias_mode) {
+        const int bias_heads = bias_mode == 0 ? 1 : q_heads;
+        std::vector<float> bias_small(static_cast<size_t>(kv_len * q_len * bias_heads));
+        for (size_t i = 0; i < bias_small.size(); ++i) {
+            bias_small[i] = 0.1f * std::sin(static_cast<float>(i) * 0.17f);
+        }
+        std::vector<float> bias_full(static_cast<size_t>(kv_len * q_len * q_heads * batch));
+        for (int b = 0; b < batch; ++b) {
+            for (int h = 0; h < q_heads; ++h) {
+                const int bh = bias_heads == 1 ? 0 : h;
+                for (int iq = 0; iq < q_len; ++iq) {
+                    for (int ik = 0; ik < kv_len; ++ik) {
+                        const float bval = bias_small[static_cast<size_t>((bh * q_len + iq) * kv_len + ik)];
+                        bias_full[static_cast<size_t>(((b * q_heads + h) * q_len + iq) * kv_len + ik)] =
+                            ik < valid_lengths[b] ? bval : -std::numeric_limits<float>::infinity();
+                    }
+                }
+            }
+        }
+        const std::vector<float> expected = reference_attention(
+            q_data, ref_k, ref_v, bias_full, head_dim, q_len, kv_len, q_heads, kv_heads, scale, batch);
+
+        ggml_context* context = ggml_init({8 * 1024 * 1024, nullptr, true});
+        ggml_tensor* q = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, q_len, q_heads, batch);
+        ggml_tensor* k_in = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, kv_len, kv_heads, batch);
+        ggml_tensor* v_in = ggml_new_tensor_4d(context, GGML_TYPE_F32, head_dim, kv_len, kv_heads, batch);
+        ggml_tensor* k = ggml_new_tensor_4d(context, kv_type, head_dim, kv_len, kv_heads, batch);
+        ggml_tensor* v = ggml_new_tensor_4d(context, kv_type, head_dim, kv_len, kv_heads, batch);
+        ggml_tensor* bias = ggml_new_tensor_4d(context, GGML_TYPE_F32, kv_len, q_len, bias_heads, 1);
+        ggml_tensor* vl = ggml_new_tensor_1d(context, GGML_TYPE_I32, batch);
+        ggml_tensor* output = ggml_ops_attention(
+            context, q, k, v, bias, nullptr, scale, -1, backend, vl, nullptr);
+        require(output != nullptr, "failed to build multi-batch broadcast+valid_length attention node");
+        ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(context, backend);
+        require(buffer != nullptr, "failed to allocate multi-batch attention graph");
+        ggml_backend_tensor_set(q, q_data.data(), 0, q_data.size() * sizeof(float));
+        ggml_backend_tensor_set(k_in, k_data.data(), 0, k_data.size() * sizeof(float));
+        ggml_backend_tensor_set(v_in, v_data.data(), 0, v_data.size() * sizeof(float));
+        ggml_backend_tensor_set(bias, bias_small.data(), 0, bias_small.size() * sizeof(float));
+        ggml_backend_tensor_set(vl, valid_lengths.data(), 0, valid_lengths.size() * sizeof(int32_t));
+        ggml_cgraph* graph = ggml_new_graph(context);
+        ggml_build_forward_expand(graph, ggml_cpy(context, k_in, k));
+        ggml_build_forward_expand(graph, ggml_cpy(context, v_in, v));
+        ggml_build_forward_expand(graph, output);
+        require(ggml_ops_ext::ops_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS,
+                "multi-batch broadcast+valid_length attention failed");
+        std::vector<float> actual(expected.size());
+        ggml_backend_tensor_get(output, actual.data(), 0, actual.size() * sizeof(float));
+        float max_err = 0.0f;
+        for (size_t i = 0; i < actual.size(); ++i) {
+            max_err = std::max(max_err, std::abs(actual[i] - expected[i]));
+        }
+        const float tolerance = ggml_is_quantized(kv_type) ? 2e-3f : 2e-4f;
+        require(max_err < tolerance,
+                std::string(device_name ? device_name : "unknown") +
+                " multibatch bias_mode=" + std::to_string(bias_mode) +
+                " kv=" + ggml_type_name(kv_type) + " error=" + std::to_string(max_err));
+        ggml_backend_buffer_free(buffer);
+        ggml_free(context);
+    }
+    std::cout << (device_name ? device_name : "unknown")
+              << " multibatch broadcast+valid_length kv=" << ggml_type_name(kv_type)
+              << " passed\n";
+    ggml_backend_free(backend);
+}
+
 } // namespace
 
 int main() {
@@ -505,6 +597,10 @@ int main() {
             run_external_prefill_update(device, GGML_TYPE_F16);
             run_external_prefill_update(device, GGML_TYPE_Q8_0);
             run_external_prefill_update(device, GGML_TYPE_Q4_0);
+            run_multibatch_broadcast_and_valid_length(device, GGML_TYPE_F32);
+            run_multibatch_broadcast_and_valid_length(device, GGML_TYPE_F16);
+            run_multibatch_broadcast_and_valid_length(device, GGML_TYPE_Q8_0);
+            run_multibatch_broadcast_and_valid_length(device, GGML_TYPE_Q4_0);
         }
     } catch (const std::exception& error) {
         // Rethrowing would hit std::terminate (0xC0000409 on MSVC) and swallow

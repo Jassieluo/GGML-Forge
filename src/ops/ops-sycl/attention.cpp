@@ -96,8 +96,8 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
 
     const size_t nb_bias0 = bias ? bias->nb[0] : 0;
     const size_t nb_bias1 = bias ? bias->nb[1] : 0;
-    const size_t nb_bias2 = bias ? bias->nb[2] : 0;
-    const size_t nb_bias3 = bias ? bias->nb[3] : 0;
+    const size_t nb_bias2 = (bias && bias->ne[2] > 1) ? bias->nb[2] : 0;
+    const size_t nb_bias3 = (bias && bias->ne[3] > 1) ? bias->nb[3] : 0;
 
     const size_t nb_w0 = attn_w ? attn_w->nb[0] : 0;
     const size_t nb_w1 = attn_w ? attn_w->nb[1] : 0;
@@ -110,6 +110,8 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
         params.valid_length
             ? static_cast<const int32_t *>(params.valid_length->data)
             : nullptr;
+    const bool valid_length_batched =
+        params.valid_length && ggml_nelements(params.valid_length) > 1;
 
     const bool float_gemm_path = q->type == GGML_TYPE_F32 &&
                                  k->type == GGML_TYPE_F32 &&
@@ -461,8 +463,10 @@ bool ggml_sycl_op_attention(ggml_backend_t backend, struct ggml_tensor *node) {
 
               const int64_t active_kv =
                   valid_length_d
-                      ? ::sycl::min(seq_len_kv,
-                                    static_cast<int64_t>(*valid_length_d))
+                      ? ::sycl::min(
+                            seq_len_kv,
+                            static_cast<int64_t>(
+                                valid_length_d[valid_length_batched ? batch_index : 0]))
                       : seq_len_kv;
               for (int64_t ik = 0; ik < active_kv; ++ik) {
                 const char *k_row = reinterpret_cast<const char *>(k_raw) +

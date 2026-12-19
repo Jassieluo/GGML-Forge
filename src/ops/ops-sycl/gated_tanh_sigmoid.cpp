@@ -15,27 +15,30 @@ class GatedTanhSigmoidSYCLKernelF16;
 template <typename T, typename KernelName>
 void launch_gated_tanh_sigmoid_sycl(
     ::sycl::queue* q, const T* x_d, T* dst_d,
-    int hidden_channels, int64_t seq_len, int64_t batch,
-    size_t nb_x0, size_t nb_x1, size_t nb_x2,
-    size_t nb_dst0, size_t nb_dst1, size_t nb_dst2
+    int hidden_channels, int64_t seq_len, int64_t ne2, int64_t ne3,
+    size_t nb_x0, size_t nb_x1, size_t nb_x2, size_t nb_x3,
+    size_t nb_dst0, size_t nb_dst1, size_t nb_dst2, size_t nb_dst3
 ) {
-    int64_t total = hidden_channels * seq_len * batch;
+    const int64_t total = static_cast<int64_t>(hidden_channels) * seq_len * ne2 * ne3;
+    if (total == 0) return;
     q->submit([&](::sycl::handler &cgh) {
         cgh.parallel_for<KernelName>(
-            ::sycl::range<1>(total),
+            ::sycl::range<1>(static_cast<size_t>(total)),
             [=](::sycl::id<1> id) {
-                int64_t idx = id[0];
-                int64_t i0 = idx % hidden_channels;
+                const int64_t idx = static_cast<int64_t>(id[0]);
+                const int64_t i0 = idx % hidden_channels;
                 int64_t tmp = idx / hidden_channels;
-                int64_t i1 = tmp % seq_len;
-                int64_t i2 = tmp / seq_len;
+                const int64_t i1 = tmp % seq_len;
+                tmp /= seq_len;
+                const int64_t i2 = tmp % ne2;
+                const int64_t i3 = tmp / ne2;
 
                 // Left: channel i0
-                const T* px_l = (const T*)((const char*)x_d + i2*nb_x2 + i1*nb_x1 + i0*nb_x0);
+                const T* px_l = (const T*)((const char*)x_d + i3*nb_x3 + i2*nb_x2 + i1*nb_x1 + i0*nb_x0);
                 // Right: channel i0 + hidden_channels
-                const T* px_r = (const T*)((const char*)x_d + i2*nb_x2 + i1*nb_x1 + (i0 + hidden_channels)*nb_x0);
+                const T* px_r = (const T*)((const char*)x_d + i3*nb_x3 + i2*nb_x2 + i1*nb_x1 + (i0 + hidden_channels)*nb_x0);
 
-                T* pdst = (T*)((char*)dst_d + i2*nb_dst2 + i1*nb_dst1 + i0*nb_dst0);
+                T* pdst = (T*)((char*)dst_d + i3*nb_dst3 + i2*nb_dst2 + i1*nb_dst1 + i0*nb_dst0);
 
                 float val_l = (float)*px_l;
                 float val_r = (float)*px_r;
@@ -66,22 +69,23 @@ bool ggml_sycl_op_gated_tanh_sigmoid(
 
     GGML_ASSERT(x->type == dst->type);
 
-    int64_t seq_len = dst->ne[1];
-    int64_t batch = dst->ne[2];
+    const int64_t seq_len = dst->ne[1];
+    const int64_t ne2 = dst->ne[2];
+    const int64_t ne3 = dst->ne[3];
 
     if (x->type == GGML_TYPE_F32) {
         launch_gated_tanh_sigmoid_sycl<float, GatedTanhSigmoidSYCLKernelF32>(
             q, (const float*)x->data, (float*)dst->data,
-            hidden_channels, seq_len, batch,
-            x->nb[0], x->nb[1], x->nb[2],
-            dst->nb[0], dst->nb[1], dst->nb[2]
+            hidden_channels, seq_len, ne2, ne3,
+            x->nb[0], x->nb[1], x->nb[2], x->nb[3],
+            dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]
         );
     } else if (x->type == GGML_TYPE_F16) {
         launch_gated_tanh_sigmoid_sycl<::sycl::half, GatedTanhSigmoidSYCLKernelF16>(
             q, (const ::sycl::half*)x->data, (::sycl::half*)dst->data,
-            hidden_channels, seq_len, batch,
-            x->nb[0], x->nb[1], x->nb[2],
-            dst->nb[0], dst->nb[1], dst->nb[2]
+            hidden_channels, seq_len, ne2, ne3,
+            x->nb[0], x->nb[1], x->nb[2], x->nb[3],
+            dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]
         );
     } else {
         std::cerr << "[ops-sycl] Gated Tanh Sigmoid error: unsupported data type: " << x->type << std::endl;

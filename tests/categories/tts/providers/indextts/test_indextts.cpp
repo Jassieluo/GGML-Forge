@@ -13,6 +13,7 @@
 #include "io/fs.h"
 #include "io/model_schema.h"
 #include "nn/nn.h"
+#include "runtime/executor.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/workspace.h"
 
@@ -246,6 +247,54 @@ void test_schemas() {
     check_schema_limits<indextts::IndexBigVGANModel>("bigvgan");
 }
 
+void test_cfm_euler_step_layout() {
+    ggml_backend_t cpu = runtime::create_backend("CPU", 4);
+    check(cpu != nullptr, "CPU backend available for CFM Euler layout test");
+    if (!cpu) return;
+
+    constexpr int64_t T = 4;
+    constexpr int64_t C = 8;
+    const std::vector<float> x0(static_cast<size_t>(T * C), 1.0f);
+    const std::vector<float> dv(static_cast<size_t>(T * C), 0.25f);
+
+    {
+        tensor::Context ctx(cpu);
+        tensor::Tensor x_in = ctx.input<float>("cfm.x_in", {1, T, C});
+        tensor::Tensor delta = ctx.constant<float>("cfm.delta", {1, T, C}, dv);
+        tensor::Tensor x_next = indextts::cfm_euler_next(x_in, delta);
+
+        // Regression: x_next used to come from tensor operator+, which coalesced
+        // [1, T, C] into a raw 1D [T*C] tensor while x_in kept [C, T, 1], tripping
+        // GGML_ASSERT(ggml_are_same_layout(src, dst)) in ggml_backend_tensor_copy.
+        const ggml_tensor* next_raw = x_next.raw();
+        const ggml_tensor* in_raw = x_in.raw();
+        check(next_raw->type == in_raw->type, "cfm euler update dtype matches x_in");
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            check(next_raw->ne[i] == in_raw->ne[i], "cfm euler update ne matches x_in");
+            check(next_raw->nb[i] == in_raw->nb[i], "cfm euler update nb matches x_in");
+        }
+
+        runtime::Executor executor(cpu);
+        runtime::Graph graph = executor.build(ctx, x_next, {.persistent = true});
+        check(graph.is_valid(), "cfm euler graph builds");
+        if (graph.is_valid()) {
+            graph.set_input(x_in, x0);
+            for (int step = 0; step < 3; ++step) {
+                graph.run();
+                if (step + 1 < 3) {
+                    ggml_backend_tensor_copy(x_next.raw(), x_in.raw());
+                }
+            }
+            const std::vector<float> out = graph.read_output<float>(x_next);
+            check(out.size() == x0.size(), "cfm euler output size");
+            for (float v : out) {
+                check(std::abs(v - 1.75f) < 1e-4f, "cfm euler update accumulates across steps");
+            }
+        }
+    }
+    ggml_backend_free(cpu);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -259,6 +308,7 @@ int main(int argc, char** argv) {
         test_tokenizer();
         test_dsp();
         test_schemas();
+        test_cfm_euler_step_layout();
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";
         return 1;

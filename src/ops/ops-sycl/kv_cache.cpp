@@ -18,6 +18,7 @@ static bool launch_cache_update(::sycl::queue &queue, ggml_tensor *cache,
   void *cache_data = cache->data;
   const void *values_data = values->data;
   const int32_t *position_data = static_cast<const int32_t *>(position->data);
+  const bool pos_batched = ggml_nelements(position) > 1;
   const int64_t width = values->ne[0];
   const int64_t value_length = values->ne[1];
   const int64_t heads = values->ne[2];
@@ -49,7 +50,9 @@ static bool launch_cache_update(::sycl::queue &queue, ggml_tensor *cache,
             row /= value_length;
             const int64_t head = row % heads;
             const int64_t batch = row / heads;
-            const int32_t target = *position_data + static_cast<int32_t>(token);
+            const int32_t target =
+                position_data[pos_batched ? batch : 0] +
+                static_cast<int32_t>(token);
             if (target < 0 || target >= capacity)
               return;
             const char *source = static_cast<const char *>(values_data) +
@@ -88,7 +91,9 @@ static bool launch_cache_update(::sycl::queue &queue, ggml_tensor *cache,
           row /= value_length;
           const int64_t head = row % heads;
           const int64_t batch = row / heads;
-          const int32_t target = *position_data + static_cast<int32_t>(token);
+          const int32_t target =
+              position_data[pos_batched ? batch : 0] +
+              static_cast<int32_t>(token);
           if (target < 0 || target >= capacity)
             return;
           const char *source = static_cast<const char *>(values_data) +
@@ -163,9 +168,13 @@ bool ggml_sycl_op_kv_cache_update_entry(ggml_backend_t backend,
   const int32_t *position_data =
       static_cast<const int32_t *>(params.position->data);
   const int32_t count = static_cast<int32_t>(params.new_k->ne[1]);
+  const int64_t pos_count = ggml_nelements(params.position);
   queue->submit([&](::sycl::handler &handler) {
-    handler.single_task<KVCacheUpdateResultSYCLKernel>(
-        [=]() { *result_data = *position_data + count; });
+    handler.single_task<KVCacheUpdateResultSYCLKernel>([=]() {
+      for (int64_t i = 0; i < pos_count; ++i) {
+        result_data[i] = position_data[i] + count;
+      }
+    });
   });
   return true;
 }

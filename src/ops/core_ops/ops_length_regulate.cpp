@@ -21,9 +21,11 @@ struct ggml_tensor* ggml_ops_length_regulate(
         return nullptr;
     }
 
-    const int64_t ne[2] = { x->ne[0], total };
+    const int64_t batch = x->ne[2];
+    const int n_dims = batch > 1 ? 3 : 2;
+    const int64_t ne[3] = { x->ne[0], total, batch };
     struct ggml_tensor* result = ggml_ops_ext::ops_new_virtual_node(
-        ctx, ggml_ops_ext::GGML_OP_OPS_VIRT_LENGTH_REGULATE, GGML_TYPE_F32, 2, ne, 2, srcs);
+        ctx, ggml_ops_ext::GGML_OP_OPS_VIRT_LENGTH_REGULATE, GGML_TYPE_F32, n_dims, ne, 2, srcs);
     ggml_set_op_params(result, &params, sizeof(params));
     return result;
 }

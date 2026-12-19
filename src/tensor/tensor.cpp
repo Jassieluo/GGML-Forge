@@ -130,7 +130,10 @@ Tensor resolve_binary_shapes(const Tensor& a, const Tensor& b, int op_kind) {
     Shape ca = pa;
     Shape cb = pb;
     Shape cout = out_shape;
-    coalesce(ca, cb, cout);
+    const bool same_shape = (pa == pb);
+    if (!same_shape || rank > GGML_MAX_DIMS) {
+        coalesce(ca, cb, cout);
+    }
 
     while (cout.size() > GGML_MAX_DIMS) {
         size_t axis = 0;
@@ -161,13 +164,17 @@ Tensor resolve_binary_shapes(const Tensor& a, const Tensor& b, int op_kind) {
     }
 
     ggml_context* gctx = ctx.native_handle();
-    const size_t M = cout.size();
-    auto pack_to_m = [&](ggml_tensor* raw, const Shape& s) -> ggml_tensor* {
+    auto pack_to_shape = [&](ggml_tensor* raw, const Shape& s) -> ggml_tensor* {
+        const size_t dim_count = s.size();
         int64_t g[4] = {1, 1, 1, 1};
-        for (size_t i = 0; i < M; ++i) {
-            g[i] = s[M - 1 - i];
+        for (size_t i = 0; i < dim_count; ++i) {
+            g[i] = s[dim_count - 1 - i];
         }
-        switch (M) {
+        if (raw->ne[0] == g[0] && raw->ne[1] == g[1] &&
+            raw->ne[2] == g[2] && raw->ne[3] == g[3]) {
+            return raw;
+        }
+        switch (dim_count) {
             case 1: return ggml_reshape_1d(gctx, raw, g[0]);
             case 2: return ggml_reshape_2d(gctx, raw, g[0], g[1]);
             case 3: return ggml_reshape_3d(gctx, raw, g[0], g[1], g[2]);
@@ -175,8 +182,9 @@ Tensor resolve_binary_shapes(const Tensor& a, const Tensor& b, int op_kind) {
         }
     };
 
-    ggml_tensor* ga = pack_to_m(ra, ca);
-    ggml_tensor* gb = pack_to_m(rb, cb);
+    const size_t M = cout.size();
+    ggml_tensor* ga = pack_to_shape(ra, ca);
+    ggml_tensor* gb = pack_to_shape(rb, cb);
 
     if (!a_covers_out) {
         int64_t gout[4] = {1, 1, 1, 1};
@@ -193,6 +201,9 @@ Tensor resolve_binary_shapes(const Tensor& a, const Tensor& b, int op_kind) {
         case 2: res = ggml_mul(gctx, ga, gb); break;
         case 3: res = ggml_div(gctx, ga, gb); break;
         default: throw std::logic_error("tensor::Tensor binary op: invalid op kind");
+    }
+    if (out_shape.size() <= GGML_MAX_DIMS && cout != out_shape) {
+        res = pack_to_shape(res, out_shape);
     }
     return Tensor::from_ggml(ctx, res, std::move(out_shape));
 }
@@ -1323,7 +1334,8 @@ Tensor Tensor::binary_op(const Tensor& other, int op_kind) const {
 
 Tensor Tensor::operator-() const {
     Context& ctx = require_ctx("tensor::Tensor::operator-");
-    return Tensor(&ctx, ggml_scale(ctx.native_handle(), as_ggml_1d(), -1.0f), shape_, true);
+    ggml_tensor* base = ndim() <= GGML_MAX_DIMS ? as_ggml_nd() : as_ggml_1d();
+    return Tensor(&ctx, ggml_scale(ctx.native_handle(), base, -1.0f), shape_, true);
 }
 
 Tensor Tensor::operator+(const Tensor& other) const { return binary_op(other, 0); }
@@ -1333,7 +1345,8 @@ Tensor Tensor::operator/(const Tensor& other) const { return binary_op(other, 3)
 
 Tensor Tensor::operator+(float scalar) const {
     Context& ctx = require_ctx("tensor::Tensor::operator+");
-    ggml_tensor* out = ggml_scale_bias(ctx.native_handle(), as_ggml_1d(), 1.0f, scalar);
+    ggml_tensor* base = ndim() <= GGML_MAX_DIMS ? as_ggml_nd() : as_ggml_1d();
+    ggml_tensor* out = ggml_scale_bias(ctx.native_handle(), base, 1.0f, scalar);
     return Tensor(&ctx, out, shape_, true);
 }
 
@@ -1343,7 +1356,8 @@ Tensor Tensor::operator-(float scalar) const {
 
 Tensor Tensor::operator*(float scalar) const {
     Context& ctx = require_ctx("tensor::Tensor::operator*");
-    ggml_tensor* out = ggml_scale(ctx.native_handle(), as_ggml_1d(), scalar);
+    ggml_tensor* base = ndim() <= GGML_MAX_DIMS ? as_ggml_nd() : as_ggml_1d();
+    ggml_tensor* out = ggml_scale(ctx.native_handle(), base, scalar);
     return Tensor(&ctx, out, shape_, true);
 }
 

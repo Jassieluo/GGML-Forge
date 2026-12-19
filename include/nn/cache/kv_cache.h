@@ -5,6 +5,8 @@
 #include "tensor/context.h"
 #include "tensor/tensor.h"
 
+#include <vector>
+
 namespace nn {
 
 struct KVCacheConfig {
@@ -18,6 +20,7 @@ public:
     int max_len = 512;
     int n_heads = 0;
     int n_layers = 0;
+    int max_batch = 1;
     KVCacheConfig config;
 
     KVCache() = default;
@@ -36,7 +39,8 @@ public:
         int capacity,
         int heads,
         int layers,
-        KVCacheConfig cache_config = {});
+        KVCacheConfig cache_config = {},
+        int batch_capacity = 1);
 
     tensor::Tensor decode_attention(
         int layer,
@@ -58,8 +62,8 @@ public:
 
 private:
     ggml_backend_t backend_ = nullptr;
-    ggml_tensor* k = nullptr;
-    ggml_tensor* v = nullptr;
+    std::vector<ggml_tensor*> k_layers_;
+    std::vector<ggml_tensor*> v_layers_;
     ggml_context* kv_ctx_ = nullptr;
     ggml_backend_buffer_t buffer_ = nullptr;
 

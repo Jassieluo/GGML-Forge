@@ -13,7 +13,8 @@ struct ggml_tensor* ggml_ops_kv_cache_update(
     if (!ggml_ops_backend_supports_op(
             backend, ggml_ops_ext::GGML_OP_OPS_VIRT_KV_CACHE_UPDATE,
             srcs, 5, nullptr, 0)) return nullptr;
-    const int64_t ne[] = { 1 };
+    const int64_t pos_count = ggml_nelements(position);
+    const int64_t ne[] = { pos_count };
     return ggml_ops_ext::ops_new_virtual_node(
         ctx, ggml_ops_ext::GGML_OP_OPS_VIRT_KV_CACHE_UPDATE,
         GGML_TYPE_I32, 1, ne, 5, srcs);

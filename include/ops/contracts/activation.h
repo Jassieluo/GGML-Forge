@@ -29,10 +29,8 @@ inline bool ops_validate_gated_tanh_sigmoid(const ops_request& request) {
     if (!ops_validate_unary_activation(request) || !request.params || request.params_size < sizeof(int32_t)) return false;
     int32_t hidden_channels;
     std::memcpy(&hidden_channels, request.params, sizeof(hidden_channels));
-    // GPU kernels iterate only [ne0, ne1, ne2]; a fourth dimension would be
-    // silently left unprocessed.
+    // All backends iterate full 4D [ne0, ne1, ne2, ne3].
     return hidden_channels > 0 && request.srcs[0]->ne[0] == 2LL * hidden_channels &&
-           request.srcs[0]->ne[3] <= 1 &&
            (!request.output || request.output->ne[0] == hidden_channels);
 }
 

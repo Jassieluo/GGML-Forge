@@ -60,6 +60,63 @@ bool run_case(ggml_backend_t backend, const std::string& name,
     return passed;
 }
 
+bool run_batched_case(ggml_backend_t backend, const std::string& name,
+                      const std::vector<std::vector<int32_t>>& dur_rows, int32_t total,
+                      bool broadcast_dur, const char* label) {
+    constexpr int64_t channels = 6;
+    const int64_t batch = static_cast<int64_t>(dur_rows.size());
+    const int64_t frames = static_cast<int64_t>(dur_rows[0].size());
+    std::vector<float> x(static_cast<size_t>(channels * frames * batch));
+    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(float(i) * 0.29f) * 2.0f;
+    const int64_t dur_batch = broadcast_dur ? 1 : batch;
+    std::vector<int32_t> dur_flat(static_cast<size_t>(frames * dur_batch));
+    for (int64_t b = 0; b < dur_batch; ++b) {
+        std::memcpy(dur_flat.data() + b * frames, dur_rows[static_cast<size_t>(b)].data(),
+                    static_cast<size_t>(frames) * sizeof(int32_t));
+    }
+
+    ggml_context* ctx = ggml_init({4 * 1024 * 1024, nullptr, true});
+    ggml_tensor* x_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, frames, batch);
+    ggml_tensor* dur_t = broadcast_dur
+        ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, frames)
+        : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, frames, batch);
+    ggml_tensor* out = ggml_ops_length_regulate(ctx, x_t, dur_t, total, backend);
+    if (!out) { ggml_free(ctx); return skip_unsupported(name); }
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    ggml_backend_tensor_set(x_t, x.data(), 0, x.size() * sizeof(float));
+    ggml_backend_tensor_set(dur_t, dur_flat.data(), 0, dur_flat.size() * sizeof(int32_t));
+    ggml_cgraph* graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    bool passed = out->ne[2] == batch &&
+                  ggml_ops_ext::ops_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
+
+    std::vector<float> expected(static_cast<size_t>(channels * total * batch), 0.0f);
+    for (int64_t b = 0; b < batch; ++b) {
+        const std::vector<int32_t>& dr = dur_rows[static_cast<size_t>(broadcast_dur ? 0 : b)];
+        int64_t pos = 0;
+        for (int64_t t = 0; t < frames && pos < total; ++t) {
+            for (int32_t k = 0; k < dr[static_cast<size_t>(t)] && pos < total; ++k) {
+                std::memcpy(expected.data() + (b * total + pos) * channels,
+                            x.data() + (b * frames + t) * channels,
+                            static_cast<size_t>(channels) * sizeof(float));
+                ++pos;
+            }
+        }
+    }
+    std::vector<float> actual(expected.size());
+    ggml_backend_tensor_get(out, actual.data(), 0, actual.size() * sizeof(float));
+    float maximum = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        maximum = std::max(maximum, std::abs(actual[i] - expected[i]));
+    }
+    passed &= maximum == 0.0f;
+    std::cout << name << " LengthRegulate " << label << " error=" << maximum
+              << (passed ? " PASSED\n" : " FAILED\n");
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return passed;
+}
+
 } // namespace
 
 int main() {
@@ -76,6 +133,12 @@ int main() {
         passed &= run_case(backend, name, {2, 0, 3, 1, 4}, 7, "truncated");
         passed &= run_case(backend, name, {2, 0, 3, 1, 4}, 13, "zero-filled");
         passed &= run_case(backend, name, {1}, 1, "single");
+        passed &= run_batched_case(backend, name,
+                                   {{2, 0, 3, 1, 4}, {4, 3, 2, 3, 2}, {1, 2, 0, 2, 1}},
+                                   10, false, "batched-ragged");
+        passed &= run_batched_case(backend, name,
+                                   {{2, 1, 3, 0, 2}, {2, 1, 3, 0, 2}},
+                                   8, true, "batched-broadcast");
         ggml_backend_free(backend);
     }
     return passed ? 0 : 1;

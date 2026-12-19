@@ -53,6 +53,13 @@ std::vector<float> make_sinusoidal_t(float t_val) {
 
 } // namespace
 
+tensor::Tensor cfm_euler_next(const tensor::Tensor& x_in, const tensor::Tensor& delta) {
+    tensor::Context& context = tensor::require_same_context(x_in, delta);
+    ggml_context* ctx = context.native_handle();
+    ggml_tensor* next_raw = ggml_add(ctx, x_in.as_ggml_3d(), delta.as_ggml_3d());
+    return tensor::Tensor::from_ggml(context, next_raw, x_in.shape());
+}
+
 tensor::Tensor S2MelLRBlock::forward(const tensor::Tensor& x_cl) {
     tensor::Context& context = tensor::require_context(x_cl);
     const tensor::Tensor h = c.forward(x_cl); // [C, L]
@@ -389,7 +396,8 @@ std::vector<float> IndexS2MelModel::infer_cfm(
     const tensor::Tensor cfg_v = d0 * (1.0f + cfg_rate) - d1 * cfg_rate;    // [1, T, 80]
     ggml_tensor* cfg_raw = cfg_v.as_ggml_3d();
     ggml_tensor* delta_raw = ggml_mul(ctx, cfg_raw, ggml_repeat(ctx, gen_mask_t.as_ggml_3d(), cfg_raw));
-    const tensor::Tensor x_next = x_in_t + tensor::Tensor::from_ggml(context, delta_raw, cfg_v.shape()); // [1, T, 80]
+    const tensor::Tensor delta_t = tensor::Tensor::from_ggml(context, delta_raw, cfg_v.shape());
+    const tensor::Tensor x_next = cfm_euler_next(x_in_t, delta_t); // [1, T, 80]
 
     runtime::Executor executor(target, nullptr, policy);
     runtime::Graph cfm_graph = executor.build(context, x_next, {.persistent = true});

@@ -47,7 +47,8 @@ static inline float attention_dot_f16_avx2(const ggml_fp16_t* k_row, const float
 
 static void compute_attention_streaming(
     const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v,
-    const ggml_tensor* bias, ggml_tensor* dst, float scale, int omp_threads
+    const ggml_tensor* bias, ggml_tensor* dst, float scale, int omp_threads,
+    const int32_t* valid_lengths = nullptr, bool valid_length_batched = false
 ) {
     const int64_t head_dim = q->ne[0];
     const int64_t seq_len_q = q->ne[1];
@@ -56,12 +57,17 @@ static void compute_attention_streaming(
     const int64_t seq_len_kv = k->ne[1];
     const int64_t n_heads_kv = k->ne[2];
     const int64_t group_size = n_heads_q / n_heads_kv;
+    const size_t bias_nb2 = (bias && bias->ne[2] > 1) ? bias->nb[2] : 0;
+    const size_t bias_nb3 = (bias && bias->ne[3] > 1) ? bias->nb[3] : 0;
 
     #pragma omp parallel for collapse(3) num_threads(omp_threads)
     for (int64_t b = 0; b < batch; ++b) {
         for (int64_t h_q = 0; h_q < n_heads_q; ++h_q) {
             for (int64_t iq = 0; iq < seq_len_q; ++iq) {
                 const int64_t h_kv = h_q / group_size;
+                const int64_t active_kv = valid_lengths
+                    ? std::min<int64_t>(seq_len_kv, valid_lengths[valid_length_batched ? b : 0])
+                    : seq_len_kv;
                 const char* q_row = static_cast<const char*>(q->data) + b * q->nb[3] + h_q * q->nb[2] + iq * q->nb[1];
                 char* dst_row = static_cast<char*>(dst->data) + b * dst->nb[3] + h_q * dst->nb[2] + iq * dst->nb[1];
                 float accumulator_stack[256];
@@ -75,7 +81,7 @@ static void compute_attention_streaming(
                 float running_max = -std::numeric_limits<float>::infinity();
                 float running_sum = 0.0f;
 
-                for (int64_t ik = 0; ik < seq_len_kv; ++ik) {
+                for (int64_t ik = 0; ik < active_kv; ++ik) {
                     const char* k_row = static_cast<const char*>(k->data) + b * k->nb[3] + h_kv * k->nb[2] + ik * k->nb[1];
                     float dot = 0.0f;
                     if (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32) {
@@ -102,8 +108,8 @@ static void compute_attention_streaming(
 
                     float score = dot * scale;
                     if (bias) {
-                        const char* bias_value = static_cast<const char*>(bias->data) + b * bias->nb[3] +
-                            h_q * bias->nb[2] + iq * bias->nb[1] + ik * bias->nb[0];
+                        const char* bias_value = static_cast<const char*>(bias->data) + b * bias_nb3 +
+                            h_q * bias_nb2 + iq * bias->nb[1] + ik * bias->nb[0];
                         score += attention_row_value(bias->type, bias_value, 0);
                     }
                     if (std::isinf(score) && score < 0.0f) continue;
@@ -357,9 +363,22 @@ bool ops_cpu_op_attention(ggml_backend_t backend, struct ggml_tensor* node) {
 
     ggml_tensor active_k;
     ggml_tensor active_v;
+    const int32_t* valid_lengths = nullptr;
+    bool valid_length_batched = false;
     if (params.valid_length) {
-        const int32_t active_length = *static_cast<const int32_t*>(params.valid_length->data);
-        if (active_length <= 0 || active_length > k->ne[1]) return false;
+        valid_lengths = static_cast<const int32_t*>(params.valid_length->data);
+        const int64_t vl_count = ggml_nelements(params.valid_length);
+        valid_length_batched = vl_count > 1;
+        for (int64_t i = 0; i < vl_count; ++i) {
+            if (valid_lengths[i] <= 0 || valid_lengths[i] > k->ne[1]) return false;
+        }
+        if (valid_length_batched) {
+            if (attn_w) return false;
+            compute_attention_streaming(q, k, v, bias, dst, params.scale, omp_threads,
+                                        valid_lengths, true);
+            return true;
+        }
+        const int32_t active_length = valid_lengths[0];
         active_k = *k;
         active_v = *v;
         active_k.ne[1] = active_length;
@@ -457,8 +476,8 @@ bool ops_cpu_op_attention(ggml_backend_t backend, struct ggml_tensor* node) {
 
     size_t nb_bias0 = bias ? bias->nb[0] : 0;
     size_t nb_bias1 = bias ? bias->nb[1] : 0;
-    size_t nb_bias2 = bias ? bias->nb[2] : 0;
-    size_t nb_bias3 = bias ? bias->nb[3] : 0;
+    size_t nb_bias2 = (bias && bias->ne[2] > 1) ? bias->nb[2] : 0;
+    size_t nb_bias3 = (bias && bias->ne[3] > 1) ? bias->nb[3] : 0;
 
     const size_t nb_w0 = attn_w ? attn_w->nb[0] : 0;
     const size_t nb_w1 = attn_w ? attn_w->nb[1] : 0;
@@ -486,8 +505,8 @@ bool ops_cpu_op_attention(ggml_backend_t backend, struct ggml_tensor* node) {
         }
         nb_bias0 = sizeof(float);
         nb_bias1 = bias->ne[0] * nb_bias0;
-        nb_bias2 = bias->ne[1] * nb_bias1;
-        nb_bias3 = bias->ne[2] * nb_bias2;
+        nb_bias2 = bias->ne[2] > 1 ? bias->ne[1] * nb_bias1 : 0;
+        nb_bias3 = bias->ne[3] > 1 ? bias->ne[2] * nb_bias2 : 0;
     }
     const float* bias_ptr = bias ? (bias->type == GGML_TYPE_F32 ? (const float*)bias->data : bias_f32.data()) : nullptr;
 

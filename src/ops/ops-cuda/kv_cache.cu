@@ -11,6 +11,7 @@ __device__ float cache_source_value(const char *row, int index, size_t stride) {
 template <typename Source, typename Destination>
 __global__ void
 kv_cache_copy_kernel(void *cache, const void *values, const int32_t *position,
+                     bool pos_batched,
                      int64_t width, int64_t value_length, int64_t heads,
                      int64_t rows, int64_t capacity, size_t cache_nb1,
                      size_t cache_nb2, size_t cache_nb3, size_t value_nb0,
@@ -25,7 +26,8 @@ kv_cache_copy_kernel(void *cache, const void *values, const int32_t *position,
   row /= value_length;
   const int64_t head = row % heads;
   const int64_t batch = row / heads;
-  const int32_t target = *position + static_cast<int32_t>(token);
+  const int32_t target =
+      position[pos_batched ? batch : 0] + static_cast<int32_t>(token);
   if (target < 0 || target >= capacity)
     return;
   const char *source = static_cast<const char *>(values) + batch * value_nb3 +
@@ -40,6 +42,7 @@ kv_cache_copy_kernel(void *cache, const void *values, const int32_t *position,
 template <typename Source, ggml_type CacheType>
 __global__ void
 kv_cache_update_kernel(void *cache, const void *values, const int32_t *position,
+                       bool pos_batched,
                        int64_t width, int64_t value_length, int64_t heads,
                        int64_t batches, int64_t capacity, size_t cache_nb1,
                        size_t cache_nb2, size_t cache_nb3, size_t value_nb0,
@@ -50,8 +53,11 @@ kv_cache_update_kernel(void *cache, const void *values, const int32_t *position,
   row /= value_length;
   const int64_t head = row % heads;
   const int64_t batch = row / heads;
-  const int32_t target = *position + static_cast<int32_t>(token);
-  if (batch >= batches || target < 0 || target >= capacity)
+  if (batch >= batches)
+    return;
+  const int32_t target =
+      position[pos_batched ? batch : 0] + static_cast<int32_t>(token);
+  if (target < 0 || target >= capacity)
     return;
 
   const char *source = static_cast<const char *>(values) + batch * value_nb3 +
@@ -98,14 +104,18 @@ kv_cache_update_kernel(void *cache, const void *values, const int32_t *position,
 }
 
 __global__ void kv_cache_update_result(int32_t *result, const int32_t *position,
-                                       int32_t count) {
-  *result = *position + count;
+                                       int64_t pos_count, int32_t count) {
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < pos_count; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    result[i] = position[i] + count;
+  }
 }
 
 template <typename Source, typename Destination>
 __global__ void kv_cache_copy_kv_and_result_kernel(
     void *cache_k, const void *values_k, void *cache_v, const void *values_v,
-    const int32_t *position, int32_t *result, int64_t width,
+    const int32_t *position, int64_t pos_count, bool pos_batched,
+    int32_t *result, int64_t width,
     int64_t value_length, int64_t heads, int64_t rows, int64_t capacity,
     size_t k_cache_nb1, size_t k_cache_nb2, size_t k_cache_nb3,
     size_t v_cache_nb1, size_t v_cache_nb2, size_t v_cache_nb3,
@@ -113,9 +123,8 @@ __global__ void kv_cache_copy_kv_and_result_kernel(
     size_t v_val_nb0, size_t v_val_nb1, size_t v_val_nb2, size_t v_val_nb3) {
   const int64_t index =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int32_t pos = *position;
-  if (index == 0) {
-    *result = pos + static_cast<int32_t>(value_length);
+  if (index < pos_count) {
+    result[index] = position[index] + static_cast<int32_t>(value_length);
   }
   const int64_t per_tensor = rows * width;
   if (index >= 2 * per_tensor) {
@@ -129,7 +138,8 @@ __global__ void kv_cache_copy_kv_and_result_kernel(
   row /= value_length;
   const int64_t head = row % heads;
   const int64_t batch = row / heads;
-  const int32_t target = pos + static_cast<int32_t>(token);
+  const int32_t target =
+      position[pos_batched ? batch : 0] + static_cast<int32_t>(token);
   if (target < 0 || target >= capacity) {
     return;
   }
@@ -159,15 +169,17 @@ static bool launch_fused_kv_copy(cudaStream_t stream,
   const ggml_tensor *ck = params.cache_k;
   const ggml_tensor *cv = params.cache_v;
   const int64_t rows = nk->ne[3] * nk->ne[2] * nk->ne[1];
-  const int64_t total = 2 * rows * nk->ne[0];
+  const int64_t pos_count = ggml_nelements(params.position);
+  const bool pos_batched = pos_count > 1;
+  const int64_t total = std::max(2 * rows * nk->ne[0], pos_count);
   constexpr int threads = 256;
   const unsigned blocks =
       total > 0 ? static_cast<unsigned>((total + threads - 1) / threads) : 1u;
   kv_cache_copy_kv_and_result_kernel<Source, Destination>
       <<<blocks, threads, 0, stream>>>(
           ck->data, nk->data, cv->data, nv->data,
-          static_cast<const int32_t *>(params.position->data),
-          static_cast<int32_t *>(node->data), nk->ne[0], nk->ne[1],
+          static_cast<const int32_t *>(params.position->data), pos_count,
+          pos_batched, static_cast<int32_t *>(node->data), nk->ne[0], nk->ne[1],
           nk->ne[2], rows, ck->ne[1], ck->nb[1], ck->nb[2], ck->nb[3],
           cv->nb[1], cv->nb[2], cv->nb[3], nk->nb[0], nk->nb[1], nk->nb[2],
           nk->nb[3], nv->nb[0], nv->nb[1], nv->nb[2], nv->nb[3]);
@@ -179,6 +191,7 @@ static bool launch_cache_update(cudaStream_t stream, ggml_tensor *cache,
                                 const ggml_tensor *values,
                                 const ggml_tensor *position) {
   const int64_t rows = values->ne[3] * values->ne[2] * values->ne[1];
+  const bool pos_batched = ggml_nelements(position) > 1;
 #define LAUNCH_COPY(TYPE)                                                      \
   do {                                                                         \
     constexpr int threads = 256;                                               \
@@ -187,10 +200,10 @@ static bool launch_cache_update(cudaStream_t stream, ggml_tensor *cache,
         static_cast<unsigned>((elements + threads - 1) / threads);             \
     kv_cache_copy_kernel<Source, TYPE><<<blocks, threads, 0, stream>>>(        \
         cache->data, values->data,                                             \
-        static_cast<const int32_t *>(position->data), values->ne[0],           \
-        values->ne[1], values->ne[2], rows, cache->ne[1], cache->nb[1],        \
-        cache->nb[2], cache->nb[3], values->nb[0], values->nb[1],              \
-        values->nb[2], values->nb[3]);                                         \
+        static_cast<const int32_t *>(position->data), pos_batched,             \
+        values->ne[0], values->ne[1], values->ne[2], rows, cache->ne[1],       \
+        cache->nb[1], cache->nb[2], cache->nb[3], values->nb[0],               \
+        values->nb[1], values->nb[2], values->nb[3]);                          \
   } while (false)
   if (cache->type == GGML_TYPE_F32) {
     LAUNCH_COPY(float);
@@ -205,7 +218,7 @@ static bool launch_cache_update(cudaStream_t stream, ggml_tensor *cache,
 #define LAUNCH_CACHE(TYPE)                                                     \
   kv_cache_update_kernel<Source, TYPE><<<blocks, 32, 0, stream>>>(             \
       cache->data, values->data, static_cast<const int32_t *>(position->data), \
-      values->ne[0], values->ne[1], values->ne[2], values->ne[3],              \
+      pos_batched, values->ne[0], values->ne[1], values->ne[2], values->ne[3], \
       cache->ne[1], cache->nb[1], cache->nb[2], cache->nb[3], values->nb[0],   \
       values->nb[1], values->nb[2], values->nb[3])
   switch (cache->type) {
@@ -266,9 +279,12 @@ bool ggml_cuda_op_kv_cache_update_entry(ggml_backend_t backend,
                                       params.position);
   if (!k_ok || !v_ok)
     return false;
-  kv_cache_update_result<<<1, 1, 0, stream>>>(
+  const int64_t pos_count = ggml_nelements(params.position);
+  const unsigned res_blocks =
+      static_cast<unsigned>((pos_count + 255) / 256);
+  kv_cache_update_result<<<res_blocks, 256, 0, stream>>>(
       static_cast<int32_t *>(node->data),
-      static_cast<const int32_t *>(params.position->data),
+      static_cast<const int32_t *>(params.position->data), pos_count,
       static_cast<int32_t>(params.new_k->ne[1]));
   CUDA_CHECK(cudaGetLastError());
   return true;

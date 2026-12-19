@@ -6,24 +6,27 @@ namespace cuda {
 template <typename T>
 __global__ void gated_tanh_sigmoid_kernel(
     const T* x, T* dst,
-    int64_t hidden_channels, int64_t seq_len, int64_t batch,
+    int64_t hidden_channels, int64_t seq_len, int64_t ne2, int64_t ne3,
     size_t nb_x0, size_t nb_x1, size_t nb_x2, size_t nb_x3,
     size_t nb_dst0, size_t nb_dst1, size_t nb_dst2, size_t nb_dst3
 ) {
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total = hidden_channels * seq_len * batch;
-    if (idx < total) {
-        int64_t i0 = idx % hidden_channels;
+    const int64_t total = hidden_channels * seq_len * ne2 * ne3;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += stride) {
+        const int64_t i0 = idx % hidden_channels;
         int64_t tmp = idx / hidden_channels;
-        int64_t i1 = tmp % seq_len;
-        int64_t i2 = tmp / seq_len;
+        const int64_t i1 = tmp % seq_len;
+        tmp /= seq_len;
+        const int64_t i2 = tmp % ne2;
+        const int64_t i3 = tmp / ne2;
 
         // Left: channel i0
-        const T* px_l = (const T*)((const char*)x + i2*nb_x2 + i1*nb_x1 + i0*nb_x0);
+        const T* px_l = (const T*)((const char*)x + i3*nb_x3 + i2*nb_x2 + i1*nb_x1 + i0*nb_x0);
         // Right: channel i0 + hidden_channels
-        const T* px_r = (const T*)((const char*)x + i2*nb_x2 + i1*nb_x1 + (i0 + hidden_channels)*nb_x0);
+        const T* px_r = (const T*)((const char*)x + i3*nb_x3 + i2*nb_x2 + i1*nb_x1 + (i0 + hidden_channels)*nb_x0);
 
-        T* pdst = (T*)((char*)dst + i2*nb_dst2 + i1*nb_dst1 + i0*nb_dst0);
+        T* pdst = (T*)((char*)dst + i3*nb_dst3 + i2*nb_dst2 + i1*nb_dst1 + i0*nb_dst0);
 
         float val_l = (float)*px_l;
         float val_r = (float)*px_r;
@@ -52,12 +55,15 @@ bool ggml_cuda_op_gated_tanh_sigmoid(
 
     CUDA_CHECK(cudaSetDevice(device));
 
-    int64_t seq_len = dst->ne[1];
-    int64_t batch = dst->ne[2];
+    const int64_t seq_len = dst->ne[1];
+    const int64_t ne2 = dst->ne[2];
+    const int64_t ne3 = dst->ne[3];
 
-    int64_t total = hidden_channels * seq_len * batch;
-    int block_size = 256;
-    int grid_size = (total + block_size - 1) / block_size;
+    const int64_t total = static_cast<int64_t>(hidden_channels) * seq_len * ne2 * ne3;
+    if (total == 0) return true;
+    constexpr int block_size = 256;
+    const int64_t want_blocks = (total + block_size - 1) / block_size;
+    const unsigned int grid_size = static_cast<unsigned int>(want_blocks > 65535 ? 65535 : want_blocks);
 
     if (x->type == GGML_TYPE_F32) {
         const float* x_d = (const float*)x->data;
@@ -65,7 +71,7 @@ bool ggml_cuda_op_gated_tanh_sigmoid(
 
         gated_tanh_sigmoid_kernel<float><<<grid_size, block_size, 0, stream>>>(
             x_d, dst_d,
-            hidden_channels, seq_len, batch,
+            hidden_channels, seq_len, ne2, ne3,
             x->nb[0], x->nb[1], x->nb[2], x->nb[3],
             dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]
         );
@@ -75,7 +81,7 @@ bool ggml_cuda_op_gated_tanh_sigmoid(
 
         gated_tanh_sigmoid_kernel<half><<<grid_size, block_size, 0, stream>>>(
             x_d, dst_d,
-            hidden_channels, seq_len, batch,
+            hidden_channels, seq_len, ne2, ne3,
             x->nb[0], x->nb[1], x->nb[2], x->nb[3],
             dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]
         );

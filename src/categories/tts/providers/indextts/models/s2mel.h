@@ -11,6 +11,12 @@
 
 namespace indextts {
 
+// Builds the CFM Euler update `x_in + delta` as a tensor with x_in's shape and
+// a raw ggml layout that matches x_in (needed by the layout-checked in-place
+// copy between ODE steps). `tensor::Tensor::operator+` may coalesce adjacent
+// dims of the raw tensor (e.g. [1, T, 80] -> [T*80]), so it cannot be used here.
+tensor::Tensor cfm_euler_next(const tensor::Tensor& x_in, const tensor::Tensor& delta);
+
 struct S2MelConfig {
     int in_channels = 80;
     int hidden_dim = 512;

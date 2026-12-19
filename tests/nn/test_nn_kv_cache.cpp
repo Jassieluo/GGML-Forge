@@ -260,6 +260,155 @@ bool run_layer_norm_residual(ggml_backend_t backend, bool with_affine) {
                        actual, expected, 3e-5f);
 }
 
+bool run_kv_cache_multibatch(ggml_backend_t backend, ggml_type type, const std::string& label,
+                             float tolerance) {
+    constexpr int batch = 3;
+    constexpr int heads = 2;
+    constexpr int head_dim = 32;
+    constexpr int prefill_len = 5;
+    constexpr int max_len = 12;
+    constexpr int dim = heads * head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    const std::vector<float> q0 = random_values(static_cast<size_t>(batch * heads * prefill_len * head_dim), 301);
+    const std::vector<float> k0 = random_values(static_cast<size_t>(batch * heads * prefill_len * head_dim), 302);
+    const std::vector<float> v0 = random_values(static_cast<size_t>(batch * heads * prefill_len * head_dim), 303);
+    const std::vector<float> q1 = random_values(static_cast<size_t>(batch * heads * head_dim), 304);
+    const std::vector<float> k1 = random_values(static_cast<size_t>(batch * heads * head_dim), 305);
+    const std::vector<float> v1 = random_values(static_cast<size_t>(batch * heads * head_dim), 306);
+
+    nn::KVCache cache;
+    if (!cache.allocate(backend, head_dim, max_len, heads, 1, {type, type}, batch)) {
+        std::cerr << label << " multibatch allocate FAILED\n";
+        return false;
+    }
+
+    bool passed = true;
+    const std::vector<float> k0_stored = cache_roundtrip(k0, type);
+    const std::vector<float> v0_stored = cache_roundtrip(v0, type);
+    const std::vector<float> k1_stored = cache_roundtrip(k1, type);
+    const std::vector<float> v1_stored = cache_roundtrip(v1, type);
+
+    // Batched 4D prefill
+    {
+        tensor::Context context(backend);
+        runtime::Executor executor(backend);
+        tensor::Tensor qt = context.input<float>("q", {batch, heads, prefill_len, head_dim});
+        tensor::Tensor kt = context.input<float>("k", {batch, heads, prefill_len, head_dim});
+        tensor::Tensor vt = context.input<float>("v", {batch, heads, prefill_len, head_dim});
+        tensor::Tensor out = cache.prefill_attention(0, qt, kt, vt, scale);
+        runtime::Graph graph = executor.build(context, out);
+        graph.set_input(qt, q0);
+        graph.set_input(kt, k0);
+        graph.set_input(vt, v0);
+        graph.run();
+        const std::vector<float> actual = graph.read_output<float>(out);
+        const size_t per_batch = static_cast<size_t>(heads * prefill_len * head_dim);
+        std::vector<float> expected(actual.size());
+        for (int b = 0; b < batch; ++b) {
+            std::vector<float> qb(q0.begin() + b * per_batch, q0.begin() + (b + 1) * per_batch);
+            std::vector<float> kb(k0_stored.begin() + b * per_batch, k0_stored.begin() + (b + 1) * per_batch);
+            std::vector<float> vb(v0_stored.begin() + b * per_batch, v0_stored.begin() + (b + 1) * per_batch);
+            const std::vector<float> eb = reference_attention(qb, kb, vb, head_dim, prefill_len, prefill_len, heads, scale);
+            std::copy(eb.begin(), eb.end(), expected.begin() + b * per_batch);
+        }
+        passed &= check_error(label + " multibatch prefill", actual, expected, tolerance);
+    }
+
+    // Batched 4D decode with shared write pos and distinct per-batch valid_length
+    {
+        const std::vector<int32_t> write_pos = {prefill_len, prefill_len, prefill_len};
+        const std::vector<int32_t> valid_lens = {3, 5, prefill_len + 1};
+        tensor::Context context(backend);
+        runtime::Executor executor(backend);
+        tensor::Tensor qt = context.input<float>("q", {batch, heads, 1, head_dim});
+        tensor::Tensor kt = context.input<float>("k", {batch, heads, 1, head_dim});
+        tensor::Tensor vt = context.input<float>("v", {batch, heads, 1, head_dim});
+        tensor::Tensor pos = context.input<int32_t>("pos", {batch});
+        tensor::Tensor vl = context.input<int32_t>("vl", {batch});
+        tensor::Tensor out = cache.decode_attention(0, qt, kt, vt, pos, vl, scale);
+        runtime::Graph graph = executor.build(context, out);
+        graph.set_input(qt, q1);
+        graph.set_input(kt, k1);
+        graph.set_input(vt, v1);
+        graph.set_input(pos, write_pos);
+        graph.set_input(vl, valid_lens);
+        graph.run();
+        const std::vector<float> actual = graph.read_output<float>(out);
+        const size_t per_batch_pre = static_cast<size_t>(heads * prefill_len * head_dim);
+        const size_t per_batch_dec = static_cast<size_t>(heads * head_dim);
+        std::vector<float> expected(actual.size());
+        for (int b = 0; b < batch; ++b) {
+            const int kv_len = valid_lens[static_cast<size_t>(b)];
+            std::vector<float> qb(q1.begin() + b * per_batch_dec, q1.begin() + (b + 1) * per_batch_dec);
+            std::vector<float> kb(static_cast<size_t>(heads * kv_len * head_dim), 0.0f);
+            std::vector<float> vb(static_cast<size_t>(heads * kv_len * head_dim), 0.0f);
+            for (int h = 0; h < heads; ++h) {
+                for (int t = 0; t < kv_len; ++t) {
+                    for (int d = 0; d < head_dim; ++d) {
+                        const size_t dst = static_cast<size_t>((h * kv_len + t) * head_dim + d);
+                        if (t < prefill_len) {
+                            const size_t src = static_cast<size_t>(b * per_batch_pre + (h * prefill_len + t) * head_dim + d);
+                            kb[dst] = k0_stored[src];
+                            vb[dst] = v0_stored[src];
+                        } else {
+                            const size_t src = static_cast<size_t>(b * per_batch_dec + h * head_dim + d);
+                            kb[dst] = k1_stored[src];
+                            vb[dst] = v1_stored[src];
+                        }
+                    }
+                }
+            }
+            const std::vector<float> eb = reference_attention(qb, kb, vb, head_dim, 1, kv_len, heads, scale);
+            std::copy(eb.begin(), eb.end(), expected.begin() + b * per_batch_dec);
+        }
+        passed &= check_error(label + " multibatch decode", actual, expected, tolerance);
+    }
+
+    // Smoke-check KVHeadAttention 3D [B, T, C] prefill + decode shape contract
+    {
+        nn::KVCache attn_cache;
+        passed &= attn_cache.allocate(backend, head_dim, max_len, heads, 1, {type, type}, batch);
+        nn::KVHeadAttention attn;
+        attn.n_heads = heads;
+        attn.head_dim = head_dim;
+        attn.layer_idx = 0;
+        tensor::Context wctx(backend);
+        std::vector<float> eye(static_cast<size_t>(dim * dim), 0.0f);
+        for (int i = 0; i < dim; ++i) eye[static_cast<size_t>(i * dim + i)] = 1.0f;
+        tensor::Tensor w = wctx.constant<float>("eye", {dim, dim}, eye);
+        attn.q_proj.weight.bind(w);
+        attn.k_proj.weight.bind(w);
+        attn.v_proj.weight.bind(w);
+        attn.out_proj.weight.bind(w);
+        const std::vector<float> x_pre = random_values(static_cast<size_t>(batch * prefill_len * dim), 310);
+        const std::vector<float> x_dec = random_values(static_cast<size_t>(batch * 1 * dim), 311);
+        tensor::Context ctx1(backend);
+        runtime::Executor exec1(backend);
+        tensor::Tensor xp = ctx1.input<float>("xp", {batch, prefill_len, dim});
+        tensor::Tensor yp = attn.prefill(xp, attn_cache);
+        runtime::Graph gp = exec1.build(ctx1, yp);
+        gp.set_input(xp, x_pre);
+        gp.run();
+        const std::vector<float> out_p = gp.read_output<float>(yp);
+        passed &= (out_p.size() == x_pre.size());
+        tensor::Context ctx2(backend);
+        runtime::Executor exec2(backend);
+        tensor::Tensor xd = ctx2.input<float>("xd", {batch, 1, dim});
+        tensor::Tensor pos = ctx2.input<int32_t>("pos", {batch});
+        tensor::Tensor vl = ctx2.input<int32_t>("vl", {batch});
+        tensor::Tensor yd = attn.decode(xd, attn_cache, pos, vl);
+        runtime::Graph gd = exec2.build(ctx2, yd);
+        gd.set_input(xd, x_dec);
+        gd.set_input(pos, std::vector<int32_t>{prefill_len, prefill_len, prefill_len});
+        gd.set_input(vl, std::vector<int32_t>{3, 5, prefill_len + 1});
+        gd.run();
+        const std::vector<float> out_d = gd.read_output<float>(yd);
+        passed &= (out_d.size() == x_dec.size());
+    }
+    return passed;
+}
+
 } // namespace
 
 int main() {
@@ -276,6 +425,10 @@ int main() {
     passed &= run_kv_cache(backend, GGML_TYPE_F16, "F16", 2e-3f);
     passed &= run_kv_cache(backend, GGML_TYPE_Q8_0, "Q8_0", 2e-3f);
     passed &= run_kv_cache(backend, GGML_TYPE_Q4_0, "Q4_0", 2e-3f);
+    passed &= run_kv_cache_multibatch(backend, GGML_TYPE_F32, "F32", 2e-4f);
+    passed &= run_kv_cache_multibatch(backend, GGML_TYPE_F16, "F16", 2e-3f);
+    passed &= run_kv_cache_multibatch(backend, GGML_TYPE_Q8_0, "Q8_0", 2e-3f);
+    passed &= run_kv_cache_multibatch(backend, GGML_TYPE_Q4_0, "Q4_0", 2e-3f);
     passed &= run_layer_norm_residual(backend, true);
     passed &= run_layer_norm_residual(backend, false);
 

@@ -113,12 +113,16 @@ void quantize_q4_0(const float *source, block_q4_0 *destination,
 }
 
 bool write_cache_rows(ggml_tensor *cache, const ggml_tensor *values,
-                      int32_t position, int threads) {
+                      const int32_t *positions, int64_t pos_count,
+                      int threads) {
   const int64_t width = cache->ne[0];
   const int64_t tokens = values->ne[1];
   const int64_t rows = values->ne[3] * values->ne[2] * tokens;
-  if (position < 0 || position + tokens > cache->ne[1])
-    return false;
+  const bool pos_batched = pos_count > 1;
+  for (int64_t i = 0; i < pos_count; ++i) {
+    if (positions[i] < 0 || positions[i] + tokens > cache->ne[1])
+      return false;
+  }
   if (cache->type != GGML_TYPE_F32 && cache->type != GGML_TYPE_F16 &&
       cache->type != GGML_TYPE_Q8_0 && cache->type != GGML_TYPE_Q4_0) {
     return false;
@@ -135,6 +139,7 @@ bool write_cache_rows(ggml_tensor *cache, const ggml_tensor *values,
       const int64_t token = row % tokens;
       const int64_t head = (row / tokens) % values->ne[2];
       const int64_t batch = row / (tokens * values->ne[2]);
+      const int32_t position = positions[pos_batched ? batch : 0];
       const char *source = static_cast<const char *>(values->data) +
                            batch * values->nb[3] + head * values->nb[2] +
                            token * values->nb[1];
@@ -183,14 +188,21 @@ bool ops_cpu_op_kv_cache_update(ggml_backend_t backend, ggml_tensor *node) {
   ops_kv_cache_update_params params;
   if (!ops_extract_kv_cache_update_params(node, params))
     return false;
-  const int32_t position = *static_cast<const int32_t *>(params.position->data);
+  const int32_t *positions =
+      static_cast<const int32_t *>(params.position->data);
+  const int64_t pos_count = ggml_nelements(params.position);
   const int threads = backend_thread_count(backend);
-  if (!write_cache_rows(params.cache_k, params.new_k, position, threads) ||
-      !write_cache_rows(params.cache_v, params.new_v, position, threads)) {
+  if (!write_cache_rows(params.cache_k, params.new_k, positions, pos_count,
+                        threads) ||
+      !write_cache_rows(params.cache_v, params.new_v, positions, pos_count,
+                        threads)) {
     return false;
   }
-  *static_cast<int32_t *>(node->data) =
-      position + static_cast<int32_t>(params.new_k->ne[1]);
+  int32_t *out = static_cast<int32_t *>(node->data);
+  const int32_t count = static_cast<int32_t>(params.new_k->ne[1]);
+  for (int64_t i = 0; i < pos_count; ++i) {
+    out[i] = positions[i] + count;
+  }
   return true;
 }
 

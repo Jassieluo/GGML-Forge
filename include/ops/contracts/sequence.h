@@ -57,7 +57,15 @@ inline bool ops_validate_pos_encoding(const ops_request& request) {
     const ggml_tensor* x = request.srcs[0];
     const ggml_tensor* position = request.n_srcs > 1 ? request.srcs[1] : nullptr;
     if (!ops_is_float_activation_type(x->type) || !ggml_is_contiguous(x)) return false;
-    if (position && (position->type != GGML_TYPE_I32 || ggml_nelements(position) != 1)) return false;
+    if (position) {
+        const int64_t pos_count = ggml_nelements(position);
+        const int64_t batch_dim = x->ne[3] > 1 ? x->ne[3] : x->ne[2];
+        const int64_t outer_dim = x->ne[2] * x->ne[3];
+        if (position->type != GGML_TYPE_I32 || !ggml_is_contiguous(position) ||
+            (pos_count != 1 && pos_count != batch_dim && pos_count != outer_dim)) {
+            return false;
+        }
+    }
     ops_pos_encoding_params params;
     std::memcpy(&params, request.params, sizeof(params));
     return std::isfinite(params.base) && params.base > 1.0f && params.offset >= 0 &&
@@ -104,9 +112,9 @@ inline bool ops_validate_sample_dist(const ops_request& request) {
 // ---- Length regulator (variable-count frame repetition) ---------------------
 // Expands frames by per-frame durations, the core operation of explicit-
 // duration TTS (FastSpeech-style): output frame stream repeats input frame t
-// durations[t] times. srcs: [x, durations] with x F32 [channels, frames]
-// (contiguous, single batch — durations are ragged across batch elements) and
-// durations I32 [frames]. Output F32 [channels, total]. total comes from
+// durations[t] times. srcs: [x, durations] with x F32 [channels, frames, batch]
+// (contiguous) and durations I32 [frames] (broadcast across batch) or
+// [frames, batch]. Output F32 [channels, total, batch]. total comes from
 // op_params because graph shapes are static: callers read the predicted
 // durations back, round them, and build the graph with the known sum.
 // Kernels clamp: durations <= 0 skip the frame, excess output is zero-filled,
@@ -124,16 +132,18 @@ inline bool ops_validate_length_regulate(const ops_request& request) {
     const ggml_tensor* x = request.srcs[0];
     const ggml_tensor* durations = request.srcs[1];
     if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
-        x->ne[2] != 1 || x->ne[3] != 1) return false;
+        x->ne[2] < 1 || x->ne[3] != 1) return false;
     if (durations->type != GGML_TYPE_I32 || !ggml_is_contiguous(durations) ||
-        ggml_nelements(durations) != x->ne[1]) return false;
+        durations->ne[0] != x->ne[1] ||
+        (durations->ne[1] != 1 && durations->ne[1] != x->ne[2]) ||
+        durations->ne[2] != 1 || durations->ne[3] != 1) return false;
     ops_length_regulate_params params;
     std::memcpy(&params, request.params, sizeof(params));
     if (params.total < 1) return false;
     if (!request.output) return true;
     return request.output->type == GGML_TYPE_F32 &&
            request.output->ne[0] == x->ne[0] && request.output->ne[1] == params.total &&
-           request.output->ne[2] == 1 && request.output->ne[3] == 1;
+           request.output->ne[2] == x->ne[2] && request.output->ne[3] == 1;
 }
 
 } // namespace ggml_ops_ext

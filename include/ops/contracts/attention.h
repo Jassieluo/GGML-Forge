@@ -46,10 +46,15 @@ inline bool ops_validate_fused_attention(const ops_request& request, bool gpu) {
     if (request.srcs[3] && ((request.srcs[3]->type != GGML_TYPE_F32 &&
                              (gpu || request.srcs[3]->type != GGML_TYPE_F16)) ||
                             request.srcs[3]->ne[0] != k->ne[1] ||
-                            request.srcs[3]->ne[1] != q->ne[1] || request.srcs[3]->ne[2] != q->ne[2])) return false;
-    if (valid_length && (valid_length->type != GGML_TYPE_I32 || ggml_nelements(valid_length) != 1)) return false;
+                            request.srcs[3]->ne[1] != q->ne[1] ||
+                            (request.srcs[3]->ne[2] != 1 && request.srcs[3]->ne[2] != q->ne[2]) ||
+                            (request.srcs[3]->ne[3] != 1 && request.srcs[3]->ne[3] != q->ne[3]))) return false;
+    if (valid_length && (valid_length->type != GGML_TYPE_I32 || !ggml_is_contiguous(valid_length) ||
+                         (ggml_nelements(valid_length) != 1 &&
+                          ggml_nelements(valid_length) != q->ne[3]))) return false;
     return !weights || (weights->type == q->type && weights->ne[0] == k->ne[1] &&
-           weights->ne[1] == q->ne[1] && weights->ne[2] == q->ne[2]);
+           weights->ne[1] == q->ne[1] && weights->ne[2] == q->ne[2] &&
+           weights->ne[3] == q->ne[3]);
 }
 
 inline bool ops_validate_kv_cache_update(const ops_request& request) {
@@ -66,7 +71,8 @@ inline bool ops_validate_kv_cache_update(const ops_request& request) {
     };
     return cache_type(cache_k->type) && cache_type(cache_v->type) &&
            ops_is_float_activation_type(new_k->type) && ops_is_float_activation_type(new_v->type) &&
-           position->type == GGML_TYPE_I32 && ggml_nelements(position) == 1 &&
+           position->type == GGML_TYPE_I32 && ggml_is_contiguous(position) &&
+           (ggml_nelements(position) == 1 || ggml_nelements(position) == new_k->ne[3]) &&
            cache_k->ne[0] == new_k->ne[0] && cache_v->ne[0] == new_v->ne[0] &&
            cache_k->ne[1] >= new_k->ne[1] && cache_v->ne[1] >= new_v->ne[1] &&
            cache_k->ne[2] == new_k->ne[2] && cache_v->ne[2] == new_v->ne[2] &&
