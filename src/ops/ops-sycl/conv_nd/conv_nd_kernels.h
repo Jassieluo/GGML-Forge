@@ -17,7 +17,7 @@ void launch_conv_nd_sycl(
     const ValueT* input = static_cast<const ValueT*>(values.input->data);
     const void* bias = values.bias ? values.bias->data : nullptr;
     ValueT* destination = static_cast<ValueT*>(output->data);
-    const int bias_type = !values.bias || values.bias->type == GGML_TYPE_F32 ? 0 : 1;
+    const int bias_type = conv_nd_bias_type_sycl(values.bias);
     const ops_conv_nd_encoded_params params = values.encoded;
     const size_t weight_nb0 = values.weight->nb[0], weight_nb1 = values.weight->nb[1], weight_nb2 = values.weight->nb[2];
     const size_t input_nb0 = values.input->nb[0], input_nb1 = values.input->nb[1];
@@ -43,8 +43,7 @@ void launch_conv_nd_sycl(
                 const int64_t group = oc / desc.output_channels_per_group;
                 const int64_t local_oc = oc % desc.output_channels_per_group;
                 float sum = 0.0f;
-                if (bias) sum = bias_type == 0 ? static_cast<const float*>(bias)[oc]
-                                                : static_cast<float>(static_cast<const ::sycl::half*>(bias)[oc]);
+                if (bias) sum = conv_nd_bias_sycl(bias, bias_type, oc);
                 if constexpr (Transposed) {
                     const bool phase_path = params.dilation[0] == 1 && params.dilation[1] == 1 &&
                         params.dilation[2] == 1 &&
@@ -196,7 +195,7 @@ void launch_conv_nd_implicit_gemm_sycl(
     const ValueT* input = static_cast<const ValueT*>(values.input->data);
     const void* bias = values.bias ? values.bias->data : nullptr;
     ValueT* destination = static_cast<ValueT*>(output->data);
-    const int bias_type = !values.bias || values.bias->type == GGML_TYPE_F32 ? 0 : 1;
+    const int bias_type = conv_nd_bias_type_sycl(values.bias);
     const ops_conv_nd_encoded_params params = values.encoded;
     const size_t weight_nb0 = values.weight->nb[0], weight_nb1 = values.weight->nb[1], weight_nb2 = values.weight->nb[2];
     const size_t input_nb0 = values.input->nb[0], input_nb1 = values.input->nb[1];
@@ -235,12 +234,10 @@ void launch_conv_nd_implicit_gemm_sycl(
                 float sum1 = 0.0f;
                 if (spatial_active && bias) {
                     if (channel_active0) {
-                        sum0 = bias_type == 0 ? static_cast<const float*>(bias)[oc0]
-                                              : static_cast<float>(static_cast<const ::sycl::half*>(bias)[oc0]);
+                        sum0 = conv_nd_bias_sycl(bias, bias_type, oc0);
                     }
                     if (channel_active1) {
-                        sum1 = bias_type == 0 ? static_cast<const float*>(bias)[oc1]
-                                              : static_cast<float>(static_cast<const ::sycl::half*>(bias)[oc1]);
+                        sum1 = conv_nd_bias_sycl(bias, bias_type, oc1);
                     }
                 }
                 const int64_t reduction = desc.kernel_volume * desc.input_channels_per_group;
@@ -375,7 +372,7 @@ void launch_conv_transpose_nd_phase_gemm_impl_sycl(
     const ValueT* input = static_cast<const ValueT*>(values.input->data);
     const void* bias = values.bias ? values.bias->data : nullptr;
     ValueT* destination = static_cast<ValueT*>(output->data);
-    const int bias_type = !values.bias || values.bias->type == GGML_TYPE_F32 ? 0 : 1;
+    const int bias_type = conv_nd_bias_type_sycl(values.bias);
     const size_t weight_nb0 = values.weight->nb[0], weight_nb1 = values.weight->nb[1],
                  weight_nb2 = values.weight->nb[2];
     const size_t input_nb0 = values.input->nb[0], input_nb1 = values.input->nb[1];
@@ -446,9 +443,7 @@ void launch_conv_transpose_nd_phase_gemm_impl_sycl(
                 for (int output_slot = 0; output_slot < outputs_per_lane; ++output_slot) {
                     if (channel_active[output_slot]) {
                         sum[output_slot] =
-                            bias_type == 0
-                                ? static_cast<const float*>(bias)[oc[output_slot]]
-                                : static_cast<float>(static_cast<const ::sycl::half*>(bias)[oc[output_slot]]);
+                            conv_nd_bias_sycl(bias, bias_type, oc[output_slot]);
                     }
                 }
             }

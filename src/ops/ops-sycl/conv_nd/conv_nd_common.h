@@ -39,6 +39,17 @@ class ConvTransposeNDCol2ImFloatKernel;
 template <int QuantType, typename WeightT, typename ValueT>
 class ConvNDOutFromFloatKernel;
 
+inline int conv_nd_bias_type_sycl(const ggml_tensor* bias) {
+    if (!bias || bias->type == GGML_TYPE_F32) return 0;
+    return bias->type == GGML_TYPE_F16 ? 1 : 2;
+}
+
+inline float conv_nd_bias_sycl(const void* bias, int bias_type, int64_t channel) {
+    if (bias_type == 0) return static_cast<const float*>(bias)[channel];
+    if (bias_type == 1) return static_cast<float>(static_cast<const ::sycl::half*>(bias)[channel]);
+    return static_cast<float>(static_cast<const ops_sycl_bf16*>(bias)[channel]);
+}
+
 template <int QuantType, typename WeightT>
 inline float conv_nd_weight_sycl(
     const void* weight, int64_t kernel, int64_t outer, int64_t inner,
@@ -128,7 +139,7 @@ bool launch_pointwise_conv_nd_mkl_sycl(
         const int64_t total = ggml_nelements(output);
         const int64_t output_channels = desc.output_channels;
         const void* bias = values.bias->data;
-        const int bias_type = values.bias->type == GGML_TYPE_F32 ? 0 : 1;
+        const int bias_type = conv_nd_bias_type_sycl(values.bias);
         ValueT* destination = static_cast<ValueT*>(output->data);
         queue->submit([&](::sycl::handler& handler) {
             handler.depends_on(events);
@@ -136,9 +147,7 @@ bool launch_pointwise_conv_nd_mkl_sycl(
                 ::sycl::range<1>(static_cast<size_t>(total)), [=](::sycl::id<1> id) {
                     const int64_t index = static_cast<int64_t>(id[0]);
                     const int64_t output_channel = (index / spatial) % output_channels;
-                    const float bias_value = bias_type == 0
-                        ? static_cast<const float*>(bias)[output_channel]
-                        : static_cast<float>(static_cast<const ::sycl::half*>(bias)[output_channel]);
+                    const float bias_value = conv_nd_bias_sycl(bias, bias_type, output_channel);
                     destination[index] = static_cast<ValueT>(
                         static_cast<float>(destination[index]) + bias_value);
                 });

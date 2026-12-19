@@ -137,7 +137,7 @@ bool launch_conv_nd_im2col_mkl_sycl(
             const int64_t spatial = output_volume;
             const int64_t output_channels = desc.output_channels;
             const void* bias = values.bias->data;
-            const int bias_type = values.bias->type == GGML_TYPE_F32 ? 0 : 1;
+            const int bias_type = conv_nd_bias_type_sycl(values.bias);
             float* destination = static_cast<float*>(output->data);
             queue->submit([&](::sycl::handler& handler) {
                 handler.depends_on(events);
@@ -145,9 +145,7 @@ bool launch_conv_nd_im2col_mkl_sycl(
                     ::sycl::range<1>(static_cast<size_t>(total)), [=](::sycl::id<1> id) {
                         const int64_t index = static_cast<int64_t>(id[0]);
                         const int64_t output_channel = (index / spatial) % output_channels;
-                        const float bias_value = bias_type == 0
-                            ? static_cast<const float*>(bias)[output_channel]
-                            : static_cast<float>(static_cast<const ::sycl::half*>(bias)[output_channel]);
+                        const float bias_value = conv_nd_bias_sycl(bias, bias_type, output_channel);
                         destination[index] = static_cast<float>(destination[index]) + bias_value;
                     });
             });
@@ -157,7 +155,7 @@ bool launch_conv_nd_im2col_mkl_sycl(
         const int64_t spatial = output_volume;
         const int64_t output_channels = desc.output_channels;
         const void* bias = values.bias ? values.bias->data : nullptr;
-        const int bias_type = !values.bias || values.bias->type == GGML_TYPE_F32 ? 0 : 1;
+        const int bias_type = conv_nd_bias_type_sycl(values.bias);
         ValueT* destination = static_cast<ValueT*>(output->data);
         queue->submit([&](::sycl::handler& handler) {
             handler.depends_on(events);
@@ -167,9 +165,7 @@ bool launch_conv_nd_im2col_mkl_sycl(
                     float v = out_f32[index];
                     if (bias) {
                         const int64_t output_channel = (index / spatial) % output_channels;
-                        v += bias_type == 0
-                            ? static_cast<const float*>(bias)[output_channel]
-                            : static_cast<float>(static_cast<const ::sycl::half*>(bias)[output_channel]);
+                        v += conv_nd_bias_sycl(bias, bias_type, output_channel);
                     }
                     destination[index] = static_cast<ValueT>(v);
                 });
@@ -187,6 +183,8 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
     const ops_conv_nd_desc& desc, ggml_tensor* output
 ) {
     if (desc.spatial_dims != 2 && desc.spatial_dims != 3) return false;
+    if constexpr (std::is_same_v<ValueT, ops_sycl_bf16>) return false;
+    else {
     if (!ggml_is_contiguous(values.input) || !ggml_is_contiguous(output)) return false;
     const int64_t input_volume = desc.input_size[0] * desc.input_size[1] * desc.input_size[2];
     const int64_t output_volume = desc.output_size[0] * desc.output_size[1] * desc.output_size[2];
@@ -254,7 +252,7 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
     const ops_conv_nd_encoded_params enc = values.encoded;
     const int64_t total_out = desc.batch * desc.groups * output_volume * desc.output_channels_per_group;
     const void* bias = values.bias ? values.bias->data : nullptr;
-    const int bias_type = !values.bias || values.bias->type == GGML_TYPE_F32 ? 0 : 1;
+    const int bias_type = conv_nd_bias_type_sycl(values.bias);
     char* output_base = static_cast<char*>(output->data);
     queue->submit([&](::sycl::handler& handler) {
         handler.depends_on(events);
@@ -279,8 +277,7 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
 
                 float sum = 0.0f;
                 if (bias) {
-                    sum = bias_type == 0 ? static_cast<const float*>(bias)[oc]
-                                         : static_cast<float>(static_cast<const ::sycl::half*>(bias)[oc]);
+                    sum = conv_nd_bias_sycl(bias, bias_type, oc);
                 }
                 const float* col_g = col + (batch * desc.groups + group) * input_volume * N;
                 const float* col_oc = col_g + local_oc * desc.kernel_volume * input_volume;
@@ -349,6 +346,7 @@ bool launch_conv_transpose_nd_im2col_mkl_sycl(
             });
     });
     return true;
+    }
 }
 
 } // namespace ggml_ops_ext::sycl

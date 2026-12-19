@@ -255,10 +255,10 @@ static void launch_im2col_1d_sycl(
                 int64_t idx = item.get_global_id(0);
                 if (idx >= total) return;
 
-                int64_t k = idx % K_dim;
-                int64_t tmp = idx / K_dim;
-                int64_t ow_offset = tmp % cur_chunk_size;
-                int64_t n = tmp / cur_chunk_size;
+                int64_t ow_offset = idx % cur_chunk_size;
+                int64_t tmp = idx / cur_chunk_size;
+                int64_t k = tmp % K_dim;
+                int64_t n = tmp / K_dim;
 
                 int64_t ic = k / kW;
                 int64_t ik = k % kW;
@@ -270,7 +270,7 @@ static void launch_im2col_1d_sycl(
                     const T_in* px = (const T_in*)((const char*)x + n * nb_x2 + ic * nb_x1 + iw * nb_x0);
                     val = (T_out)(float)*px;
                 }
-                data_col[n * (cur_chunk_size * K_dim) + ow_offset * K_dim + k] = val;
+                data_col[n * (cur_chunk_size * K_dim) + k * cur_chunk_size + ow_offset] = val;
             }
         );
     });
@@ -311,7 +311,7 @@ static void launch_custom_gemm_sycl(
                 for (int64_t t = 0; t < (K_dim + BLOCK_SIZE - 1) / BLOCK_SIZE; ++t) {
                     int64_t a_col = t * BLOCK_SIZE + ty;
                     if (row < M && a_col < K_dim) {
-                        tile_a[tx][ty] = (float)a[row * K_dim + a_col];
+                        tile_a[tx][ty] = (float)a[a_col * M + row];
                     } else {
                         tile_a[tx][ty] = 0.0f;
                     }
@@ -350,17 +350,17 @@ static void launch_gemm_sycl(
     T* c,
     int64_t ldc
 ) {
-    // A is row-major [M, K_dim] and B is row-major [N, K_dim] (GGML's [kW, C_in_group, K]
-    // layout and the direct output of dequantize_conv_weight_*). Viewing both as column-major
-    // yields A_col[K_dim, M] and B_col[K_dim, N], so A_col^T * B_col writes directly to C.
+    // A is column-major [M, K_dim] (ow_offset fastest, matching CUDA im2col)
+    // and B is column-major [K_dim, N] (GGML's [kW, C_in_group, K] layout), so
+    // A_col * B_col writes directly to C with coalesced im2col reads/writes.
     if (M >= 4 && N >= 16 && K_dim >= 16) {
         try {
             oneapi::mkl::blas::column_major::gemm(
                 *q,
-                oneapi::mkl::transpose::trans,
+                oneapi::mkl::transpose::nontrans,
                 oneapi::mkl::transpose::nontrans,
                 M, N, K_dim,
-                T(1), a, K_dim,
+                T(1), a, M,
                 b, K_dim,
                 T(0), c, ldc
             );
@@ -374,8 +374,8 @@ static void launch_gemm_sycl(
 }
 
 // Grouped chunked im2col: one submission covers every group. data_col is
-// layout [n][group][ow][k] with k = ic_local * kW + ik, matching the
-// column-major transposed-A view of the strided batched GEMM below.
+// layout [n][group][k][ow] (ow fastest, coalesced) with k = ic_local * kW + ik,
+// matching the column-major nontrans-A view of the strided batched GEMM below.
 template <typename T_in, typename T_out>
 static void launch_grouped_im2col_1d_sycl(
     ::sycl::queue* q,
@@ -397,10 +397,10 @@ static void launch_grouped_im2col_1d_sycl(
                 const int64_t idx = item.get_global_id(0);
                 if (idx >= total) return;
 
-                const int64_t k = idx % K_dim;
-                int64_t tmp = idx / K_dim;
-                const int64_t ow_offset = tmp % cur_chunk_size;
-                tmp /= cur_chunk_size;
+                const int64_t ow_offset = idx % cur_chunk_size;
+                int64_t tmp = idx / cur_chunk_size;
+                const int64_t k = tmp % K_dim;
+                tmp /= K_dim;
                 const int64_t g = tmp % groups;
                 const int64_t n = tmp / groups;
 
@@ -415,7 +415,7 @@ static void launch_grouped_im2col_1d_sycl(
                     const T_in* px = (const T_in*)((const char*)x + n * nb_x2 + ic * nb_x1 + iw * nb_x0);
                     val = (T_out)(float)*px;
                 }
-                data_col[((n * groups + g) * cur_chunk_size + ow_offset) * K_dim + k] = val;
+                data_col[((n * groups + g) * K_dim + k) * cur_chunk_size + ow_offset] = val;
             });
     });
 }
@@ -448,7 +448,7 @@ static void launch_grouped_custom_gemm_sycl(
                 T_c* c_b = c + bi * stride_c;
                 float sum = 0.0f;
                 for (int64_t k = 0; k < K_dim; ++k) {
-                    sum += static_cast<float>(a_b[row * K_dim + k]) *
+                    sum += static_cast<float>(a_b[k * M + row]) *
                            static_cast<float>(b_b[col * K_dim + k]);
                 }
                 c_b[col * ldc + row] = static_cast<T_c>(sum);
@@ -470,10 +470,10 @@ static bool launch_gemm_batched_sycl(
         try {
             oneapi::mkl::blas::column_major::gemm_batch(
                 *q,
-                oneapi::mkl::transpose::trans,
+                oneapi::mkl::transpose::nontrans,
                 oneapi::mkl::transpose::nontrans,
                 M, N, K_dim,
-                T(1), a, K_dim, stride_a,
+                T(1), a, M, stride_a,
                 b, K_dim, stride_b,
                 T(0), c, ldc, stride_c,
                 batch
@@ -567,6 +567,10 @@ bool ggml_sycl_op_conv_1d(
     ops_sycl_pool_alloc<float> converted_w_f32(backend);
     ops_sycl_pool_alloc<::sycl::half> converted_w_f16(backend);
 
+    const bool is_depthwise = (C_in_group == 1 && groups == C && C_out_group >= 1);
+    const bool is_1x1 = (kW == 1 && stride == 1 && padding == 0 && dilation == 1 && groups == 1 &&
+                         ggml_is_contiguous(x) && ggml_is_contiguous(dst));
+
     if (use_quant_gemm) {
         const bool use_tiled_dq = (kW > 1 && kW <= 32);
 #define LAUNCH_DEQUANT_CONV1D_SYCL(weight_type, dst_t) \
@@ -654,10 +658,6 @@ bool ggml_sycl_op_conv_1d(
         }
         w_d_actual = transposed_w_f16.get();
     }
-
-    const bool is_depthwise = (C_in_group == 1 && groups == C && C_out_group >= 1);
-    const bool is_1x1 = (kW == 1 && stride == 1 && padding == 0 && dilation == 1 && groups == 1 &&
-                         ggml_is_contiguous(x) && ggml_is_contiguous(dst));
 
     bool computed = false;
     if (is_depthwise) {

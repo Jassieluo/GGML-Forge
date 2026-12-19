@@ -194,6 +194,8 @@ bool ggml_sycl_op_adaptive_pool_nd_entry(ggml_backend_t backend, ggml_tensor* no
         return launch_adaptive_pool<float>(queue, sources[0], node, desc);
     case GGML_TYPE_F16:
         return launch_adaptive_pool<::sycl::half>(queue, sources[0], node, desc);
+    case GGML_TYPE_BF16:
+        return launch_adaptive_pool<ops_sycl_bf16>(queue, sources[0], node, desc);
     default:
         return false;
     }

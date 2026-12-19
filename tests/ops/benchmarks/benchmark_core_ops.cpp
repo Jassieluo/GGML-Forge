@@ -259,6 +259,141 @@ void bench_sample_dist(ggml_backend_t backend, const std::string& name, int64_t 
     print_result(name, label, measure_us(backend, gc, 3, iterations));
 }
 
+void bench_snake_beta(ggml_backend_t backend, const std::string& name, int64_t channels,
+                      int64_t length, int64_t batch, int iterations) {
+    GraphCase gc;
+    gc.context = ggml_init({16 * 1024 * 1024, nullptr, true});
+    ggml_tensor* x = ggml_new_tensor_3d(gc.context, GGML_TYPE_F32, length, channels, batch);
+    ggml_tensor* alpha = ggml_new_tensor_1d(gc.context, GGML_TYPE_F32, channels);
+    ggml_tensor* beta = ggml_new_tensor_1d(gc.context, GGML_TYPE_F32, channels);
+    gc.output = ggml_ops_snake_beta(gc.context, x, alpha, beta, backend);
+    const std::string label = "SnakeBeta C=" + std::to_string(channels) +
+        " L=" + std::to_string(length) + " B=" + std::to_string(batch);
+    if (!gc.output) {
+        std::cout << name << " " << label << ": UNSUPPORTED\n";
+        return;
+    }
+    gc.buffer = ggml_backend_alloc_ctx_tensors(gc.context, backend);
+    set_tensor_values(x, make_wave(static_cast<size_t>(length * channels * batch), 0.017f, 1.0f));
+    set_tensor_values(alpha, std::vector<float>(static_cast<size_t>(channels), 0.8f));
+    set_tensor_values(beta, std::vector<float>(static_cast<size_t>(channels), 1.2f));
+    gc.graph = ggml_new_graph(gc.context);
+    ggml_build_forward_expand(gc.graph, gc.output);
+    print_result(name, label, measure_us(backend, gc, 3, iterations));
+}
+
+void bench_alias_free(ggml_backend_t backend, const std::string& name, int64_t channels,
+                      int64_t length, int64_t batch, int iterations) {
+    constexpr int64_t kFilterSize = 12;
+    GraphCase gc;
+    gc.context = ggml_init({16 * 1024 * 1024, nullptr, true});
+    ggml_tensor* x = ggml_new_tensor_3d(gc.context, GGML_TYPE_F32, length, channels, batch);
+    ggml_tensor* up = ggml_new_tensor_3d(gc.context, GGML_TYPE_F32, kFilterSize, 1, channels);
+    ggml_tensor* down = ggml_new_tensor_3d(gc.context, GGML_TYPE_F32, kFilterSize, 1, channels);
+    ggml_tensor* alpha = ggml_new_tensor_1d(gc.context, GGML_TYPE_F32, channels);
+    ggml_tensor* beta = ggml_new_tensor_1d(gc.context, GGML_TYPE_F32, channels);
+    gc.output = ggml_ops_alias_free_activation(gc.context, x, up, down, alpha, beta, backend);
+    const std::string label = "AliasFree C=" + std::to_string(channels) +
+        " L=" + std::to_string(length) + " B=" + std::to_string(batch);
+    if (!gc.output) {
+        std::cout << name << " " << label << ": UNSUPPORTED\n";
+        return;
+    }
+    gc.buffer = ggml_backend_alloc_ctx_tensors(gc.context, backend);
+    set_tensor_values(x, make_wave(static_cast<size_t>(length * channels * batch), 0.019f, 0.5f));
+    set_tensor_values(up, make_wave(static_cast<size_t>(kFilterSize * channels), 0.17f, 0.1f));
+    set_tensor_values(down, make_wave(static_cast<size_t>(kFilterSize * channels), 0.13f, 0.1f));
+    set_tensor_values(alpha, std::vector<float>(static_cast<size_t>(channels), 0.8f));
+    set_tensor_values(beta, std::vector<float>(static_cast<size_t>(channels), 1.2f));
+    gc.graph = ggml_new_graph(gc.context);
+    ggml_build_forward_expand(gc.graph, gc.output);
+    print_result(name, label, measure_us(backend, gc, 3, iterations));
+}
+
+void bench_vision_nd(ggml_backend_t backend, const std::string& name) {
+    // GridSample2D: 64x64 C=64 B=2
+    {
+        constexpr int64_t W = 64, H = 64, C = 64, B = 2;
+        GraphCase gc;
+        gc.context = ggml_init({16 * 1024 * 1024, nullptr, true});
+        ggml_tensor* input = ggml_new_tensor_4d(gc.context, GGML_TYPE_F32, W, H, C, B);
+        ggml_tensor* grid = ggml_new_tensor_4d(gc.context, GGML_TYPE_F32, 2, W, H, B);
+        ggml_ops_ext::ops_grid_sample_2d_config cfg;
+        cfg.mode = ggml_ops_ext::ops_grid_sample_mode::bilinear;
+        cfg.padding = ggml_ops_ext::ops_grid_padding_mode::border;
+        cfg.align_corners = false;
+        gc.output = ggml_ops_grid_sample_2d(gc.context, input, grid, cfg, backend);
+        const std::string label = "GridSample2D 64x64 C=64 B=2";
+        if (!gc.output) {
+            std::cout << name << " " << label << ": UNSUPPORTED\n";
+        } else {
+            gc.buffer = ggml_backend_alloc_ctx_tensors(gc.context, backend);
+            set_tensor_values(input, make_wave(static_cast<size_t>(W * H * C * B), 0.011f, 1.0f));
+            set_tensor_values(grid, make_wave(static_cast<size_t>(2 * W * H * B), 0.007f, 0.9f));
+            gc.graph = ggml_new_graph(gc.context);
+            ggml_build_forward_expand(gc.graph, gc.output);
+            print_result(name, label, measure_us(backend, gc, 3, 20));
+        }
+    }
+    // Resize2D bilinear: 64x64 -> 128x128 C=64 B=2
+    {
+        constexpr int64_t W = 64, H = 64, OW = 128, OH = 128, C = 64, B = 2;
+        GraphCase gc;
+        gc.context = ggml_init({16 * 1024 * 1024, nullptr, true});
+        ggml_tensor* input = ggml_new_tensor_4d(gc.context, GGML_TYPE_F32, W, H, C, B);
+        ggml_ops_ext::ops_resize_nd_config cfg;
+        cfg.spatial_dims = 2;
+        cfg.input_size[0] = static_cast<int32_t>(W);
+        cfg.input_size[1] = static_cast<int32_t>(H);
+        cfg.output_size[0] = static_cast<int32_t>(OW);
+        cfg.output_size[1] = static_cast<int32_t>(OH);
+        cfg.mode = ggml_ops_ext::ops_resize_mode::linear;
+        cfg.align_corners = false;
+        gc.output = ggml_ops_resize_2d(gc.context, input, cfg, backend);
+        const std::string label = "Resize2D 64->128 C=64 B=2";
+        if (!gc.output) {
+            std::cout << name << " " << label << ": UNSUPPORTED\n";
+        } else {
+            gc.buffer = ggml_backend_alloc_ctx_tensors(gc.context, backend);
+            set_tensor_values(input, make_wave(static_cast<size_t>(W * H * C * B), 0.013f, 1.0f));
+            gc.graph = ggml_new_graph(gc.context);
+            ggml_build_forward_expand(gc.graph, gc.output);
+            print_result(name, label, measure_us(backend, gc, 3, 20));
+        }
+    }
+    // Pool2D max k=3 s=2 p=1: 64x64 C=64 B=2
+    {
+        constexpr int64_t W = 64, H = 64, C = 64, B = 2;
+        GraphCase gc;
+        gc.context = ggml_init({16 * 1024 * 1024, nullptr, true});
+        ggml_tensor* input = ggml_new_tensor_4d(gc.context, GGML_TYPE_F32, W, H, C, B);
+        ggml_ops_ext::ops_pool_nd_config cfg;
+        cfg.spatial_dims = 2;
+        cfg.input_size[0] = static_cast<int32_t>(W);
+        cfg.input_size[1] = static_cast<int32_t>(H);
+        cfg.kernel_size[0] = 3;
+        cfg.kernel_size[1] = 3;
+        cfg.stride[0] = 2;
+        cfg.stride[1] = 2;
+        cfg.padding_before[0] = 1;
+        cfg.padding_before[1] = 1;
+        cfg.padding_after[0] = 1;
+        cfg.padding_after[1] = 1;
+        cfg.mode = ggml_ops_ext::ops_pool_mode::maximum;
+        gc.output = ggml_ops_pool_2d(gc.context, input, cfg, backend);
+        const std::string label = "Pool2D 64x64 k3s2 C=64 B=2";
+        if (!gc.output) {
+            std::cout << name << " " << label << ": UNSUPPORTED\n";
+        } else {
+            gc.buffer = ggml_backend_alloc_ctx_tensors(gc.context, backend);
+            set_tensor_values(input, make_wave(static_cast<size_t>(W * H * C * B), 0.015f, 1.0f));
+            gc.graph = ggml_new_graph(gc.context);
+            ggml_build_forward_expand(gc.graph, gc.output);
+            print_result(name, label, measure_us(backend, gc, 3, 20));
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -289,6 +424,9 @@ int main(int argc, char** argv) {
         bench_sample_dist(backend, name, 1024, 1, 50, 0.9f, 10);
         bench_sample_dist(backend, name, 16384, 1, 50, 0.9f, 5);
         bench_sample_dist(backend, name, 16384, 4, 50, 0.9f, 5);
+        bench_snake_beta(backend, name, 256, 2048, 2, 30);
+        bench_alias_free(backend, name, 256, 2048, 2, 10);
+        bench_vision_nd(backend, name);
 
         ggml_backend_free(backend);
     }

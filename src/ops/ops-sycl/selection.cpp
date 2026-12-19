@@ -118,6 +118,7 @@ bool ggml_sycl_op_selection_entry(ggml_backend_t backend, ggml_tensor* node) {
         switch (s[0]->type) {
         case GGML_TYPE_F32: return launch_compare<float>(queue, node, s[0], s[1], mode);
         case GGML_TYPE_F16: return launch_compare<::sycl::half>(queue, node, s[0], s[1], mode);
+        case GGML_TYPE_BF16: return launch_compare<ops_sycl_bf16>(queue, node, s[0], s[1], mode);
         case GGML_TYPE_I32: return launch_compare<int32_t>(queue, node, s[0], s[1], mode);
         default: return false;
         }
@@ -135,6 +136,7 @@ bool ggml_sycl_op_selection_entry(ggml_backend_t backend, ggml_tensor* node) {
     switch (node->type) {
     case GGML_TYPE_F32: return launch_where<float>(queue, node, s[0], s[1], s[2]);
     case GGML_TYPE_F16: return launch_where<::sycl::half>(queue, node, s[0], s[1], s[2]);
+    case GGML_TYPE_BF16: return launch_where<ops_sycl_bf16>(queue, node, s[0], s[1], s[2]);
     case GGML_TYPE_I32: return launch_where<int32_t>(queue, node, s[0], s[1], s[2]);
     default: return false;
     }

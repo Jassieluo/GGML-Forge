@@ -185,6 +185,8 @@ bool ggml_sycl_op_resize_nd_entry(ggml_backend_t backend, ggml_tensor* node) {
         return dispatch_dims<float>(queue, sources[0], node, desc);
     case GGML_TYPE_F16:
         return dispatch_dims<::sycl::half>(queue, sources[0], node, desc);
+    case GGML_TYPE_BF16:
+        return dispatch_dims<ops_sycl_bf16>(queue, sources[0], node, desc);
     default:
         return false;
     }

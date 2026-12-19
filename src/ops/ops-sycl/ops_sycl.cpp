@@ -152,17 +152,19 @@ static ops_probe_result supports_conv_nd(const ops_request& request) {
     const ggml_type weight = request.srcs[0]->type;
     const ggml_type input = request.srcs[1]->type;
     const bool weight_ok =
-        weight == GGML_TYPE_F32 || weight == GGML_TYPE_F16 || weight == GGML_TYPE_Q4_0 ||
-        weight == GGML_TYPE_Q4_1 || weight == GGML_TYPE_Q5_0 || weight == GGML_TYPE_Q5_1 ||
-        weight == GGML_TYPE_Q8_0 || weight == GGML_TYPE_Q2_K || weight == GGML_TYPE_Q3_K ||
-        weight == GGML_TYPE_Q4_K || weight == GGML_TYPE_Q5_K || weight == GGML_TYPE_Q6_K;
+        weight == GGML_TYPE_F32 || weight == GGML_TYPE_F16 || weight == GGML_TYPE_BF16 ||
+        weight == GGML_TYPE_Q4_0 || weight == GGML_TYPE_Q4_1 || weight == GGML_TYPE_Q5_0 ||
+        weight == GGML_TYPE_Q5_1 || weight == GGML_TYPE_Q8_0 || weight == GGML_TYPE_Q2_K ||
+        weight == GGML_TYPE_Q3_K || weight == GGML_TYPE_Q4_K || weight == GGML_TYPE_Q5_K ||
+        weight == GGML_TYPE_Q6_K;
     const bool extended_weight_ok =
         weight == GGML_TYPE_IQ4_NL || weight == GGML_TYPE_IQ4_XS || weight == GGML_TYPE_MXFP4;
     const bool bias_ok = request.n_srcs < 3 || !request.srcs[2] ||
                          request.srcs[2]->type == GGML_TYPE_F32 ||
-                         request.srcs[2]->type == GGML_TYPE_F16;
+                         request.srcs[2]->type == GGML_TYPE_F16 ||
+                         request.srcs[2]->type == GGML_TYPE_BF16;
     return (weight_ok || extended_weight_ok) &&
-           (input == GGML_TYPE_F32 || input == GGML_TYPE_F16) && bias_ok;
+           (input == GGML_TYPE_F32 || input == GGML_TYPE_F16 || input == GGML_TYPE_BF16) && bias_ok;
 }
 
 static ops_probe_result supports_pool_nd(const ops_request& request) {
@@ -173,7 +175,7 @@ static ops_probe_result supports_pool_nd(const ops_request& request) {
         return false;
     }
     const ggml_type type = request.srcs[0]->type;
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16;
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
 static ops_probe_result supports_pad_nd(const ops_request& request) {
@@ -184,7 +186,7 @@ static ops_probe_result supports_pad_nd(const ops_request& request) {
         return false;
     }
     const ggml_type type = request.srcs[0]->type;
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16;
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
 static ops_probe_result supports_adaptive_pool_nd(const ops_request& request) {
@@ -195,7 +197,7 @@ static ops_probe_result supports_adaptive_pool_nd(const ops_request& request) {
         return false;
     }
     const ggml_type type = request.srcs[0]->type;
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16;
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 static ops_probe_result supports_resize_nd(const ops_request& request) {
     const int spatial_dims = request.op_id == GGML_OP_OPS_VIRT_RESIZE_1D   ? 1
@@ -205,7 +207,7 @@ static ops_probe_result supports_resize_nd(const ops_request& request) {
         return false;
     }
     const ggml_type type = request.srcs[0]->type;
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16;
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
 static ops_probe_result supports_reduce_nd(const ops_request& request) {
@@ -214,7 +216,7 @@ static ops_probe_result supports_reduce_nd(const ops_request& request) {
                            : static_cast<bool>(ops_validate_reduce_nd_contract(request));
     if (!valid) return false;
     const ggml_type type = request.srcs[0]->type;
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16;
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
 static ops_probe_result supports_selection(const ops_request& request) {
@@ -223,9 +225,9 @@ static ops_probe_result supports_selection(const ops_request& request) {
                                                                  : static_cast<bool>(ops_validate_where(request));
     if (!valid) return false;
     const ggml_type type = request.op_id == GGML_OP_OPS_VIRT_WHERE ? request.srcs[1]->type : request.srcs[0]->type;
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_I32;
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_I32;
 }
-static ops_probe_result supports_grid_sample(const ops_request& request){if(!ops_validate_grid_sample_2d(request))return false;auto i=request.srcs[0]->type,g=request.srcs[1]->type;return(i==GGML_TYPE_F32||i==GGML_TYPE_F16)&&(g==GGML_TYPE_F32||g==GGML_TYPE_F16);}
+static ops_probe_result supports_grid_sample(const ops_request& request){if(!ops_validate_grid_sample_2d(request))return false;auto i=request.srcs[0]->type,g=request.srcs[1]->type;return(i==GGML_TYPE_F32||i==GGML_TYPE_F16||i==GGML_TYPE_BF16)&&(g==GGML_TYPE_F32||g==GGML_TYPE_F16);}
 
 static ops_probe_result supports_sample_dist(const ops_request& request) {
     return ops_validate_sample_dist(request);

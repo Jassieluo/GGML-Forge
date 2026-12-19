@@ -122,6 +122,9 @@ bool ggml_sycl_op_pad_nd_entry(ggml_backend_t backend, ggml_tensor* node) {
     if (node->type == GGML_TYPE_F16) {
         return launch_pad_sycl<::sycl::half>(queue, node->src[0], node, params, desc);
     }
+    if (node->type == GGML_TYPE_BF16) {
+        return launch_pad_sycl<ops_sycl_bf16>(queue, node->src[0], node, params, desc);
+    }
     return false;
 }
 

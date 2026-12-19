@@ -163,6 +163,7 @@ bool ggml_sycl_op_reduce_nd_entry(ggml_backend_t backend, ggml_tensor* node) {
     switch (node->type) {
     case GGML_TYPE_F32: return launch_reduce<float>(queue, sources[0], node, desc);
     case GGML_TYPE_F16: return launch_reduce<::sycl::half>(queue, sources[0], node, desc);
+    case GGML_TYPE_BF16: return launch_reduce<ops_sycl_bf16>(queue, sources[0], node, desc);
     default: return false;
     }
 }
@@ -181,6 +182,7 @@ bool ggml_sycl_op_arg_reduce_nd_entry(ggml_backend_t backend, ggml_tensor* node)
     switch (sources[0]->type) {
     case GGML_TYPE_F32: return launch_arg_reduce<float>(queue, sources[0], node, desc);
     case GGML_TYPE_F16: return launch_arg_reduce<::sycl::half>(queue, sources[0], node, desc);
+    case GGML_TYPE_BF16: return launch_arg_reduce<ops_sycl_bf16>(queue, sources[0], node, desc);
     default: return false;
     }
 }

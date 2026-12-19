@@ -45,6 +45,7 @@ bool dispatch_conv_nd_weight_sycl(::sycl::queue* queue, ggml_backend_t backend, 
     switch (params.weight->type) {
         case GGML_TYPE_F32: LAUNCH(-1, float); break;
         case GGML_TYPE_F16: LAUNCH(-1, ::sycl::half); break;
+        case GGML_TYPE_BF16: LAUNCH(-1, ops_sycl_bf16); break;
         case GGML_TYPE_Q4_0: LAUNCH(GGML_TYPE_Q4_0, void); break;
         case GGML_TYPE_Q4_1: LAUNCH(GGML_TYPE_Q4_1, void); break;
         case GGML_TYPE_Q5_0: LAUNCH(GGML_TYPE_Q5_0, void); break;
@@ -79,6 +80,7 @@ bool ggml_sycl_op_conv_nd_entry(ggml_backend_t backend, ggml_tensor* node) {
     if (!queue) return false;
     if (params.input->type == GGML_TYPE_F32) return dispatch_conv_nd_weight_sycl<float>(queue, backend, transposed, params, desc, node);
     if (params.input->type == GGML_TYPE_F16) return dispatch_conv_nd_weight_sycl<::sycl::half>(queue, backend, transposed, params, desc, node);
+    if (params.input->type == GGML_TYPE_BF16) return dispatch_conv_nd_weight_sycl<ops_sycl_bf16>(queue, backend, transposed, params, desc, node);
     return false;
 }
 

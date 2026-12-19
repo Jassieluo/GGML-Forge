@@ -1,6 +1,30 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include <bit>
+#include <cstdint>
+
+// Lightweight BF16 value type for the SYCL ND kernels: 16-bit storage with
+// round-to-nearest-even float<->bf16 conversion and implicit float conversion
+// and construction so it can be used as a kernel value type like ::sycl::half.
+struct ops_sycl_bf16 {
+    uint16_t bits = 0;
+
+    ops_sycl_bf16() = default;
+    ops_sycl_bf16(float value) : bits(ops_sycl_bf16_from_float(value)) {}
+    operator float() const { return ops_sycl_bf16_to_float(bits); }
+
+    static inline uint16_t ops_sycl_bf16_from_float(float value) {
+        const uint32_t raw = std::bit_cast<uint32_t>(value);
+        if ((raw & 0x7FFFFFFFu) > 0x7F800000u) { // NaN -> quiet
+            return static_cast<uint16_t>((raw >> 16) | 64u);
+        }
+        return static_cast<uint16_t>((raw + 0x7FFFu + ((raw >> 16) & 1u)) >> 16);
+    }
+    static inline float ops_sycl_bf16_to_float(uint16_t bits) {
+        return std::bit_cast<float>(static_cast<uint32_t>(bits) << 16);
+    }
+};
 
 // Runtime bridge symbols resolved from ggml-sycl.dll.
 
