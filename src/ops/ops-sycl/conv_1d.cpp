@@ -44,8 +44,14 @@ class PackWeightsKernel;
 template <typename T_in, typename T_out>
 class Im2ColKernel;
 
+template <typename T_in, typename T_out>
+class GroupedIm2ColKernel;
+
 template <typename T_a, typename T_b, typename T_c>
 class CustomGEMMKernel;
+
+template <typename T_a, typename T_b, typename T_c>
+class GroupedCustomGEMMKernel;
 
 template <typename SrcT, typename DstT>
 static void cast_tensor_sycl(::sycl::queue* q, const void* src, void* dst, int64_t n) {
@@ -367,6 +373,121 @@ static void launch_gemm_sycl(
     launch_custom_gemm_sycl<T, T, T>(q, M, N, K_dim, a, b, c, ldc);
 }
 
+// Grouped chunked im2col: one submission covers every group. data_col is
+// layout [n][group][ow][k] with k = ic_local * kW + ik, matching the
+// column-major transposed-A view of the strided batched GEMM below.
+template <typename T_in, typename T_out>
+static void launch_grouped_im2col_1d_sycl(
+    ::sycl::queue* q,
+    const T_in* x, T_out* data_col,
+    int64_t C_in, int64_t C_in_group, int64_t W, int64_t OW, int64_t kW,
+    int stride, int padding, int dilation,
+    int64_t N, int64_t groups,
+    size_t nb_x0, size_t nb_x1, size_t nb_x2,
+    int64_t ow_start, int64_t cur_chunk_size
+) {
+    const int64_t K_dim = C_in_group * kW;
+    const int64_t total = N * groups * cur_chunk_size * K_dim;
+    constexpr int64_t local_size = 256;
+    const int64_t global_size = ((total + local_size - 1) / local_size) * local_size;
+    q->submit([&](::sycl::handler& cgh) {
+        cgh.parallel_for<GroupedIm2ColKernel<T_in, T_out>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t idx = item.get_global_id(0);
+                if (idx >= total) return;
+
+                const int64_t k = idx % K_dim;
+                int64_t tmp = idx / K_dim;
+                const int64_t ow_offset = tmp % cur_chunk_size;
+                tmp /= cur_chunk_size;
+                const int64_t g = tmp % groups;
+                const int64_t n = tmp / groups;
+
+                const int64_t ic_local = k / kW;
+                const int64_t ik = k % kW;
+                const int64_t ic = g * C_in_group + ic_local;
+
+                const int64_t ow = ow_start + ow_offset;
+                const int64_t iw = ow * stride - padding + ik * dilation;
+                T_out val = 0.0f;
+                if (iw >= 0 && iw < W) {
+                    const T_in* px = (const T_in*)((const char*)x + n * nb_x2 + ic * nb_x1 + iw * nb_x0);
+                    val = (T_out)(float)*px;
+                }
+                data_col[((n * groups + g) * cur_chunk_size + ow_offset) * K_dim + k] = val;
+            });
+    });
+}
+
+// Fallback grouped GEMM in a single kernel: one work-item per (group, row,
+// column); used for small shapes where oneMKL batched GEMM is not worthwhile
+// and when the oneMKL call throws.
+template <typename T_a, typename T_b, typename T_c>
+static void launch_grouped_custom_gemm_sycl(
+    ::sycl::queue* q,
+    int64_t M, int64_t N, int64_t K_dim,
+    const T_a* a, const T_b* b, T_c* c, int64_t ldc,
+    int64_t batch, int64_t stride_a, int64_t stride_b, int64_t stride_c
+) {
+    const int64_t total = batch * M * N;
+    constexpr int64_t local_size = 256;
+    const int64_t global_size = ((total + local_size - 1) / local_size) * local_size;
+    q->submit([&](::sycl::handler& cgh) {
+        cgh.parallel_for<GroupedCustomGEMMKernel<T_a, T_b, T_c>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(local_size)),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t idx = item.get_global_id(0);
+                if (idx >= total) return;
+                const int64_t col = idx % N;
+                int64_t tmp = idx / N;
+                const int64_t row = tmp % M;
+                const int64_t bi = tmp / M;
+                const T_a* a_b = a + bi * stride_a;
+                const T_b* b_b = b + bi * stride_b;
+                T_c* c_b = c + bi * stride_c;
+                float sum = 0.0f;
+                for (int64_t k = 0; k < K_dim; ++k) {
+                    sum += static_cast<float>(a_b[row * K_dim + k]) *
+                           static_cast<float>(b_b[col * K_dim + k]);
+                }
+                c_b[col * ldc + row] = static_cast<T_c>(sum);
+            });
+    });
+}
+
+// Strided batched GEMM covering all groups of one batch n: oneMKL
+// gemm_batch when the shape is large enough, otherwise (or on exception) the
+// single-kernel grouped custom GEMM.
+template <typename T>
+static bool launch_gemm_batched_sycl(
+    ::sycl::queue* q,
+    int64_t M, int64_t N, int64_t K_dim,
+    const T* a, const T* b, T* c, int64_t ldc,
+    int64_t batch, int64_t stride_a, int64_t stride_b, int64_t stride_c
+) {
+    if (M >= 4 && N >= 16 && K_dim >= 16) {
+        try {
+            oneapi::mkl::blas::column_major::gemm_batch(
+                *q,
+                oneapi::mkl::transpose::trans,
+                oneapi::mkl::transpose::nontrans,
+                M, N, K_dim,
+                T(1), a, K_dim, stride_a,
+                b, K_dim, stride_b,
+                T(0), c, ldc, stride_c,
+                batch
+            );
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ops-sycl] oneMKL Conv1D batched GEMM unavailable, using grouped tiled kernel: %s\n", e.what());
+        }
+    }
+    launch_grouped_custom_gemm_sycl<T, T, T>(q, M, N, K_dim, a, b, c, ldc,
+                                             batch, stride_a, stride_b, stride_c);
+    return true;
+}
+
 bool ggml_sycl_op_conv_1d(
     ggml_backend_t backend,
     struct ggml_tensor* w,
@@ -572,67 +693,124 @@ bool ggml_sycl_op_conv_1d(
 
     if (!computed) {
         const int64_t CHUNK_SIZE = 2048;
-        int64_t cur_chunk_size = std::min(CHUNK_SIZE, OW);
-        size_t workspace_size = N * C_in_group * kW * cur_chunk_size;
+        if (groups == 1) {
+            int64_t cur_chunk_size = std::min(CHUNK_SIZE, OW);
+            size_t workspace_size = N * C_in_group * kW * cur_chunk_size;
 
-        ops_sycl_pool_alloc<float> data_col_f32(backend);
-        ops_sycl_pool_alloc<::sycl::half> data_col_f16(backend);
-        void* data_col = nullptr;
+            ops_sycl_pool_alloc<float> data_col_f32(backend);
+            ops_sycl_pool_alloc<::sycl::half> data_col_f16(backend);
+            void* data_col = nullptr;
 
-        if (x->type == GGML_TYPE_F16) {
-            if (!data_col_f16.alloc(workspace_size)) return false;
-            data_col = data_col_f16.get();
-        } else {
-            if (!data_col_f32.alloc(workspace_size)) return false;
-            data_col = data_col_f32.get();
-        }
+            if (x->type == GGML_TYPE_F16) {
+                if (!data_col_f16.alloc(workspace_size)) return false;
+                data_col = data_col_f16.get();
+            } else {
+                if (!data_col_f32.alloc(workspace_size)) return false;
+                data_col = data_col_f32.get();
+            }
 
-        size_t w_actual_elem_size = (x->type == GGML_TYPE_F16) ? sizeof(::sycl::half) : sizeof(float);
-        size_t w_channel_stride_bytes = C_in_group * kW * w_actual_elem_size;
+            size_t w_actual_elem_size = (x->type == GGML_TYPE_F16) ? sizeof(::sycl::half) : sizeof(float);
+            size_t w_channel_stride_bytes = C_in_group * kW * w_actual_elem_size;
 
-        for (int64_t ow_start = 0; ow_start < OW; ow_start += CHUNK_SIZE) {
-            int64_t cur_chunk_size = std::min<int64_t>(CHUNK_SIZE, OW - ow_start);
+            for (int64_t ow_start = 0; ow_start < OW; ow_start += CHUNK_SIZE) {
+                int64_t cur_chunk_size = std::min<int64_t>(CHUNK_SIZE, OW - ow_start);
 
-            for (int g = 0; g < groups; ++g) {
-                const void* x_d_g = (const char*)x_d + g * C_in_group * x->nb[1];
-                const void* w_d_g = (const char*)w_d_actual + g * C_out_group * w_channel_stride_bytes;
-                void* dst_d_g = (char*)dst_d + g * C_out_group * dst->nb[1];
+                for (int g = 0; g < groups; ++g) {
+                    const void* x_d_g = (const char*)x_d + g * C_in_group * x->nb[1];
+                    const void* w_d_g = (const char*)w_d_actual + g * C_out_group * w_channel_stride_bytes;
+                    void* dst_d_g = (char*)dst_d + g * C_out_group * dst->nb[1];
 
-                if (x->type == GGML_TYPE_F16) {
-                    launch_im2col_1d_sycl<::sycl::half, ::sycl::half, Im2ColKernel<::sycl::half, ::sycl::half>>(
-                        q, (const ::sycl::half*)x_d_g, (::sycl::half*)data_col,
-                        C_in_group, W, OW, kW, stride, padding, dilation,
-                        N, x->nb[0], x->nb[1], x->nb[2],
-                        ow_start, cur_chunk_size
-                    );
-                } else {
-                    launch_im2col_1d_sycl<float, float, Im2ColKernel<float, float>>(
-                        q, (const float*)x_d_g, (float*)data_col,
-                        C_in_group, W, OW, kW, stride, padding, dilation,
-                        N, x->nb[0], x->nb[1], x->nb[2],
-                        ow_start, cur_chunk_size
-                    );
-                }
-
-                for (int64_t n = 0; n < N; ++n) {
                     if (x->type == GGML_TYPE_F16) {
-                        const ::sycl::half* cur_data_col = (const ::sycl::half*)data_col + n * (cur_chunk_size * C_in_group * kW);
-                        launch_gemm_sycl<::sycl::half>(
-                            q,
-                            cur_chunk_size, C_out_group, C_in_group * kW,
-                            cur_data_col,
-                            (const ::sycl::half*)w_d_g,
-                            (::sycl::half*)((char*)dst_d_g + n * dst->nb[2] + ow_start * dst->nb[0]), dst->nb[1] / dst_elem_size
+                        launch_im2col_1d_sycl<::sycl::half, ::sycl::half, Im2ColKernel<::sycl::half, ::sycl::half>>(
+                            q, (const ::sycl::half*)x_d_g, (::sycl::half*)data_col,
+                            C_in_group, W, OW, kW, stride, padding, dilation,
+                            N, x->nb[0], x->nb[1], x->nb[2],
+                            ow_start, cur_chunk_size
                         );
                     } else {
-                        const float* cur_data_col = (const float*)data_col + n * (cur_chunk_size * C_in_group * kW);
-                        launch_gemm_sycl<float>(
-                            q,
-                            cur_chunk_size, C_out_group, C_in_group * kW,
-                            cur_data_col,
-                            (const float*)w_d_g,
-                            (float*)((char*)dst_d_g + n * dst->nb[2] + ow_start * dst->nb[0]), dst->nb[1] / dst_elem_size
+                        launch_im2col_1d_sycl<float, float, Im2ColKernel<float, float>>(
+                            q, (const float*)x_d_g, (float*)data_col,
+                            C_in_group, W, OW, kW, stride, padding, dilation,
+                            N, x->nb[0], x->nb[1], x->nb[2],
+                            ow_start, cur_chunk_size
                         );
+                    }
+
+                    for (int64_t n = 0; n < N; ++n) {
+                        if (x->type == GGML_TYPE_F16) {
+                            const ::sycl::half* cur_data_col = (const ::sycl::half*)data_col + n * (cur_chunk_size * C_in_group * kW);
+                            launch_gemm_sycl<::sycl::half>(
+                                q,
+                                cur_chunk_size, C_out_group, C_in_group * kW,
+                                cur_data_col,
+                                (const ::sycl::half*)w_d_g,
+                                (::sycl::half*)((char*)dst_d_g + n * dst->nb[2] + ow_start * dst->nb[0]), dst->nb[1] / dst_elem_size
+                            );
+                        } else {
+                            const float* cur_data_col = (const float*)data_col + n * (cur_chunk_size * C_in_group * kW);
+                            launch_gemm_sycl<float>(
+                                q,
+                                cur_chunk_size, C_out_group, C_in_group * kW,
+                                cur_data_col,
+                                (const float*)w_d_g,
+                                (float*)((char*)dst_d_g + n * dst->nb[2] + ow_start * dst->nb[0]), dst->nb[1] / dst_elem_size
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            // Grouped path: one grouped im2col per chunk covers all groups and
+            // one strided batched GEMM per batch covers all groups (no per-group loop).
+            const int64_t K_dim = C_in_group * kW;
+            const int64_t alloc_chunk = std::min(CHUNK_SIZE, OW);
+            const size_t workspace_size = static_cast<size_t>(N) * static_cast<size_t>(groups) *
+                                          static_cast<size_t>(K_dim) * static_cast<size_t>(alloc_chunk);
+
+            ops_sycl_pool_alloc<float> data_col_f32(backend);
+            ops_sycl_pool_alloc<::sycl::half> data_col_f16(backend);
+            void* data_col = nullptr;
+            if (x->type == GGML_TYPE_F16) {
+                if (!data_col_f16.alloc(workspace_size)) return false;
+                data_col = data_col_f16.get();
+            } else {
+                if (!data_col_f32.alloc(workspace_size)) return false;
+                data_col = data_col_f32.get();
+            }
+
+            for (int64_t ow_start = 0; ow_start < OW; ow_start += CHUNK_SIZE) {
+                const int64_t cur_chunk_size = std::min<int64_t>(CHUNK_SIZE, OW - ow_start);
+                if (x->type == GGML_TYPE_F16) {
+                    launch_grouped_im2col_1d_sycl<::sycl::half, ::sycl::half>(
+                        q, (const ::sycl::half*)x_d, (::sycl::half*)data_col,
+                        C, C_in_group, W, OW, kW, stride, padding, dilation,
+                        N, groups, x->nb[0], x->nb[1], x->nb[2], ow_start, cur_chunk_size);
+                } else {
+                    launch_grouped_im2col_1d_sycl<float, float>(
+                        q, (const float*)x_d, (float*)data_col,
+                        C, C_in_group, W, OW, kW, stride, padding, dilation,
+                        N, groups, x->nb[0], x->nb[1], x->nb[2], ow_start, cur_chunk_size);
+                }
+
+                const int64_t stride_a = cur_chunk_size * K_dim;
+                const int64_t stride_b = C_out_group * K_dim;
+                const int64_t ldc = dst->nb[1] / dst_elem_size;
+                const int64_t stride_c = C_out_group * ldc;
+                for (int64_t n = 0; n < N; ++n) {
+                    if (x->type == GGML_TYPE_F16) {
+                        const ::sycl::half* cur_data_col = (const ::sycl::half*)data_col + n * groups * stride_a;
+                        launch_gemm_batched_sycl<::sycl::half>(
+                            q, cur_chunk_size, C_out_group, K_dim,
+                            cur_data_col, (const ::sycl::half*)w_d_actual,
+                            (::sycl::half*)((char*)dst_d + n * dst->nb[2] + ow_start * dst->nb[0]),
+                            ldc, groups, stride_a, stride_b, stride_c);
+                    } else {
+                        const float* cur_data_col = (const float*)data_col + n * groups * stride_a;
+                        launch_gemm_batched_sycl<float>(
+                            q, cur_chunk_size, C_out_group, K_dim,
+                            cur_data_col, (const float*)w_d_actual,
+                            (float*)((char*)dst_d + n * dst->nb[2] + ow_start * dst->nb[0]),
+                            ldc, groups, stride_a, stride_b, stride_c);
                     }
                 }
             }

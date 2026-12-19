@@ -148,6 +148,24 @@ int main() {
             passed &= run_batched_case(backend, name, {dur_a, dur_b}, 5000, false,
                                        "batched-5000");
         }
+        // frames=16384 > 4096: exercises the block-level parallel prefix scan
+        // (block-local scan + block-sum scan + add-back) with multi-batch.
+        {
+            std::vector<int32_t> dur_a(16384, 1);
+            std::vector<int32_t> dur_b(16384, 0);
+            for (int i = 0; i < 16384; i += 4) dur_b[static_cast<size_t>(i)] = 4;
+            passed &= run_batched_case(backend, name, {dur_a, dur_b}, 16384, false,
+                                       "batched-16384");
+        }
+        // Same shape with total smaller than the duration sum: the scan must
+        // clamp to total.
+        {
+            std::vector<int32_t> dur_a(16384, 1);
+            std::vector<int32_t> dur_b(16384, 0);
+            for (int i = 0; i < 16384; i += 3) dur_b[static_cast<size_t>(i)] = 3;
+            passed &= run_batched_case(backend, name, {dur_a, dur_b}, 12000, false,
+                                       "batched-16384-clamped");
+        }
         ggml_backend_free(backend);
     }
     return passed ? 0 : 1;

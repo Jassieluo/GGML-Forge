@@ -749,6 +749,274 @@ void run_grouped_conv_transpose_1d_test(ggml_backend_t backend, const std::strin
     }
 }
 
+// Grouped (non-depthwise) Conv1d: groups=32, C_in=64, C_out=96, k=3, B=2, bias.
+// The per-group channel counts are tiny (2 in, 3 out) so this also covers the
+// small-shape grouped GEMM fallback; the larger g4/g32 cases cover the
+// strided batched GEMM path.
+void run_grouped_conv_1d_test(ggml_backend_t backend, const std::string& backend_name) {
+    struct test_case {
+        const char* name;
+        int64_t input_channels;
+        int64_t groups;
+        int64_t output_channels_per_group;
+        int64_t kernel;
+        int64_t batch;
+    };
+    constexpr int64_t input_length = 16;
+    constexpr int stride = 1;
+    constexpr int padding = 1;
+    constexpr int dilation = 1;
+
+    for (const test_case& tc : {
+            test_case{"Grouped g32 c64->96 k3 B2 bias", 64, 32, 3, 3, 2},
+            test_case{"Grouped g4 c64->64 k3 B2 bias", 64, 4, 16, 3, 2},
+            test_case{"Grouped g32 c2048->3072 k3 B2 bias", 2048, 32, 96, 3, 2},
+        }) {
+        const int64_t C_in_group = tc.input_channels / tc.groups;
+        const int64_t output_channels = tc.output_channels_per_group * tc.groups;
+        const int64_t output_length =
+            (input_length + 2 * padding - dilation * (tc.kernel - 1) - 1) / stride + 1;
+
+        std::vector<float> weights(static_cast<size_t>(tc.kernel) * C_in_group * output_channels);
+        std::vector<float> input(static_cast<size_t>(input_length) * tc.input_channels * tc.batch);
+        std::vector<float> bias(static_cast<size_t>(output_channels));
+        fill_random(weights.data(), weights.size());
+        fill_random(input.data(), input.size());
+        fill_random(bias.data(), bias.size());
+
+        std::vector<float> reference(static_cast<size_t>(output_length) * output_channels * tc.batch, 0.0f);
+        for (int64_t b = 0; b < tc.batch; ++b) {
+            for (int64_t oc = 0; oc < output_channels; ++oc) {
+                const int64_t group = oc / tc.output_channels_per_group;
+                for (int64_t ow = 0; ow < output_length; ++ow) {
+                    float sum = bias[static_cast<size_t>(oc)];
+                    for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
+                        const int64_t ic = group * C_in_group + local_ic;
+                        for (int64_t kw = 0; kw < tc.kernel; ++kw) {
+                            const int64_t iw = ow * stride - padding + kw * dilation;
+                            if (iw >= 0 && iw < input_length) {
+                                const size_t weight_index =
+                                    static_cast<size_t>(kw) + tc.kernel * (local_ic + C_in_group * oc);
+                                const size_t input_index =
+                                    static_cast<size_t>(iw) + input_length * (ic + tc.input_channels * b);
+                                sum += input[input_index] * weights[weight_index];
+                            }
+                        }
+                    }
+                    reference[static_cast<size_t>(ow) + output_length * (oc + output_channels * b)] = sum;
+                }
+            }
+        }
+
+        ggml_context* ctx = ggml_init({32 * 1024 * 1024, nullptr, true});
+        ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.kernel, C_in_group, output_channels);
+        ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, input_length, tc.input_channels, tc.batch);
+        ggml_tensor* b_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_channels);
+        ggml_ops_ext::acquire_ops_hook();
+        ggml_tensor* dst = ggml_ops_conv_1d(ctx, w, x, stride, padding, dilation, tc.groups, backend, b_t);
+        ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        set_tensor_data(w, weights.data(), weights.size());
+        set_tensor_data(x, input.data(), input.size());
+        set_tensor_data(b_t, bias.data(), bias.size());
+
+        ggml_cgraph* graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, dst);
+        ggml_ops_ext::ops_backend_graph_compute(backend, graph);
+
+        std::vector<float> output(reference.size());
+        get_tensor_data(dst, output.data(), output.size());
+        verify_results(std::string(tc.name) + " Conv1D F32 (" + backend_name + ")",
+                       reference.data(), output.data(), output.size(), 1e-4f);
+
+        ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        ggml_ops_ext::release_ops_hook();
+    }
+}
+
+// Grouped ConvTranspose1d k=3 cases: groups=32, C_in=64, C_out=96, B=2, bias.
+void run_grouped_conv_transpose_1d_k3_test(ggml_backend_t backend, const std::string& backend_name) {
+    struct test_case {
+        const char* name;
+        int64_t input_channels;
+        int64_t groups;
+        int64_t output_channels_per_group;
+        int64_t kernel;
+        int64_t batch;
+    };
+    constexpr int64_t input_length = 8;
+    constexpr int stride = 1;
+    constexpr int padding = 1;
+    constexpr int dilation = 1;
+
+    for (const test_case& tc : {
+            test_case{"Grouped g32 c64->96 k3 B2 bias", 64, 32, 3, 3, 2},
+            test_case{"Grouped g4 c64->64 k3 B2 bias", 64, 4, 16, 3, 2},
+            test_case{"Grouped g32 c2048->3072 k3 B2 bias", 2048, 32, 96, 3, 2},
+        }) {
+        const int64_t input_channels_per_group = tc.input_channels / tc.groups;
+        const int64_t output_channels = tc.output_channels_per_group * tc.groups;
+        const int64_t output_length =
+            (input_length - 1) * stride - 2 * padding + dilation * (tc.kernel - 1) + 1;
+
+        std::vector<float> weights(static_cast<size_t>(tc.kernel) * tc.output_channels_per_group * tc.input_channels);
+        std::vector<float> input(static_cast<size_t>(input_length) * tc.input_channels * tc.batch);
+        std::vector<float> bias(static_cast<size_t>(output_channels));
+        fill_random(weights.data(), weights.size());
+        fill_random(input.data(), input.size());
+        fill_random(bias.data(), bias.size());
+
+        std::vector<float> reference(static_cast<size_t>(output_length) * output_channels * tc.batch, 0.0f);
+        for (int64_t b = 0; b < tc.batch; ++b) {
+            for (int64_t group = 0; group < tc.groups; ++group) {
+                for (int64_t local_oc = 0; local_oc < tc.output_channels_per_group; ++local_oc) {
+                    const int64_t oc = group * tc.output_channels_per_group + local_oc;
+                    for (int64_t ow = 0; ow < output_length; ++ow) {
+                        float sum = bias[static_cast<size_t>(oc)];
+                        for (int64_t local_ic = 0; local_ic < input_channels_per_group; ++local_ic) {
+                            const int64_t ic = group * input_channels_per_group + local_ic;
+                            for (int64_t kw = 0; kw < tc.kernel; ++kw) {
+                                const int64_t iw_stride = ow + padding - kw * dilation;
+                                if (iw_stride >= 0 && iw_stride % stride == 0) {
+                                    const int64_t iw = iw_stride / stride;
+                                    if (iw < input_length) {
+                                        const size_t weight_index =
+                                            static_cast<size_t>(kw) + tc.kernel * (local_oc + tc.output_channels_per_group * ic);
+                                        const size_t input_index =
+                                            static_cast<size_t>(iw) + input_length * (ic + tc.input_channels * b);
+                                        sum += input[input_index] * weights[weight_index];
+                                    }
+                                }
+                            }
+                        }
+                        reference[static_cast<size_t>(ow) + output_length * (oc + output_channels * b)] = sum;
+                    }
+                }
+            }
+        }
+
+        ggml_context* ctx = ggml_init({32 * 1024 * 1024, nullptr, true});
+        ggml_tensor* w = ggml_new_tensor_3d(
+            ctx, GGML_TYPE_F32, tc.kernel, tc.output_channels_per_group, tc.input_channels);
+        ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, input_length, tc.input_channels, tc.batch);
+        ggml_tensor* b_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_channels);
+        ggml_ops_ext::acquire_ops_hook();
+        ggml_tensor* dst = ggml_ops_conv_transpose_1d(
+            ctx, w, x, stride, padding, dilation, tc.groups, backend, b_t);
+        ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        set_tensor_data(w, weights.data(), weights.size());
+        set_tensor_data(x, input.data(), input.size());
+        set_tensor_data(b_t, bias.data(), bias.size());
+
+        ggml_cgraph* graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, dst);
+        ggml_ops_ext::ops_backend_graph_compute(backend, graph);
+
+        std::vector<float> output(reference.size());
+        get_tensor_data(dst, output.data(), output.size());
+        verify_results(std::string(tc.name) + " ConvTranspose1D F32 (" + backend_name + ")",
+                       reference.data(), output.data(), output.size(), 1e-4f);
+
+        ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        ggml_ops_ext::release_ops_hook();
+    }
+}
+
+// Quantized grouped Conv1d (Q4_0 / Q8_0): groups=32, C_in_group=64,
+// C_out_group=96, k=3, B=2, bias.
+void run_grouped_conv_1d_quantized_test(ggml_backend_t backend, const std::string& backend_name) {
+    constexpr int64_t groups = 32;
+    constexpr int64_t C_in_group = 64;
+    constexpr int64_t C_out_group = 96;
+    constexpr int64_t kernel = 3;
+    constexpr int64_t batch = 2;
+    constexpr int64_t input_length = 16;
+    constexpr int stride = 1;
+    constexpr int padding = 1;
+    constexpr int dilation = 1;
+    const int64_t input_channels = groups * C_in_group;
+    const int64_t output_channels = groups * C_out_group;
+    const int64_t output_length =
+        (input_length + 2 * padding - dilation * (kernel - 1) - 1) / stride + 1;
+
+    for (ggml_type qtype : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        std::vector<float> weights(static_cast<size_t>(C_in_group) * kernel * output_channels);
+        std::vector<float> input(static_cast<size_t>(input_length) * input_channels * batch);
+        std::vector<float> bias(static_cast<size_t>(output_channels));
+        fill_random(weights.data(), weights.size());
+        fill_random(input.data(), input.size());
+        fill_random(bias.data(), bias.size());
+
+        const int64_t rows = kernel * output_channels;
+        const size_t row_bytes = ggml_row_size(qtype, C_in_group);
+        std::vector<uint8_t> quantized(row_bytes * static_cast<size_t>(rows));
+        const size_t written = ggml_quantize_chunk(qtype, weights.data(), quantized.data(), 0, rows,
+                                                   C_in_group, nullptr);
+        if (written != quantized.size()) {
+            std::cout << "  quantize failed for " << ggml_type_name(qtype) << "\n";
+            g_all_passed = false;
+            continue;
+        }
+        std::vector<float> decoded(weights.size());
+        const ggml_type_traits* traits = ggml_get_type_traits(qtype);
+        for (int64_t r = 0; r < rows; ++r) {
+            traits->to_float(quantized.data() + static_cast<size_t>(r) * row_bytes,
+                             decoded.data() + static_cast<size_t>(r) * C_in_group, C_in_group);
+        }
+
+        std::vector<float> reference(static_cast<size_t>(output_length) * output_channels * batch, 0.0f);
+        for (int64_t b = 0; b < batch; ++b) {
+            for (int64_t oc = 0; oc < output_channels; ++oc) {
+                const int64_t group = oc / C_out_group;
+                for (int64_t ow = 0; ow < output_length; ++ow) {
+                    float sum = bias[static_cast<size_t>(oc)];
+                    for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
+                        const int64_t ic = group * C_in_group + local_ic;
+                        for (int64_t kw = 0; kw < kernel; ++kw) {
+                            const int64_t iw = ow * stride - padding + kw * dilation;
+                            if (iw >= 0 && iw < input_length) {
+                                const size_t weight_index =
+                                    static_cast<size_t>(local_ic) +
+                                    static_cast<size_t>(C_in_group) * (kw + kernel * oc);
+                                const size_t input_index =
+                                    static_cast<size_t>(iw) + input_length * (ic + input_channels * b);
+                                sum += input[input_index] * decoded[weight_index];
+                            }
+                        }
+                    }
+                    reference[static_cast<size_t>(ow) + output_length * (oc + output_channels * b)] = sum;
+                }
+            }
+        }
+
+        ggml_context* ctx = ggml_init({32 * 1024 * 1024, nullptr, true});
+        ggml_tensor* w = ggml_new_tensor_3d(ctx, qtype, C_in_group, kernel, output_channels);
+        ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, input_length, input_channels, batch);
+        ggml_tensor* b_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output_channels);
+        ggml_ops_ext::acquire_ops_hook();
+        ggml_tensor* dst = ggml_ops_conv_1d(ctx, w, x, stride, padding, dilation, groups, backend, b_t);
+        ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(w, quantized.data(), 0, quantized.size());
+        set_tensor_data(x, input.data(), input.size());
+        set_tensor_data(b_t, bias.data(), bias.size());
+
+        ggml_cgraph* graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, dst);
+        ggml_ops_ext::ops_backend_graph_compute(backend, graph);
+
+        std::vector<float> output(reference.size());
+        get_tensor_data(dst, output.data(), output.size());
+        verify_results(std::string("Grouped g32 quant ") + ggml_type_name(qtype) +
+                           " Conv1D F32 (" + backend_name + ")",
+                       reference.data(), output.data(), output.size(), 5e-2f);
+
+        ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+        ggml_ops_ext::release_ops_hook();
+    }
+}
+
 void run_conv_1d_test(ggml_backend_t backend, ggml_backend_t cpu_backend, const std::string& backend_name, ggml_type w_type, ggml_type x_type) {
     for (int64_t C_out : {1, 3, 4, 15, 512}) {
         for (int stride : {1, 2}) {
@@ -1419,6 +1687,11 @@ int main() {
         }
         run_depthwise_conv_1d_test(test_backend, name_str);
         run_grouped_conv_transpose_1d_test(test_backend, name_str);
+        run_grouped_conv_1d_test(test_backend, name_str);
+        run_grouped_conv_transpose_1d_k3_test(test_backend, name_str);
+        if (name_lower.find("cpu") == std::string::npos) {
+            run_grouped_conv_1d_quantized_test(test_backend, name_str);
+        }
         run_conv_1d_test(test_backend, cpu_ref_backend, name_str, GGML_TYPE_F16, GGML_TYPE_F32);
         if (name_lower.find("cuda") != std::string::npos) {
             run_conv_1d_test(test_backend, cpu_ref_backend, name_str, GGML_TYPE_F16, GGML_TYPE_F16);

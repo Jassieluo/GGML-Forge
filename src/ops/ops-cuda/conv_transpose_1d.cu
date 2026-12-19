@@ -82,6 +82,40 @@ __global__ void col2im_1d_kernel_chunked(
     }
 }
 
+// Grouped chunked col2im: one launch covers every group. data_col layout is
+// [n][group][iw_chunk][C_out_group][kW] (the strided batched GEMM output).
+template <typename T_in, typename T_out>
+__global__ void grouped_col2im_1d_kernel_chunked(
+    const T_in* data_col, T_out* dst,
+    int64_t C_out_group, int64_t W, int64_t OW, int64_t kW,
+    int stride, int padding, int dilation,
+    int64_t N, int64_t groups,
+    size_t nb_dst0, size_t nb_dst1, size_t nb_dst2,
+    int64_t iw_start, int64_t cur_chunk_size
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = N * groups * C_out_group * kW * cur_chunk_size;
+    if (idx < total) {
+        int64_t ik = idx % kW;
+        int64_t tmp = idx / kW;
+        int64_t local_c = tmp % C_out_group;
+        tmp /= C_out_group;
+        int64_t iw_offset = tmp % cur_chunk_size;
+        tmp /= cur_chunk_size;
+        int64_t g = tmp % groups;
+        int64_t n = tmp / groups;
+
+        int64_t iw = iw_start + iw_offset;
+        int64_t ow = iw * stride - padding + ik * dilation;
+        if (ow >= 0 && ow < OW) {
+            float val = to_float(data_col[idx]);
+            int64_t c = g * C_out_group + local_c;
+            T_out* pdst = (T_out*)((char*)dst + n * nb_dst2 + c * nb_dst1 + ow * nb_dst0);
+            atomic_add(pdst, val);
+        }
+    }
+}
+
 namespace {
 __global__ void cast_half_to_float_kernel(const half* src, float* dst, int64_t n) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -491,6 +525,7 @@ bool ggml_cuda_op_conv_transpose_1d(
             int64_t C_out_group = C;
             int64_t C_in_group = K / groups;
 
+            if (groups == 1) {
             ops_cuda_alloc<uint8_t> data_col_alloc(stream);
             if (!data_col_alloc.alloc(N * C_out_group * kW * alloc_chunk * data_col_elem_size)) return false;
             void* data_col = data_col_alloc.get();
@@ -553,6 +588,71 @@ bool ggml_cuda_op_conv_transpose_1d(
                             C_out_group, W, OW, kW,
                             stride, padding, dilation,
                             N,
+                            dst->nb[0], dst->nb[1], dst->nb[2],
+                            w_start, cur_chunk_size
+                        );
+                    }
+                }
+            }
+            } else {
+                // Grouped path: one strided batched GEMM per batch n covers all
+                // groups, then one grouped col2im kernel covers all groups.
+                const int64_t K_dim = C_out_group * kW;
+                ops_cuda_alloc<uint8_t> data_col_alloc(stream);
+                if (!data_col_alloc.alloc(static_cast<size_t>(N) * groups * K_dim * alloc_chunk * data_col_elem_size)) return false;
+                void* data_col = data_col_alloc.get();
+
+                const long long int strideA_g = (long long int)C_in_group * K_dim;
+                const long long int strideB_g = (long long int)C_in_group * W;
+                const cublasComputeType_t grouped_compute = CUBLAS_COMPUTE_32F_PEDANTIC;
+                for (int64_t w_start = 0; w_start < W; w_start += CHUNK_SIZE) {
+                    int64_t cur_chunk_size = min(CHUNK_SIZE, W - w_start);
+                    const long long int strideC_g = K_dim * cur_chunk_size;
+
+                    for (int64_t n = 0; n < N; ++n) {
+                        CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+                            cublas,
+                            CUBLAS_OP_N, CUBLAS_OP_T,
+                            K_dim, cur_chunk_size, C_in_group,
+                            &alpha,
+                            w_d_actual, w_type_actual, K_dim, strideA_g,
+                            (const char*)x_d + n * x_nb2 + w_start * x_nb0, x_type, W, strideB_g,
+                            &beta,
+                            (char*)data_col + n * groups * strideC_g * data_col_elem_size,
+                            data_col_type, K_dim, strideC_g,
+                            groups,
+                            grouped_compute,
+                            CUBLAS_GEMM_DEFAULT
+                        ));
+                    }
+
+                    int64_t total_elements = N * groups * K_dim * cur_chunk_size;
+                    int block_size = 256;
+                    int grid_size = (int)((total_elements + block_size - 1) / block_size);
+                    if (x_type == CUDA_R_16F && dst->type == GGML_TYPE_F16) {
+                        grouped_col2im_1d_kernel_chunked<half, half><<<grid_size, block_size, 0, stream>>>(
+                            (const half*)data_col, (half*)dst_d,
+                            C_out_group, W, OW, kW,
+                            stride, padding, dilation,
+                            N, groups,
+                            dst->nb[0], dst->nb[1], dst->nb[2],
+                            w_start, cur_chunk_size
+                        );
+                    } else if (x_type == CUDA_R_16F) {
+                        grouped_col2im_1d_kernel_chunked<half, float><<<grid_size, block_size, 0, stream>>>(
+                            (const half*)data_col, (float*)dst_d,
+                            C_out_group, W, OW, kW,
+                            stride, padding, dilation,
+                            N, groups,
+                            dst->nb[0], dst->nb[1], dst->nb[2],
+                            w_start, cur_chunk_size
+                        );
+                    } else {
+                        grouped_col2im_1d_kernel_chunked<float, float><<<grid_size, block_size, 0, stream>>>(
+                            (const float*)data_col, (float*)dst_d,
+                            C_out_group, W, OW, kW,
+                            stride, padding, dilation,
+                            N, groups,
                             dst->nb[0], dst->nb[1], dst->nb[2],
                             w_start, cur_chunk_size
                         );

@@ -16,6 +16,9 @@ template <typename T_w, typename T_x, typename T_dst>
 class DirectConvTranspose1DSYCLKernel;
 
 template <typename T_w, typename T_x, typename T_dst>
+class GroupedDirectConvTranspose1DSYCLKernel;
+
+template <typename T_w, typename T_x, typename T_dst>
 class DepthwiseConvTranspose1DSYCLKernel;
 
 template <typename SrcT, typename DstT>
@@ -26,6 +29,9 @@ class ConvTransposeBf16CastKernel;
 
 template <typename T>
 class ConvTransposeCol2ImKernel;
+
+template <typename T>
+class ConvTransposeGroupedCol2ImKernel;
 
 template <typename SrcT, typename DstT>
 static void cast_sycl(::sycl::queue* q, const SrcT* src, DstT* dst, int64_t count) {
@@ -135,6 +141,40 @@ static void gemm_conv_transpose_sycl(
     );
 }
 
+// Strided batched GEMM over all groups for one batch n.
+template <typename T>
+static bool gemm_conv_transpose_batched_sycl(
+    ::sycl::queue* q,
+    const T* w,
+    const T* x,
+    T* col,
+    int64_t C_out_group,
+    int64_t C_in_group,
+    int64_t L_in,
+    int64_t kW,
+    int64_t groups
+) {
+    const int64_t rows = C_out_group * kW;
+    try {
+        oneapi::mkl::blas::column_major::gemm_batch(
+            *q,
+            oneapi::mkl::transpose::nontrans,
+            oneapi::mkl::transpose::trans,
+            rows, L_in, C_in_group,
+            T(1),
+            w, rows, rows * C_in_group,
+            x, L_in, C_in_group * L_in,
+            T(0),
+            col, rows, rows * L_in,
+            groups
+        );
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "[ops-sycl] oneMKL ConvTranspose1D batched GEMM unavailable: " << e.what() << std::endl;
+        return false;
+    }
+}
+
 template <typename T_w, typename T_x, typename T_dst>
 static void direct_conv_transpose_1d_sycl_template(
     ::sycl::queue* q,
@@ -183,6 +223,126 @@ static void direct_conv_transpose_1d_sycl_template(
             T_dst* pdst = (T_dst*)((char*)dst + ow * nb_dst0 + c * nb_dst1 + n * nb_dst2);
             *pdst = (T_dst)(sum + b_val);
         });
+    });
+}
+
+// Grouped direct transposed conv: one submission covers every group (used by
+// the !use_gemm path for groups > 1). oc / g / local_oc decode the group.
+template <typename T_w, typename T_x, typename T_dst>
+static void grouped_direct_conv_transpose_1d_sycl_template(
+    ::sycl::queue* q,
+    const void* w,
+    const void* x,
+    const void* bias,
+    int bias_type,
+    void* dst,
+    int64_t C_in, int64_t C_in_group, int64_t C_out_group, int64_t L_in, int64_t L_out, int64_t kW,
+    int64_t batch, int64_t groups, int stride, int padding, int dilation,
+    size_t nb_w0, size_t nb_w1, size_t nb_w2,
+    size_t nb_x0, size_t nb_x1, size_t nb_x2,
+    size_t nb_dst0, size_t nb_dst1, size_t nb_dst2
+) {
+    const int64_t C_out = C_out_group * groups;
+    const int64_t total = batch * C_out * L_out;
+    q->submit([&](::sycl::handler &cgh) {
+        cgh.parallel_for<GroupedDirectConvTranspose1DSYCLKernel<T_w, T_x, T_dst>>(::sycl::range<1>(total), [=](::sycl::id<1> id) {
+            int64_t idx = id[0];
+            int64_t ow = idx % L_out;
+            int64_t tmp = idx / L_out;
+            int64_t oc = tmp % C_out;
+            int64_t n = tmp / C_out;
+            int64_t g = oc / C_out_group;
+            int64_t local_oc = oc % C_out_group;
+
+            float sum = 0.0f;
+            for (int64_t ik = 0; ik < kW; ++ik) {
+                int64_t iw_stride = ow + padding - ik * dilation;
+                if (iw_stride % stride == 0) {
+                    int64_t iw = iw_stride / stride;
+                    if (iw >= 0 && iw < L_in) {
+                        for (int64_t ic_local = 0; ic_local < C_in_group; ++ic_local) {
+                            int64_t ic = g * C_in_group + ic_local;
+                            T_w val_w_typed = *(const T_w*)((const char*)w + ik * nb_w0 + local_oc * nb_w1 + ic * nb_w2);
+                            T_x val_x_typed = *(const T_x*)((const char*)x + iw * nb_x0 + ic * nb_x1 + n * nb_x2);
+                            sum += (float)val_w_typed * (float)val_x_typed;
+                        }
+                    }
+                }
+            }
+            float b_val = 0.0f;
+            if (bias) {
+                if (bias_type == 0) {
+                    b_val = ((const float*)bias)[oc];
+                } else {
+                    b_val = (float)((const ::sycl::half*)bias)[oc];
+                }
+            }
+            T_dst* pdst = (T_dst*)((char*)dst + ow * nb_dst0 + oc * nb_dst1 + n * nb_dst2);
+            *pdst = (T_dst)(sum + b_val);
+        });
+    });
+}
+
+// Grouped col2im over [batch][group][C_out_group][L_out]; col layout is
+// [batch][group][L_in][C_out_group * kW] (strided batched GEMM output).
+template <typename T>
+static void grouped_col2im_sycl(
+    ::sycl::queue* q,
+    const T* col,
+    const void* bias,
+    int bias_type,
+    T* dst,
+    int64_t C_out_group,
+    int64_t L_in,
+    int64_t L_out,
+    int64_t kW,
+    int stride,
+    int padding,
+    int dilation,
+    int64_t batch,
+    int64_t groups,
+    size_t nb_dst0,
+    size_t nb_dst1,
+    size_t nb_dst2
+) {
+    const int64_t C_out = C_out_group * groups;
+    const int64_t total = batch * C_out * L_out;
+    constexpr int64_t block_size = 256;
+    const int64_t global_size = ((total + block_size - 1) / block_size) * block_size;
+    q->submit([&](::sycl::handler& cgh) {
+        cgh.parallel_for<ConvTransposeGroupedCol2ImKernel<T>>(
+            ::sycl::nd_range<1>(::sycl::range<1>(global_size), ::sycl::range<1>(block_size)),
+            [=](::sycl::nd_item<1> item) {
+                const int64_t idx = item.get_global_id(0);
+                if (idx >= total) return;
+
+                const int64_t ow = idx % L_out;
+                int64_t tmp = idx / L_out;
+                const int64_t oc = tmp % C_out;
+                const int64_t n = tmp / C_out;
+                const int64_t g = oc / C_out_group;
+                const int64_t c = oc % C_out_group;
+                const int64_t group_block = C_out_group * kW * L_in;
+
+                float sum = 0.0f;
+                for (int64_t ik = 0; ik < kW; ++ik) {
+                    const int64_t iw_stride = ow + padding - ik * dilation;
+                    if (iw_stride >= 0 && iw_stride % stride == 0) {
+                        const int64_t iw = iw_stride / stride;
+                        if (iw < L_in) {
+                            sum += static_cast<float>(col[((n * groups + g) * group_block) +
+                                                           iw * (C_out_group * kW) + c * kW + ik]);
+                        }
+                    }
+                }
+                if (bias) {
+                    sum += bias_type == 0
+                        ? static_cast<const float*>(bias)[oc]
+                        : static_cast<float>(static_cast<const ::sycl::half*>(bias)[oc]);
+                }
+                T* out = reinterpret_cast<T*>(reinterpret_cast<char*>(dst) + n * nb_dst2 + oc * nb_dst1 + ow * nb_dst0);
+                *out = static_cast<T>(sum);
+            });
     });
 }
 
@@ -462,12 +622,92 @@ bool ggml_sycl_op_conv_transpose_1d(
     ops_sycl_pool_alloc<float> col_f32(backend);
     ops_sycl_pool_alloc<::sycl::half> col_f16(backend);
     if (use_gemm) {
-        const size_t col_elements = C_out_group * kW * L_in;
+        const size_t col_elements = C_out_group * kW * L_in *
+            (groups > 1 ? static_cast<size_t>(batch) * static_cast<size_t>(groups) : 1);
         if (x->type == GGML_TYPE_F32) {
             if (!col_f32.alloc(col_elements)) return false;
         } else {
             if (!col_f16.alloc(col_elements)) return false;
         }
+    }
+
+    if (groups > 1) {
+        if (use_gemm) {
+            // one strided batched GEMM per batch n covers all groups; one
+            // grouped col2im kernel then covers all groups and batches.
+            const size_t group_col_elements = static_cast<size_t>(C_out_group) * kW * L_in;
+            bool gemm_ok = true;
+            if (x->type == GGML_TYPE_F32) {
+                for (int64_t n = 0; n < batch && gemm_ok; ++n) {
+                    const float* x_n = (const float*)((const char*)x->data + n * x->nb[2]);
+                    float* col_n = col_f32.get() + n * groups * group_col_elements;
+                    gemm_ok = gemm_conv_transpose_batched_sycl<float>(
+                        q, static_cast<const float*>(gemm_w), x_n, col_n,
+                        C_out_group, C_in_group, L_in, kW, groups);
+                }
+                if (gemm_ok) {
+                    grouped_col2im_sycl<float>(
+                        q, col_f32.get(), bias_data, bias_type, static_cast<float*>(dst->data),
+                        C_out_group, L_in, L_out, kW, stride, padding, dilation,
+                        batch, groups, dst->nb[0], dst->nb[1], dst->nb[2]);
+                    return true;
+                }
+            } else {
+                for (int64_t n = 0; n < batch && gemm_ok; ++n) {
+                    const ::sycl::half* x_n = (const ::sycl::half*)((const char*)x->data + n * x->nb[2]);
+                    ::sycl::half* col_n = col_f16.get() + n * groups * group_col_elements;
+                    gemm_ok = gemm_conv_transpose_batched_sycl<::sycl::half>(
+                        q, static_cast<const ::sycl::half*>(gemm_w), x_n, col_n,
+                        C_out_group, C_in_group, L_in, kW, groups);
+                }
+                if (gemm_ok) {
+                    grouped_col2im_sycl<::sycl::half>(
+                        q, col_f16.get(), bias_data, bias_type, static_cast<::sycl::half*>(dst->data),
+                        C_out_group, L_in, L_out, kW, stride, padding, dilation,
+                        batch, groups, dst->nb[0], dst->nb[1], dst->nb[2]);
+                    return true;
+                }
+            }
+            // oneMKL batched GEMM failed: fall through to the grouped direct kernel.
+        }
+
+        if (w_storage_type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            grouped_direct_conv_transpose_1d_sycl_template<float, float, float>(
+                q, prepared_w, x->data, bias_data, bias_type, dst->data,
+                C_in, C_in_group, C_out_group, L_in, L_out, kW, batch, groups,
+                stride, padding, dilation,
+                prepared_nb0, prepared_nb1, prepared_nb2,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]);
+        } else if (w_storage_type == GGML_TYPE_F16 && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            grouped_direct_conv_transpose_1d_sycl_template<::sycl::half, float, float>(
+                q, prepared_w, x->data, bias_data, bias_type, dst->data,
+                C_in, C_in_group, C_out_group, L_in, L_out, kW, batch, groups,
+                stride, padding, dilation,
+                prepared_nb0, prepared_nb1, prepared_nb2,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]);
+        } else if (w_storage_type == GGML_TYPE_F16 && x->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
+            grouped_direct_conv_transpose_1d_sycl_template<::sycl::half, ::sycl::half, ::sycl::half>(
+                q, prepared_w, x->data, bias_data, bias_type, dst->data,
+                C_in, C_in_group, C_out_group, L_in, L_out, kW, batch, groups,
+                stride, padding, dilation,
+                prepared_nb0, prepared_nb1, prepared_nb2,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]);
+        } else if (w_storage_type == GGML_TYPE_F32 && x->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
+            grouped_direct_conv_transpose_1d_sycl_template<float, ::sycl::half, ::sycl::half>(
+                q, prepared_w, x->data, bias_data, bias_type, dst->data,
+                C_in, C_in_group, C_out_group, L_in, L_out, kW, batch, groups,
+                stride, padding, dilation,
+                prepared_nb0, prepared_nb1, prepared_nb2,
+                x->nb[0], x->nb[1], x->nb[2],
+                dst->nb[0], dst->nb[1], dst->nb[2]);
+        } else {
+            std::cerr << "[ops-sycl] Conv Transpose 1D error: unsupported type combination" << std::endl;
+            return false;
+        }
+        return true;
     }
 
     for (int g = 0; g < groups; ++g) {
