@@ -22,7 +22,7 @@ float load_float(const ggml_tensor* tensor, size_t offset) {
     switch (tensor->type) {
         case GGML_TYPE_F32: return *reinterpret_cast<const float*>(data);
         case GGML_TYPE_F16: return ops_cpu_f16_to_f32(*reinterpret_cast<const ggml_fp16_t*>(data));
-        case GGML_TYPE_BF16: return ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(data));
+        case GGML_TYPE_BF16: return ops_cpu_bf16_to_f32(*reinterpret_cast<const ggml_bf16_t*>(data));
         default: return 0.0f;
     }
 }
@@ -35,7 +35,7 @@ inline float load_activation(const ggml_tensor* tensor, size_t offset) {
     } else if constexpr (Type == GGML_TYPE_F16) {
         return ops_cpu_f16_to_f32(*reinterpret_cast<const ggml_fp16_t*>(data));
     } else {
-        return ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(data));
+        return ops_cpu_bf16_to_f32(*reinterpret_cast<const ggml_bf16_t*>(data));
     }
 }
 
@@ -47,7 +47,7 @@ inline void store_activation(ggml_tensor* tensor, size_t offset, float value) {
     } else if constexpr (Type == GGML_TYPE_F16) {
         *reinterpret_cast<ggml_fp16_t*>(data) = ops_cpu_f32_to_f16(value);
     } else {
-        *reinterpret_cast<ggml_bf16_t*>(data) = ggml_fp32_to_bf16(value);
+        *reinterpret_cast<ggml_bf16_t*>(data) = ops_cpu_f32_to_bf16(value);
     }
 }
 

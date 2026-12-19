@@ -208,7 +208,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                                     ops_cpu_f16_to_f32_row(
                                         reinterpret_cast<const ggml_fp16_t*>(src), tmp.data(), count);
                                 } else {
-                                    ggml_bf16_to_fp32_row(
+                                    ops_cpu_bf16_to_f32_row(
                                         reinterpret_cast<const ggml_bf16_t*>(src), tmp.data(), count);
                                 }
                                 for (int64_t kw = 0; kw < kW; ++kw) {
@@ -237,7 +237,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                         } else if (w->type == GGML_TYPE_BF16) {
                             for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
                                 const size_t offset = oc * w->nb[2] + local_ic * w->nb[1] + kw * w->nb[0];
-                                dst_row[local_ic] = ggml_bf16_to_fp32(
+                                dst_row[local_ic] = ops_cpu_bf16_to_f32(
                                     *reinterpret_cast<const ggml_bf16_t*>(static_cast<const char*>(w->data) + offset));
                             }
                         } else {
@@ -376,7 +376,7 @@ bool ops_cpu_op_conv_1d(ggml_backend_t backend, struct ggml_tensor* node) {
                             } else if (w->type == GGML_TYPE_BF16) {
                                 for (int64_t local_ic = 0; local_ic < C_in_group; ++local_ic) {
                                     const size_t offset = oc * w->nb[2] + local_ic * w->nb[1] + kw * w->nb[0];
-                                    decoded_row[local_ic] = ggml_bf16_to_fp32(
+                                    decoded_row[local_ic] = ops_cpu_bf16_to_f32(
                                         *reinterpret_cast<const ggml_bf16_t*>(static_cast<const char*>(w->data) + offset));
                                 }
                             } else {

@@ -138,7 +138,7 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
                                             ops_cpu_f16_to_f32_row(
                                                 reinterpret_cast<const ggml_fp16_t*>(src), tmp.data(), count);
                                         } else {
-                                            ggml_bf16_to_fp32_row(
+                                            ops_cpu_bf16_to_f32_row(
                                                 reinterpret_cast<const ggml_bf16_t*>(src), tmp.data(), count);
                                         }
                                         for (int kw = 0; kw < kW; ++kw) {
@@ -161,7 +161,7 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
                                 } else if (w->type == GGML_TYPE_BF16) {
                                     for (int local_oc = 0; local_oc < C_out_group; ++local_oc) {
                                         const size_t offset = ic * w->nb[2] + local_oc * w->nb[1] + kw * w->nb[0];
-                                        dst_row[local_oc] = ggml_bf16_to_fp32(
+                                        dst_row[local_oc] = ops_cpu_bf16_to_f32(
                                             *reinterpret_cast<const ggml_bf16_t*>(static_cast<const char*>(w->data) + offset));
                                     }
                                 } else {
@@ -286,7 +286,7 @@ bool ops_cpu_op_conv_transpose_1d(ggml_backend_t backend, struct ggml_tensor* no
                             for (int lane = 0; lane < output_count; ++lane) {
                                 const int local_oc = output_start + lane;
                                 const size_t offset = ic * w->nb[2] + local_oc * w->nb[1] + kw * w->nb[0];
-                                decoded_block[lane] = ggml_bf16_to_fp32(*reinterpret_cast<const ggml_bf16_t*>(
+                                decoded_block[lane] = ops_cpu_bf16_to_f32(*reinterpret_cast<const ggml_bf16_t*>(
                                     static_cast<const char*>(w->data) + offset));
                             }
                         } else {
